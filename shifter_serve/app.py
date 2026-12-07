@@ -15,6 +15,7 @@ from compaction import (
     DEFAULT_START_TOKENS,
     DEFAULT_TARGET_TOKENS,
 )
+from shifter_serve.dashboard import Stats
 from shifter_serve.engine import DEFAULT_CACHE_DIR, FEED_CHUNK
 from shifter_serve import generation
 from shifter_serve.generation import Model
@@ -113,6 +114,8 @@ def main():
                     help="Minimum MemAvailable MiB required for background candidate state (default: 4096)")
     ap.add_argument("--report-effective-usage", action="store_true",
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
+    ap.add_argument("--stats-log", default=os.path.join(DEFAULT_CACHE_DIR, "stats.jsonl"),
+                    help="Append per-request stats here for cross-restart history (empty to disable)")
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
@@ -126,9 +129,11 @@ def main():
     sys.stderr.flush()
     tLoad = time.time()
     Handler.model = Model(args)
+    Handler.stats_rec = Stats(Handler.model.name, args.capacity,
+                              log_path=args.stats_log or "")
     loadSec = time.time() - tLoad
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     url = _http_url(args.host, srv.server_address[1])
-    sys.stderr.write(f"serving {Handler.model.name} on {url} (port {srv.server_address[1]}) in {loadSec:.1f} s\n")
+    sys.stderr.write(f"serving {Handler.model.name} on {url} (dashboard: {url}/) in {loadSec:.1f} s\n")
     sys.stderr.flush()
     srv.serve_forever()
