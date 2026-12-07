@@ -902,8 +902,10 @@ class Model:
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
             if ephemeral:
                 fed = len(prompt_ids)
+                # Spec stays on even with stop sequences: the engine breaks
+                # drafting/verification on stop tokens inside the spec loop.
                 gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
-                                      allow_spec=not stops, progress_cb=on_progress, images=images)
+                                      progress_cb=on_progress, images=images)
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
@@ -911,7 +913,7 @@ class Model:
                                 progress_cb=on_progress, images=images,
                                 preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
                 t1 = time.time()
-                gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
+                gen = e.generate(limit, self.sampling(body),
                                  reasoning_budget=force_token if budget is not None else None,
                                  budget_active=(lambda: budget["active"]) if budget is not None else None,
                                  budget_left=(lambda: budget["left"]) if budget is not None else None,
