@@ -564,6 +564,13 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
 
   const float attnScale = 1.0f / std::sqrt(float(headDim_));
   for (uint32_t il = 0; il < layers_; ++il) {
+    // Split the encode into per-layer queue jobs: the amdgpu scheduler kills any
+    // single job running past its ~10 s ring timeout (radv context loss -> HTTP 500),
+    // and a full 16K-patch ViT encode is ~12 s of GPU work as one submission.
+    if (il > 0u) {
+      gpu_.submit_wait();
+      gpu_.begin();
+    }
     std::string pfx = "v.blk." + std::to_string(il) + ".";
 
     VitLnPush ln1{R("x"), w_.at(pfx + "ln1.weight").addr, w_.at(pfx + "ln1.bias").addr,
@@ -613,6 +620,8 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
       gpu_.begin();
     }
   }
+  gpu_.submit_wait();
+  gpu_.begin();
 
   // Post-LN per patch -> x holds [nUnits, 4 * hidden_] already contiguous in 2x2 merge order.
   VitLnPush postLn{R("x"), w_.at("v.post_ln.weight").addr, w_.at("v.post_ln.bias").addr,
