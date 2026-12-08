@@ -46,6 +46,15 @@ class Stats:
                     "spec_rounds": 0, "spec_accepted": 0, "spec_drafted": 0}
         self.cache_hits = {}   # live/active/pinned/disk/miss -> count
         self.finishes = {}     # stop/length/tool_calls -> count
+        self.busy = 0          # in-flight requests (dashboard "generating" state)
+
+    def begin(self):
+        with self.lock:
+            self.busy += 1
+
+    def end(self):
+        with self.lock:
+            self.busy = max(0, self.busy - 1)
 
     def record(self, stats, finish, ephemeral=False):
         s = stats
@@ -85,11 +94,13 @@ class Stats:
             tot = dict(self.tot)
             hits = dict(self.cache_hits)
             fin = dict(self.finishes)
+            busy = bool(self.busy)
         tot["prefill_tok_s"] = round(tot["prefilled"] / tot["prefill_s"], 1) if tot["prefill_s"] > 0 else 0.0
         tot["tok_s"] = round(tot["completion_tokens"] / tot["decode_s"], 1) if tot["decode_s"] > 0 else 0.0
         tot["spec_accept"] = round(tot["spec_accepted"] / tot["spec_drafted"], 3) if tot["spec_drafted"] else 0.0
         return {"model": self.name, "capacity": self.capacity,
                 "uptime_s": round(time.time() - self.started, 1),
+                "busy": busy,
                 "gpu_busy_percent": gpu_busy_percent(),
                 "requests": self.n, "totals": tot, "cache_hits": hits, "finishes": fin,
                 "recent": recent}
@@ -103,91 +114,194 @@ def dashboard_html():
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>shifter-780m \u00b7 dashboard</title>
 <style>
-:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--dim:#8b949e;
-      --acc:#f78166;--acc2:#58a6ff;--ok:#3fb950}
+:root{--bg:#0a0c0f;--panel:#12151b;--panel2:#181d25;--border:#222937;--border2:#2d3646;
+--fg:#e8ecf2;--dim:#8b95a5;--dim2:#5b6575;--green:#4ade80;--blue:#60a5fa;--amber:#fbbf24;
+--red:#f87171;--violet:#a78bfa;--cyan:#22d3ee}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}
-header{display:flex;align-items:baseline;gap:14px;padding:14px 20px;border-bottom:1px solid var(--border)}
-header h1{font-size:16px;margin:0;color:var(--acc)}
-header .sub{color:var(--dim);font-size:13px}
-main{padding:16px 20px;max-width:1200px;margin:0 auto}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px 14px}
-.card .v{font-size:22px;font-weight:600}
-.card .l{color:var(--dim);font-size:12px;margin-top:2px}
-.card .v small{font-size:12px;color:var(--dim);font-weight:400}
-section{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:16px}
-section h2{font-size:13px;margin:0 0 8px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em}
-#chart{width:100%;height:160px;display:block}
-.legend{display:flex;gap:16px;color:var(--dim);font-size:12px;margin-top:6px}
-.legend i{display:inline-block;width:10px;height:3px;margin-right:5px;vertical-align:middle}
+body{margin:0;background:var(--bg);color:var(--fg);
+font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+header{display:flex;align-items:center;gap:14px;padding:13px 24px;border-bottom:1px solid var(--border);
+background:rgba(10,12,15,.75);position:sticky;top:0;backdrop-filter:blur(10px);z-index:5}
+.brand{font-size:15px;font-weight:700;letter-spacing:.02em;white-space:nowrap}
+.brand b{color:var(--green)}
+header .sub{color:var(--dim);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:5px 13px;border-radius:999px;
+border:1px solid var(--border2);background:var(--panel);font-size:12.5px;color:var(--dim);white-space:nowrap}
+.pill .dot{width:7px;height:7px;border-radius:50%;background:var(--dim2)}
+.pill.on{color:var(--green);border-color:rgba(74,222,128,.35);background:rgba(74,222,128,.08)}
+.pill.on .dot{background:var(--green);box-shadow:0 0 8px rgba(74,222,128,.8);animation:pulse 1.6s infinite}
+@keyframes pulse{50%{opacity:.45}}
+main{padding:20px 24px 8px;max-width:1280px;margin:0 auto}
+section.panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;
+padding:16px 18px;margin-bottom:16px}
+.state-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.state-label{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
+.state-activity{font-size:15px;font-weight:600;margin-top:4px}
+.state-right{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums;text-align:right}
+.ctxbar{height:6px;border-radius:3px;background:var(--panel2);margin-top:14px;overflow:hidden}
+.ctxfill{height:100%;width:0;border-radius:3px;background:linear-gradient(90deg,var(--green),var(--cyan));
+transition:width .6s}
+.ctxmeta{display:flex;justify-content:space-between;color:var(--dim2);font-size:11.5px;margin-top:6px;
+font-variant-numeric:tabular-nums}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:14px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:14px 16px;
+display:flex;flex-direction:column;gap:6px;min-height:120px}
+.card .head{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:11.5px;
+text-transform:uppercase;letter-spacing:.07em}
+.card .head svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.8;
+stroke-linecap:round;stroke-linejoin:round;flex:none}
+.card .v{font-size:26px;font-weight:700;letter-spacing:-.01em;font-variant-numeric:tabular-nums;line-height:1.15}
+.card .v small{font-size:13px;color:var(--dim);font-weight:500;margin-left:4px}
+.card .s{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums}
+.card .s b{color:var(--fg);font-weight:600}
+.card canvas{width:100%;height:34px;margin-top:auto;display:block}
+h2.sec{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin:0 0 10px}
+#chart{width:100%;height:170px;display:block}
+.legend{display:flex;gap:18px;color:var(--dim);font-size:12px;margin-top:8px}
+.legend i{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
 table{width:100%;border-collapse:collapse;font-size:13px}
-th{color:var(--dim);font-weight:500;text-align:right;padding:4px 8px;border-bottom:1px solid var(--border)}
-td{text-align:right;padding:4px 8px;border-bottom:1px solid #21262d;font-variant-numeric:tabular-nums}
+th{color:var(--dim2);font-weight:600;text-align:right;padding:6px 10px;border-bottom:1px solid var(--border);
+text-transform:uppercase;font-size:10.5px;letter-spacing:.06em}
+td{text-align:right;padding:7px 10px;border-bottom:1px solid #1a1f29;font-variant-numeric:tabular-nums}
 th:first-child,td:first-child{text-align:left}
-.tag{padding:1px 7px;border-radius:10px;font-size:11px;border:1px solid var(--border);color:var(--dim)}
-.tag.live{color:var(--ok);border-color:var(--ok)}
-.tag.disk,.tag.pinned{color:var(--acc2);border-color:var(--acc2)}
-.tag.miss{color:var(--acc);border-color:var(--acc)}
-#gpu{font-size:16px;font-weight:600}
-footer{color:var(--dim);font-size:12px;text-align:center;padding:8px}
+tr:last-child td{border-bottom:none}
+.tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;
+border:1px solid var(--border2);color:var(--dim)}
+.tag.live{color:var(--green);border-color:rgba(74,222,128,.4)}
+.tag.disk,.tag.pinned{color:var(--blue);border-color:rgba(96,165,250,.4)}
+.tag.miss{color:var(--amber);border-color:rgba(251,191,36,.4)}
+.st{display:inline-flex;align-items:center;gap:6px}
+.st .dot{width:6px;height:6px;border-radius:50%;background:var(--dim2)}
+.st.done,.st.stop{color:var(--green)} .st.done .dot,.st.stop .dot{background:var(--green)}
+.st.length{color:var(--amber)} .st.length .dot{background:var(--amber)}
+.st.tool_calls{color:var(--violet)} .st.tool_calls .dot{background:var(--violet)}
+.st.abort,.st.error{color:var(--red)} .st.abort .dot,.st.error .dot{background:var(--red)}
+footer{color:var(--dim2);font-size:12px;text-align:center;padding:10px 0 18px}
 </style>
 </head>
 <body>
-<header><h1>\u26a1 shifter-780m</h1><span class="sub" id="model">\u2026</span>
-<span class="sub" style="margin-left:auto">GPU <span id="gpu">\u2013</span></span></header>
+<header>
+  <div class="brand">\u26a1 shifter<b>-780m</b></div>
+  <span class="sub" id="model">\u2026</span>
+  <span style="margin-left:auto;display:flex;gap:10px;align-items:center">
+    <span class="pill" id="status"><span class="dot"></span><span id="status-text">idle</span></span>
+    <span class="pill">GPU&nbsp;<b id="gpu" style="color:var(--fg)">\u2013</b></span>
+  </span>
+</header>
 <main>
+<section class="panel">
+  <div class="state-top">
+    <div><div class="state-label">Model state</div><div class="state-activity" id="activity">Idle</div></div>
+    <div class="state-right" id="state-right"></div>
+  </div>
+  <div class="ctxbar"><div class="ctxfill" id="ctxfill"></div></div>
+  <div class="ctxmeta"><span id="ctx-text">context \u2013</span><span id="ctx-cap"></span></div>
+</section>
 <div class="cards" id="cards"></div>
-<section><h2>Decode speed \u2014 last 100 requests</h2>
+<section class="panel"><h2 class="sec">Throughput \u2014 last 100 requests</h2>
 <canvas id="chart"></canvas>
-<div class="legend"><span><i style="background:#f78166"></i>decode tok/s</span>
-<span><i style="background:#58a6ff"></i>prefill tok/s</span></div></section>
-<section><h2>Recent requests</h2>
-<table><thead><tr><th>#</th><th>time</th><th>prompt</th><th>cached</th><th>out</th>
-<th>prefill tok/s</th><th>decode tok/s</th><th>cache</th><th>finish</th></tr></thead>
+<div class="legend"><span><i style="background:#4ade80"></i>decode tok/s</span>
+<span><i style="background:#60a5fa"></i>prefill tok/s</span></div></section>
+<section class="panel"><h2 class="sec">Recent requests</h2>
+<table><thead><tr><th>time</th><th>status</th><th>in</th><th>cached</th><th>out</th>
+<th>prefill t/s</th><th>decode t/s</th><th>cache</th></tr></thead>
 <tbody id="rows"></tbody></table></section>
 </main>
 <footer>metadata only \u2014 no prompt or response text is recorded</footer>
 <script>
 const $=id=>document.getElementById(id);
 const fmt=n=>n>=1e6?(n/1e6).toFixed(2)+"M":n>=1e3?(n/1e3).toFixed(1)+"k":String(n);
-const ago=t=>{const s=Math.max(0,Date.now()/2-t);if(s<60)return Math.round(s)+"s ago";
-  if(s<3600)return Math.round(s/60)+"m ago";return Math.round(s/3600)+"h ago";};
-function card(v,l){return `<div class="card"><div class="v">${v}</div><div class="l">${l}</div></div>`;}
+const hhmmss=t=>new Date(t).toTimeString().slice(0,8);
+const ICONS={
+ chip:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+ gauge:'<path d="M12 15l4-6"/><path d="M4 18a9 9 0 1 1 16 0"/>',
+ gpu:'<rect x="3" y="7" width="18" height="10" rx="2"/><circle cx="9" cy="12" r="2.2"/><path d="M15 10v4M18 10v4"/>',
+ inbox:'<path d="M12 3v10m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
+ outbox:'<path d="M12 21V11m0 0l-4 4m4-4l4 4"/><path d="M4 7V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2"/>',
+ db:'<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+ bolt:'<path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/>',
+ clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>'};
+const icon=n=>`<svg viewBox="0 0 24 24">${ICONS[n]||""}</svg>`;
+let gpuHist=[];
+function spark(cv,data,col){
+  const dpr=window.devicePixelRatio||1,w=cv.clientWidth||200,h=cv.clientHeight||34;
+  cv.width=w*dpr;cv.height=h*dpr;const g=cv.getContext("2d");g.scale(dpr,dpr);g.clearRect(0,0,w,h);
+  if(data.length<2)return;
+  const max=Math.max(1e-9,...data)*1.15;
+  g.beginPath();
+  data.forEach((v,i)=>{const x=i/(data.length-1)*w,y=h-3-v/max*(h-6);i?g.lineTo(x,y):g.moveTo(x,y);});
+  g.strokeStyle=col;g.lineWidth=1.6;g.stroke();
+  g.lineTo(w,h);g.lineTo(0,h);g.closePath();
+  const grad=g.createLinearGradient(0,0,0,h);grad.addColorStop(0,col+"33");grad.addColorStop(1,col+"00");
+  g.fillStyle=grad;g.fill();}
+function card(ic,label,v,unit,s,sparkData,sparkCol){
+  return `<div class="card"><div class="head">${icon(ic)}${label}</div>
+  <div class="v">${v}${unit?`<small>${unit}</small>`:""}</div>
+  ${s?`<div class="s">${s}</div>`:""}
+  ${sparkData&&sparkData.length>1?`<canvas data-spark='${JSON.stringify(sparkData)}' data-col="${sparkCol||"#4ade80"}"></canvas>`:""}</div>`;}
 function render(d){
   $("model").textContent=d.model+" \u00b7 "+fmt(d.capacity)+" ctx";
   $("gpu").textContent=d.gpu_busy_percent==null?"\u2013":d.gpu_busy_percent+"%";
+  const busy=!!d.busy;
+  $("status").className="pill"+(busy?" on":"");
+  $("status-text").textContent=busy?"generating":"idle";
   const t=d.totals,h=d.cache_hits||{};
+  const fresh=Math.max(0,t.prompt_tokens-t.cached_tokens);
   const cachedPct=t.prompt_tokens?Math.round(100*t.cached_tokens/t.prompt_tokens):0;
+  const last=(d.recent||[]).slice(-1)[0]||{};
+  $("activity").textContent=busy?"Generating":"Idle";
+  $("state-right").textContent=busy&&last.t?hhmmss(last.t*1000)+" \u00b7 "+(last.tok_s||0)+" tok/s":"";
+  const cl=d.context_len||0,pct=d.capacity?Math.min(100,100*cl/d.capacity):0;
+  $("ctxfill").style.width=pct+"%";
+  $("ctx-text").textContent="context "+fmt(cl)+" tokens ("+pct.toFixed(1)+"%)";
+  $("ctx-cap").textContent="capacity "+fmt(d.capacity);
+  if(d.gpu_busy_percent!=null){gpuHist.push(d.gpu_busy_percent);if(gpuHist.length>80)gpuHist.shift();}
+  const speedHist=(d.recent||[]).map(x=>x.tok_s||0);
   $("cards").innerHTML=[
-    card(fmt(d.requests),"requests"),
-    card(fmt(t.prompt_tokens)+" <small>in</small>","prompt tokens"),
-    card(fmt(t.completion_tokens)+" <small>out</small>","completion tokens"),
-    card(t.tok_s+" <small>avg</small>","decode tok/s (session)"),
-    card(t.prefill_tok_s+" <small>avg</small>","prefill tok/s (session)"),
-    card(cachedPct+"%","cache hit rate"),
-    card(t.spec_drafted?(100*t.spec_accept).toFixed(0)+"%":"\u2013","spec acceptance"),
-    card(fmt(Math.round(d.uptime_s))+"s","uptime")
+    card("chip","Model",`<span style="font-size:15px">${d.model}</span>`,"",
+      `capacity <b>${fmt(d.capacity)}</b> \u00b7 requests <b>${fmt(d.requests)}</b>`),
+    card("gauge","Decode speed",t.tok_s,"tok/s",
+      `prefill avg <b>${t.prefill_tok_s}</b> tok/s`,speedHist,"#4ade80"),
+    card("gpu","GPU load",d.gpu_busy_percent==null?"\u2013":d.gpu_busy_percent,"%",
+      "GPU busy",gpuHist,"#60a5fa"),
+    card("inbox","Input tokens",fmt(fresh),"",
+      `cache reads <b>${fmt(t.cached_tokens)}</b> (${cachedPct}% hit)`),
+    card("outbox","Output tokens",fmt(t.completion_tokens),"",
+      `per request <b>${d.requests?fmt(Math.round(t.completion_tokens/d.requests)):"\u2013"}</b>`),
+    card("db","Cache",cachedPct,"%",
+      Object.entries(h).map(([k,v])=>`${k} ${v}`).join(" \u00b7 ")||"\u2013"),
+    card("bolt","Speculative",t.spec_drafted?(100*t.spec_accept).toFixed(0)+"%":"\u2013","",
+      t.spec_drafted?`accepted <b>${fmt(t.spec_accepted)}</b> / drafted ${fmt(t.spec_drafted)}`:"drafting disabled"),
+    card("clock","Session",fmt(d.requests),"req",
+      `uptime <b>${fmt(Math.round(d.uptime_s))}s</b> \u00b7 decoding ${fmt(Math.round(t.decode_s))}s`)
   ].join("");
-  const r=d.recent||[];
-  $("rows").innerHTML=r.slice().reverse().map(x=>
-    `<tr><td>${x.n}</td><td>${ago(x.t*1000)}</td><td>${fmt(x.prompt_tokens)}</td>`+
-    `<td>${fmt(x.cached_tokens)}</td><td>${fmt(x.completion_tokens)}</td>`+
+  document.querySelectorAll("canvas[data-spark]").forEach(cv=>
+    spark(cv,JSON.parse(cv.dataset.spark),cv.dataset.col));
+  const r=(d.recent||[]).slice(-10).reverse();
+  $("rows").innerHTML=r.map(x=>{
+    const xf=Math.max(0,x.prompt_tokens-x.cached_tokens);
+    return `<tr><td>${hhmmss(x.t*1000)}</td>`+
+    `<td><span class="st ${x.finish}"><span class="dot"></span>${x.finish}</span></td>`+
+    `<td>${fmt(xf)}</td><td>${fmt(x.cached_tokens)}</td><td>${fmt(x.completion_tokens)}</td>`+
     `<td>${x.prefill_tok_s||"\u2013"}</td><td>${x.tok_s||"\u2013"}</td>`+
-    `<td><span class="tag ${x.cache}">${x.cache}</span></td><td>${x.finish}</td></tr>`).join("");
-  draw(r);}
+    `<td><span class="tag ${x.cache}">${x.cache}</span></td></tr>`;}).join("");
+  draw(d.recent||[]);}
 function draw(r){
   const c=$("chart"),dpr=window.devicePixelRatio||1;
   const w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;
   const g=c.getContext("2d");g.scale(dpr,dpr);g.clearRect(0,0,w,h);
   if(r.length<2)return;
-  const series=[{k:"tok_s",col:"#f78166"},{k:"prefill_tok_s",col:"#58a6ff"}];
+  const series=[{k:"tok_s",col:"#4ade80"},{k:"prefill_tok_s",col:"#60a5fa"}];
   const max=Math.max(1,...r.flatMap(x=>series.map(s=>x[s.k]||0)))*1.1;
   for(const s of series){
-    g.beginPath();g.strokeStyle=s.col;g.lineWidth=1.5;
+    g.beginPath();g.strokeStyle=s.col;g.lineWidth=1.6;
     r.forEach((x,i)=>{const px=i/(r.length-1)*w,py=h-(x[s.k]||0)/max*h;
       i?g.lineTo(px,py):g.moveTo(px,py);});
-    g.stroke();}}
+    g.stroke();
+    g.lineTo(w,h);g.lineTo(0,h);g.closePath();
+    const grad=g.createLinearGradient(0,0,0,h);
+    grad.addColorStop(0,s.col+"26");grad.addColorStop(1,s.col+"00");
+    g.fillStyle=grad;g.fill();}}
 async function tick(){
   try{render(await (await fetch("/stats")).json());}catch(e){}
   setTimeout(tick,1500);}
@@ -196,4 +310,3 @@ tick();
 </script>
 </body>
 </html>"""
-

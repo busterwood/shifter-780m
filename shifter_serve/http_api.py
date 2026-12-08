@@ -122,7 +122,12 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": self.model.name, "object": "model", "owned_by": "local",
                  "max_model_len": self.model.engine.capacity}]})
         elif api_path(self.path) == "/stats":
-            self.send_json(200, self.stats_rec.snapshot())
+            snap = self.stats_rec.snapshot()
+            try:
+                snap["context_len"] = len(self.model.engine.tokens)
+            except Exception:
+                snap["context_len"] = None
+            self.send_json(200, snap)
         elif api_path(self.path) == "":
             data = dashboard_html().encode()
             self.send_response(200)
@@ -140,6 +145,9 @@ class Handler(BaseHTTPRequestHandler):
         self._stream_done = False
         self._stream_open = False
         self._responded = False
+        busy = self.stats_rec is not None  # dashboard "generating" state (set by app.main)
+        if busy:
+            self.stats_rec.begin()
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -167,6 +175,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(400, str(e), "invalid_request_error")
         except Exception as e:  # engine failure or any other server fault
             self._send_error(500, str(e), "server_error")
+        finally:
+            if busy:
+                self.stats_rec.end()
 
     def sse(self, obj):
         data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
