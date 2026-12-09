@@ -131,6 +131,7 @@ def main():
     Handler.model = Model(args)
     Handler.stats_rec = Stats(Handler.model.name, args.capacity,
                               log_path=args.stats_log or "")
+    Handler.model.live_stats = Handler.stats_rec
     loadSec = time.time() - tLoad
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     url = _http_url(args.host, srv.server_address[1])

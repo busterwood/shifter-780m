@@ -68,6 +68,7 @@ DEFAULT_MAX_TOKENS = 0
 
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+    live_stats = None         # set to the Stats collector by main() for live dashboard telemetry
 
     def __init__(self, args):
         g = None
@@ -163,6 +164,7 @@ class Model:
         self._bg_event = threading.Event()
         self._bg_stop = False
         self._latest_convos: "OrderedDict[str, dict]" = OrderedDict()
+        self.live_stats = None   # set to the Stats collector by main() for live dashboard telemetry
         self._convo_rev = 0
         self._bg_candidate = None
         self._bg_promoted_info = None
@@ -899,6 +901,8 @@ class Model:
                 return close_id if budget["active"] and budget["left"] <= 0 else None
         with e.lock:
             t0 = time.time()
+            if self.live_stats:
+                self.live_stats.live_start()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
             if ephemeral:
                 fed = len(prompt_ids)
@@ -913,6 +917,8 @@ class Model:
                                 progress_cb=on_progress, images=images,
                                 preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
                 t1 = time.time()
+                if self.live_stats:
+                    self.live_stats.live_prefill_done(t1 - t0)
                 gen = e.generate(limit, self.sampling(body),
                                  reasoning_budget=force_token if budget is not None else None,
                                  budget_active=(lambda: budget["active"]) if budget is not None else None,
@@ -930,6 +936,8 @@ class Model:
                     tok, consumed = item if budget is not None else (item, True)
                     if t1 is None:
                         t1 = time.time()
+                        if self.live_stats:
+                            self.live_stats.live_decode_start(t1)
                     if tok in self.eos:
                         finish = "stop"
                         clean = True
@@ -937,6 +945,8 @@ class Model:
                     if not consumed:
                         break
                     out.append(tok)
+                    if self.live_stats:
+                        self.live_stats.live_token()
                     canonical_close = budget is not None and budget["active"] and tok == close_id
                     if budget is not None and budget["active"] and not canonical_close:
                         budget["left"] -= 1
@@ -969,6 +979,8 @@ class Model:
                     clean = True
             finally:
                 gen.close()
+                if self.live_stats:
+                    self.live_stats.live_end()
                 if not clean and not ephemeral:
                     # Rewind past the discarded partial answer so the live prefix
                     # cache still matches the next request for this conversation.

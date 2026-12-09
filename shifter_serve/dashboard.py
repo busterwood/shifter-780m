@@ -47,6 +47,8 @@ class Stats:
         self.cache_hits = {}   # live/active/pinned/disk/miss -> count
         self.finishes = {}     # stop/length/tool_calls -> count
         self.busy = 0          # in-flight requests (dashboard "generating" state)
+        self.live = {"active": False, "out_tokens": 0, "decode_start": 0.0,
+                     "prefill_s": 0.0, "t0": 0.0}
 
     def begin(self):
         with self.lock:
@@ -55,6 +57,27 @@ class Stats:
     def end(self):
         with self.lock:
             self.busy = max(0, self.busy - 1)
+
+    def live_start(self):
+        with self.lock:
+            self.live.update(active=True, out_tokens=0, decode_start=0.0,
+                             prefill_s=0.0, t0=time.time())
+
+    def live_prefill_done(self, prefill_s):
+        with self.lock:
+            self.live["prefill_s"] = prefill_s
+
+    def live_decode_start(self, when):
+        with self.lock:
+            self.live["decode_start"] = when
+
+    def live_token(self):
+        with self.lock:
+            self.live["out_tokens"] += 1
+
+    def live_end(self):
+        with self.lock:
+            self.live["active"] = False
 
     def record(self, stats, finish, ephemeral=False):
         s = stats
@@ -98,9 +121,15 @@ class Stats:
         tot["prefill_tok_s"] = round(tot["prefilled"] / tot["prefill_s"], 1) if tot["prefill_s"] > 0 else 0.0
         tot["tok_s"] = round(tot["completion_tokens"] / tot["decode_s"], 1) if tot["decode_s"] > 0 else 0.0
         tot["spec_accept"] = round(tot["spec_accepted"] / tot["spec_drafted"], 3) if tot["spec_drafted"] else 0.0
+        live = dict(self.live)
+        if live["active"]:
+            now = time.time()
+            if live["decode_start"]:
+                live["tok_s"] = round(live["out_tokens"] / max(1e-6, now - live["decode_start"]), 1)
+            live["elapsed_s"] = round(now - live["t0"], 1)
         return {"model": self.name, "capacity": self.capacity,
                 "uptime_s": round(time.time() - self.started, 1),
-                "busy": busy,
+                "busy": busy, "live": live,
                 "gpu_busy_percent": gpu_busy_percent(),
                 "requests": self.n, "totals": tot, "cache_hits": hits, "finishes": fin,
                 "recent": recent}
@@ -120,11 +149,11 @@ def dashboard_html():
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
 font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
-header{display:flex;align-items:center;gap:14px;padding:13px 24px;border-bottom:1px solid var(--border);
-background:rgba(10,12,15,.75);position:sticky;top:0;backdrop-filter:blur(10px);z-index:5}
+header{border-bottom:1px solid var(--border);background:rgba(10,12,15,.75);position:sticky;top:0;
+backdrop-filter:blur(10px);z-index:5}
+header .bar{display:flex;align-items:center;gap:14px;padding:13px 24px;max-width:1280px;margin:0 auto}
 .brand{font-size:15px;font-weight:700;letter-spacing:.02em;white-space:nowrap}
 .brand b{color:var(--green)}
-header .sub{color:var(--dim);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pill{display:inline-flex;align-items:center;gap:7px;padding:5px 13px;border-radius:999px;
 border:1px solid var(--border2);background:var(--panel);font-size:12.5px;color:var(--dim);white-space:nowrap}
 .pill .dot{width:7px;height:7px;border-radius:50%;background:var(--dim2)}
@@ -138,6 +167,9 @@ padding:16px 18px;margin-bottom:16px}
 .state-label{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
 .state-activity{font-size:15px;font-weight:600;margin-top:4px}
 .state-right{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums;text-align:right}
+.state-meta{color:var(--dim);font-size:13px;margin-top:6px;font-variant-numeric:tabular-nums;
+overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.state-meta b{color:var(--fg);font-weight:600}
 .ctxbar{height:6px;border-radius:3px;background:var(--panel2);margin-top:14px;overflow:hidden}
 .ctxfill{height:100%;width:0;border-radius:3px;background:linear-gradient(90deg,var(--green),var(--cyan));
 transition:width .6s}
@@ -181,17 +213,20 @@ footer{color:var(--dim2);font-size:12px;text-align:center;padding:10px 0 18px}
 </head>
 <body>
 <header>
-  <div class="brand">\u26a1 shifter<b>-780m</b></div>
-  <span class="sub" id="model">\u2026</span>
-  <span style="margin-left:auto;display:flex;gap:10px;align-items:center">
-    <span class="pill" id="status"><span class="dot"></span><span id="status-text">idle</span></span>
-    <span class="pill">GPU&nbsp;<b id="gpu" style="color:var(--fg)">\u2013</b></span>
-  </span>
+  <div class="bar">
+    <div class="brand">\u26a1 shifter<b>-780m</b></div>
+    <span style="margin-left:auto;display:flex;gap:10px;align-items:center">
+      <span class="pill" id="status"><span class="dot"></span><span id="status-text">idle</span></span>
+      <span class="pill">GPU&nbsp;<b id="gpu" style="color:var(--fg)">\u2013</b></span>
+    </span>
+  </div>
 </header>
 <main>
 <section class="panel">
   <div class="state-top">
-    <div><div class="state-label">Model state</div><div class="state-activity" id="activity">Idle</div></div>
+    <div style="min-width:0"><div class="state-label">Model state</div>
+    <div class="state-activity" id="activity">Idle</div>
+    <div class="state-meta" id="state-meta"></div></div>
     <div class="state-right" id="state-right"></div>
   </div>
   <div class="ctxbar"><div class="ctxfill" id="ctxfill"></div></div>
@@ -240,9 +275,10 @@ function card(ic,label,v,unit,s,sparkData,sparkCol){
   ${s?`<div class="s">${s}</div>`:""}
   ${sparkData&&sparkData.length>1?`<canvas data-spark='${JSON.stringify(sparkData)}' data-col="${sparkCol||"#4ade80"}"></canvas>`:""}</div>`;}
 function render(d){
-  $("model").textContent=d.model+" \u00b7 "+fmt(d.capacity)+" ctx";
   $("gpu").textContent=d.gpu_busy_percent==null?"\u2013":d.gpu_busy_percent+"%";
-  const busy=!!d.busy;
+  const busy=!!d.busy,live=d.live||{},liveActive=!!live.active;
+  const liveTokS=liveActive&&live.tok_s!=null?live.tok_s:null;
+  const liveOut=liveActive?(live.out_tokens||0):0;
   $("status").className="pill"+(busy?" on":"");
   $("status-text").textContent=busy?"generating":"idle";
   const t=d.totals,h=d.cache_hits||{};
@@ -250,23 +286,23 @@ function render(d){
   const cachedPct=t.prompt_tokens?Math.round(100*t.cached_tokens/t.prompt_tokens):0;
   const last=(d.recent||[]).slice(-1)[0]||{};
   $("activity").textContent=busy?"Generating":"Idle";
-  $("state-right").textContent=busy&&last.t?hhmmss(last.t*1000)+" \u00b7 "+(last.tok_s||0)+" tok/s":"";
+  $("state-meta").innerHTML=`${d.model} \u00b7 capacity <b>${fmt(d.capacity)}</b> \u00b7 requests <b>${fmt(d.requests)}</b>`;
+  $("state-right").textContent=busy?(liveTokS!=null?liveTokS+" tok/s":(last.tok_s||0)+" tok/s"):"";
   const cl=d.context_len||0,pct=d.capacity?Math.min(100,100*cl/d.capacity):0;
   $("ctxfill").style.width=pct+"%";
   $("ctx-text").textContent="context "+fmt(cl)+" tokens ("+pct.toFixed(1)+"%)";
   $("ctx-cap").textContent="capacity "+fmt(d.capacity);
   if(d.gpu_busy_percent!=null){gpuHist.push(d.gpu_busy_percent);if(gpuHist.length>80)gpuHist.shift();}
-  const speedHist=(d.recent||[]).map(x=>x.tok_s||0);
   $("cards").innerHTML=[
-    card("chip","Model",`<span style="font-size:15px">${d.model}</span>`,"",
-      `capacity <b>${fmt(d.capacity)}</b> \u00b7 requests <b>${fmt(d.requests)}</b>`),
-    card("gauge","Decode speed",t.tok_s,"tok/s",
-      `prefill avg <b>${t.prefill_tok_s}</b> tok/s`,speedHist,"#4ade80"),
+    card("chip","Prefill speed",last.prefill_tok_s||"\u2013","tok/s",
+      `session avg <b>${t.prefill_tok_s}</b> tok/s`),
+    card("gauge","Decode speed",liveTokS!=null?liveTokS:(last.tok_s||"\u2013"),"tok/s",
+      `session avg <b>${t.tok_s}</b> tok/s`),
     card("gpu","GPU load",d.gpu_busy_percent==null?"\u2013":d.gpu_busy_percent,"%",
       "GPU busy",gpuHist,"#60a5fa"),
     card("inbox","Input tokens",fmt(fresh),"",
       `cache reads <b>${fmt(t.cached_tokens)}</b> (${cachedPct}% hit)`),
-    card("outbox","Output tokens",fmt(t.completion_tokens),"",
+    card("outbox","Output tokens",fmt(t.completion_tokens+liveOut),"",
       `per request <b>${d.requests?fmt(Math.round(t.completion_tokens/d.requests)):"\u2013"}</b>`),
     card("db","Cache",cachedPct,"%",
       Object.entries(h).map(([k,v])=>`${k} ${v}`).join(" \u00b7 ")||"\u2013"),
@@ -290,16 +326,34 @@ function draw(r){
   const c=$("chart"),dpr=window.devicePixelRatio||1;
   const w=c.clientWidth,h=c.clientHeight;c.width=w*dpr;c.height=h*dpr;
   const g=c.getContext("2d");g.scale(dpr,dpr);g.clearRect(0,0,w,h);
-  if(r.length<2)return;
+  const padL=44,padR=8,padT=8,padB=20;
+  const iw=w-padL-padR,ih=h-padT-padB;
   const series=[{k:"tok_s",col:"#4ade80"},{k:"prefill_tok_s",col:"#60a5fa"}];
-  const max=Math.max(1,...r.flatMap(x=>series.map(s=>x[s.k]||0)))*1.1;
+  const rawMax=r.length?Math.max(1,...r.flatMap(x=>series.map(s=>x[s.k]||0))):1;
+  const p=Math.pow(10,Math.floor(Math.log10(rawMax*1.05)));
+  const n=rawMax*1.05/p;
+  const max=(n<=1?1:n<=2?2:n<=2.5?2.5:n<=5?5:10)*p;
+  const steps=4;
+  g.font="10.5px Inter,system-ui,sans-serif";
+  for(let i=0;i<=steps;i++){
+    const val=max*i/steps,y=Math.round(padT+ih-val/max*ih)+.5;
+    g.strokeStyle=i?"#1a1f29":"#2d3646";g.lineWidth=1;
+    g.beginPath();g.moveTo(padL,y);g.lineTo(w-padR,y);g.stroke();
+    g.fillStyle="#5b6575";g.textAlign="right";g.textBaseline="middle";
+    g.fillText(String(Math.round(val*10)/10),padL-7,y);
+  }
+  if(r.length<2)return;
+  g.fillStyle="#5b6575";g.textBaseline="top";
+  g.textAlign="left";g.fillText(hhmmss(r[0].t*1000),padL,h-padB+6);
+  g.textAlign="center";g.fillText(hhmmss(r[Math.floor((r.length-1)/2)].t*1000),padL+iw/2,h-padB+6);
+  g.textAlign="right";g.fillText(hhmmss(r[r.length-1].t*1000),w-padR,h-padB+6);
   for(const s of series){
     g.beginPath();g.strokeStyle=s.col;g.lineWidth=1.6;
-    r.forEach((x,i)=>{const px=i/(r.length-1)*w,py=h-(x[s.k]||0)/max*h;
+    r.forEach((x,i)=>{const px=padL+i/(r.length-1)*iw,py=padT+ih-(x[s.k]||0)/max*ih;
       i?g.lineTo(px,py):g.moveTo(px,py);});
     g.stroke();
-    g.lineTo(w,h);g.lineTo(0,h);g.closePath();
-    const grad=g.createLinearGradient(0,0,0,h);
+    g.lineTo(padL+iw,padT+ih);g.lineTo(padL,padT+ih);g.closePath();
+    const grad=g.createLinearGradient(0,padT,0,padT+ih);
     grad.addColorStop(0,s.col+"26");grad.addColorStop(1,s.col+"00");
     g.fillStyle=grad;g.fill();}}
 async function tick(){
@@ -310,3 +364,5 @@ tick();
 </script>
 </body>
 </html>"""
+
+
