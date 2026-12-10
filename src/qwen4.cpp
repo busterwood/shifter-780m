@@ -144,6 +144,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
 
+  // Pipelines built from cooperative-matrix/WMMA shaders (RDNA3 only).
+  const bool hasCoop = gpu_.info().cooperativeMatrix;
+
   // Quantization pipelines: K = 256 (H128 C=2), 512, 2048, 4096, 8192
   pipe_["quant_256"] = mk("quant", sizeof(QuantPush), {32u, 0u, 0u, 128u, 2u});
   pipe_["quant_h_256"] = mk("quant", sizeof(QuantPush), {32u, 0u, 1u, 128u, 2u});
@@ -165,15 +168,19 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
-    pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt});
-    pipe_["q4_qsa_attn_b" + std::to_string(bt)] = mk("qwen4_qsa_attn_b", sizeof(QsaAttnBPush), {bt});
+    if (hasCoop) {
+      pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt});
+      pipe_["q4_qsa_attn_b" + std::to_string(bt)] = mk("qwen4_qsa_attn_b", sizeof(QsaAttnBPush), {bt});
+    }
   }
   for (uint32_t bt = 1; bt <= 5; ++bt) {
     pipe_["q4_hc_up_mix_dec" + std::to_string(bt)] = mk("qwen4_hc_up_mix_dec", sizeof(HcUpMixDecPush), {bt, 1u, Rec256});
   }
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push));
-  pipe_["gemm_bf16"] = mk("gemm_bf16", sizeof(Bf16BPush));
-  pipe_["gemm_bf16_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 1u});
+  if (hasCoop) {
+    pipe_["gemm_bf16"] = mk("gemm_bf16", sizeof(Bf16BPush));
+    pipe_["gemm_bf16_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 1u});
+  }
   for (uint32_t lanes : {16u, 32u})
     pipe_["shi4_" + std::to_string(lanes)] = mk("gemv_shi4", sizeof(GemvShi4Push), {lanes});
   pipe_["shi4b_32"] = mk("gemv_shi4_b", sizeof(GemvShi4BPush), {32u, 5u, 0u});
@@ -208,8 +215,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       std::string sb = std::to_string(b);
       pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u});
       pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
-      pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
-      pipe_["exl3_gemm_" + sb + "_128_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u});
+      if (hasCoop) {
+        pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
+        pipe_["exl3_gemm_" + sb + "_128_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u});
+      }
     }
   }
 
@@ -218,17 +227,19 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["outlier_union"] = mk("outlier_union", 24, {Rec4k});
   pipe_["outlier_union_8k"] = mk("outlier_union", 24, {Rec8k});
   pipe_["outlier_gather"] = mk("outlier_gather", 40);
-  pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u, Rec4k});
-  pipe_["gemm_i8_128_h"] = mk("gemm_i8", sizeof(GemmPush), {2u, 1u, Rec4k});
-  pipe_["gemm_i8_128_8k"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u, Rec8k});
-  pipe_["gemm8_32"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u, Rec4k});
-  pipe_["gemm8_32_h"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 1u, Rec4k});
-  pipe_["gemm8_32_8k"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u, Rec8k});
-  pipe_["gemm14_16"] = mk("gemm", sizeof(GemmPush), {14u, 16u, 0u, Rec4k});
-  pipe_["gemm14_32"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 0u, Rec4k});
-  pipe_["gemm14_32_h"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 1u, Rec4k});
-  pipe_["gemm128_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u});
-  pipe_["gemm128_h_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u});
+  if (hasCoop) {
+    pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u, Rec4k});
+    pipe_["gemm_i8_128_h"] = mk("gemm_i8", sizeof(GemmPush), {2u, 1u, Rec4k});
+    pipe_["gemm_i8_128_8k"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u, Rec8k});
+    pipe_["gemm8_32"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u, Rec4k});
+    pipe_["gemm8_32_h"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 1u, Rec4k});
+    pipe_["gemm8_32_8k"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u, Rec8k});
+    pipe_["gemm14_16"] = mk("gemm", sizeof(GemmPush), {14u, 16u, 0u, Rec4k});
+    pipe_["gemm14_32"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 0u, Rec4k});
+    pipe_["gemm14_32_h"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 1u, Rec4k});
+    pipe_["gemm128_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u});
+    pipe_["gemm128_h_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u});
+  }
 
   // GDN (Qwen4: tiled kh = h % 16, sigmoid gate)
   pipe_["gdn_conv"] = mk("gdn_conv", sizeof(ConvPush));
@@ -236,23 +247,28 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
   pipe_["gdn_rec_q4"] = mk("gdn_rec", sizeof(RecPush), {1u});
   pipe_["gdn_rec_s_q4"] = mk("gdn_rec_s", sizeof(RecSPush), {1u});
-  pipe_["gdn_rec_b_q4"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u, 1u});
+  if (hasCoop)
+    pipe_["gdn_rec_b_q4"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u, 1u});
 
   // Dense Attention + QSA Lightning Indexer
   pipe_["attn_prep"] = mk("attn_prep", sizeof(PrepPush));
   pipe_["attn_dec"] = mk("attn_dec", sizeof(AttnPush));
   pipe_["attn_merge"] = mk("attn_merge", sizeof(MergePush));
-  pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u});
-  pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u});
-  pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u});
+  if (hasCoop) {
+    pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u});
+    pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u});
+    pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u});
+  }
   pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
   pipe_["q4_qsa_pool"] = mk("qwen4_qsa_pool", sizeof(QsaPoolPush));
   pipe_["q4_qsa_score"] = mk("qwen4_qsa_score", sizeof(QsaScorePush));
-  pipe_["q4_qsa_score_wmma"] = mk("qwen4_qsa_score_wmma", sizeof(QsaScoreWmmaPush));
+  if (hasCoop)
+    pipe_["q4_qsa_score_wmma"] = mk("qwen4_qsa_score_wmma", sizeof(QsaScoreWmmaPush));
   pipe_["q4_qsa_topk"] = mk("qwen4_qsa_topk", sizeof(QsaTopkPush));
   pipe_["q4_qsa_union"] = mk("qwen4_qsa_union", sizeof(QsaUnionPush));
-  pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa", sizeof(QsaFaPush), {1u});
+  if (hasCoop)
+    pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa", sizeof(QsaFaPush), {1u});
   pipe_["q4_qsa_merge"] = mk("qwen4_qsa_merge", sizeof(QsaMergePush));
   pipe_["q4_qsa_attn_dec"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {1u, 0u});
   pipe_["q4_qsa_attn_pf"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 0u});
@@ -265,8 +281,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["q4_hc_silu"] = mk("qwen4_hc_silu", sizeof(HcSiluPush));
   pipe_["q4_hc_silu_quant"] = mk("qwen4_hc_silu_quant", sizeof(HcSiluQuantPush));
   pipe_["q4_hc_inject"] = mk("qwen4_hc_inject", sizeof(HcInjectPush));
-  pipe_["q4_hc_up_mix_gemm"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 0u});
-  pipe_["q4_hc_up_mix_gemm_h"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 1u});
+  if (hasCoop) {
+    pipe_["q4_hc_up_mix_gemm"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 0u});
+    pipe_["q4_hc_up_mix_gemm_h"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 1u});
+  }
   pipe_["q4_hc_mix"] = mk("qwen4_hc_mix", sizeof(HcMixPush), {0u, 0u});
   pipe_["q4_hc_mix_h"] = mk("qwen4_hc_mix", sizeof(HcMixPush), {1u, 0u});
   pipe_["q4_hc_combine"] = mk("qwen4_hc_combine", sizeof(HcCombinePush), {0u, 0u, 0u});
@@ -311,8 +329,12 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     }
   }
 
-  if (!opt_.mmproj.empty())
+  if (!opt_.mmproj.empty()) {
+    if (!hasCoop)
+      throw sq::Error("vision (--mmproj) requires VK_KHR_cooperative_matrix; "
+                      "pass --mmproj none on RDNA2");
     vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
+  }
 
   qwen4_upload_weights();
 
@@ -976,9 +998,22 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         MergePush mg{R("part"), gateBase, R("attn_o"), chunks, maxPos, 0, c.heads, AttnChunk};
         gpu_.dispatch(pipe_["attn_merge"], mg, c.heads);
       } else {
-        uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
-        AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks};
-        gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(T)), at, c.kvHeads, chunks);
+        const uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
+        if (gpu_.info().cooperativeMatrix) {
+          AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks};
+          gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(T)), at, c.kvHeads, chunks);
+        } else {
+          // RDNA2: one attn_dec dispatch per verify token. chunksT <= chunks so
+          // attn_dec.comp:108 (p.n - chunk*CHUNK) never underflows.
+          for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t nt = pos0 + t + 1;
+            const uint32_t chunksT = (nt + AttnChunk - 1) / AttnChunk;
+            AttnPush at{R("q") + uint64_t(t) * c.heads * 256u * 4u, kc, vc,
+                        R("part") + uint64_t(t) * c.heads * chunks * 258u * 4u,
+                        c.heads, c.kvHeads, nt, opt_.capacity, chunks};
+            gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunksT);
+          }
+        }
         gpu_.barrier();
         MergePush mg{R("part"), gateBase, R("attn_o"), chunks, pos0 + 1, QW, c.heads, AttnChunk};
         gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, T);
@@ -993,14 +1028,15 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       QsaTopkPush tk{R("qsa_scores"), R("qsa_sel"), pos0, scoreStride, QsaTopPools};
       gpu_.dispatch(pipe_["q4_qsa_topk"], tk, T);
       gpu_.barrier();
-      if (!verifyMode) {
+      if (!verifyMode || !gpu_.info().cooperativeMatrix) {
         const uint32_t chunks = QsaTopPools / 32u; // 16 chunks of 32 pools (128 cells each)
         QsaAttnPush sa{R("q"), kc, vc, R("qsa_sel"), R("part"), gateBase,
                        c.heads, c.kvHeads, pos0, opt_.capacity, chunks, QsaTopPools, QW};
         gpu_.dispatch(pipe_["q4_qsa_attn_dec"], sa, c.kvHeads, chunks, T);
         gpu_.barrier();
+        // Verify tokens are gated per row, so gateStride must be QW (not 0).
         MergePush mg{R("part"), gateBase, R("attn_o"), chunks, (chunks - 1u) * 128u + 1u,
-                     0u, c.heads, 128u};
+                     verifyMode ? QW : 0u, c.heads, 128u};
         gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, T);
       } else {
         // Grouped WMMA QSA attention across all T verify tokens (loads shared KV union ONCE!)
@@ -2121,6 +2157,23 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     qwen4_step(ids[0], -1);
     return;
   }
+  // Batched prefill needs WMMA GEMM/attention pipelines (RDNA3 only). On RDNA2
+  // feed tokens one at a time through the decode path; output is identical,
+  // prefill is slower (this is the pre-DMA fallback, not a benchmark path).
+  if (!gpu_.info().cooperativeMatrix || std::getenv("ENGINE_SERIAL_PREFILL")) {
+    if (hasImages)
+      throw sq::Error("multimodal prefill requires VK_KHR_cooperative_matrix");
+    for (uint32_t k = 0; k < nAll; ++k) {
+      auto logits = qwen4_step(ids[k], -1);
+      if (lpTargets_ && k < lpOut_.size() && (*lpTargets_)[k] < logits.size()) {
+        double m = *std::max_element(logits.begin(), logits.end()), z = 0.0;
+        for (float v : logits) z += std::exp(double(v) - m);
+        lpOut_[k] = float(logits[(*lpTargets_)[k]] - m - std::log(z));
+      }
+      emit_prefill_progress(k, 1u, nAll, 1u, 1u);
+    }
+    return;
+  }
 
   std::vector<const ImageSpan *> sortedImgs;
   if (hasImages) {
@@ -2522,8 +2575,17 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
     }
     if (idx < nMtp) {
       uint32_t rem = nMtp - idx;
-      qwen4_mtp_kv(batch_.address + boff_["mtp_emb"] + uint64_t(idx) * H * 4,
-                   specHiddens_.address, rem, pos_, rem > 1, false);
+      if (rem > 1 && !gpu_.info().cooperativeMatrix) {
+        // RDNA2: qwen4_mtp_kv's batched path is a WMMA GEMM; run it per token,
+        // advancing both the embedding and the hidden-state source.
+        for (uint32_t k = 0; k < rem; ++k) {
+          qwen4_mtp_kv(batch_.address + boff_["mtp_emb"] + uint64_t(idx + k) * H * 4,
+                       specHiddens_.address + uint64_t(k) * HCD * 4, 1, pos_ + k, false, false);
+        }
+      } else {
+        qwen4_mtp_kv(batch_.address + boff_["mtp_emb"] + uint64_t(idx) * H * 4,
+                     specHiddens_.address, rem, pos_, rem > 1, false);
+      }
     }
   }
 

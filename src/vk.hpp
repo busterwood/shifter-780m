@@ -105,12 +105,20 @@ public:
 
   template <class T> void dispatch(const Pipeline &p, const T &push, uint32_t gx,
                                    uint32_t gy = 1, uint32_t gz = 1) {
+    // Checked before sizeof(T) != p.push: pipe_[key] default-inserts an empty
+    // pipeline (push == 0), so an unavailable pipeline must fail on its own.
+    if (p.pipeline == VK_NULL_HANDLE)
+      throw Error("attempted dispatch of unavailable pipeline (requires cooperativeMatrix): " +
+                  p.name);
     if (sizeof(T) != p.push)
       throw Error("push constant size mismatch for " + p.name);
     dispatch(p, static_cast<const void *>(&push), gx, gy, gz);
   }
   template <class T> void dispatch_indirect(const Pipeline &p, const T &push, const Buffer &buf,
                                             std::size_t off) {
+    if (p.pipeline == VK_NULL_HANDLE)
+      throw Error("attempted dispatch of unavailable pipeline (requires cooperativeMatrix): " +
+                  p.name);
     if (sizeof(T) != p.push)
       throw Error("push constant size mismatch for " + p.name);
     dispatch_indirect(p, static_cast<const void *>(&push), buf, off);

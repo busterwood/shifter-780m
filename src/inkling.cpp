@@ -78,6 +78,8 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
+  // Pipelines built from cooperative-matrix/WMMA shaders (RDNA3 only).
+  const bool hasCoop = gpu_.info().cooperativeMatrix;
   for (uint32_t k : {c.expertFf, c.hidden, c.heads * c.headDim}) {
     if (k % 128 == 0) {
       uint32_t cb = (k == 2304u || k == 3072u) ? 3u : 1u;
@@ -103,24 +105,28 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   pipe_["shi4_4"] = mk("gemv_shi4", sizeof(GemvShi4Push), {4u});
   pipe_["shi4_b8_h"] = mk("gemv_shi4_b", sizeof(GemvShi4BPush), {8u, 8u, 1u});
   pipe_["shi4_b4_h"] = mk("gemv_shi4_b", sizeof(GemvShi4BPush), {4u, 8u, 1u});
-  pipe_["gemm8_32"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u});
-  pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
-  pipe_["gemm_i8_128_h"] = mk("gemm_i8", sizeof(GemmPush), {2u, 1u});
-  pipe_["gemm14_16"] = mk("gemm", sizeof(GemmPush), {14u, 16u, 0u});
-  pipe_["gemm14_32"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 0u});
-  pipe_["gemm14_32_h"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 1u});
-  pipe_["gemm128_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u});
-  pipe_["gemm128_14_h"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u});
+  if (hasCoop) {
+    pipe_["gemm8_32"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u});
+    pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
+    pipe_["gemm_i8_128_h"] = mk("gemm_i8", sizeof(GemmPush), {2u, 1u});
+    pipe_["gemm14_16"] = mk("gemm", sizeof(GemmPush), {14u, 16u, 0u});
+    pipe_["gemm14_32"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 0u});
+    pipe_["gemm14_32_h"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 1u});
+    pipe_["gemm128_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u});
+    pipe_["gemm128_14_h"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u});
+  }
   pipe_["rmsnorm_f32"] = mk("rmsnorm", sizeof(NormPush), {1u, 0u, 0u});
   pipe_["rmsnorm_f32_h"] = mk("rmsnorm", sizeof(NormPush), {1u, 1u, 0u});
   pipe_["rmsnorm_f32_oh"] = mk("rmsnorm", sizeof(NormPush), {1u, 0u, 1u});
   pipe_["rmsnorm_f32_hh"] = mk("rmsnorm", sizeof(NormPush), {1u, 1u, 1u});
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push), {0u});
   pipe_["gemv_f32"] = mk("gemv_bf16", sizeof(Bf16Push), {1u});
-  pipe_["gemm_bf16"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 0u});
-  pipe_["gemm_bf16_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 1u});
-  pipe_["gemm_f32"] = mk("gemm_bf16", sizeof(Bf16BPush), {1u, 0u});
-  pipe_["gemm_f32_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {1u, 1u});
+  if (hasCoop) {
+    pipe_["gemm_bf16"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 0u});
+    pipe_["gemm_bf16_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {0u, 1u});
+    pipe_["gemm_f32"] = mk("gemm_bf16", sizeof(Bf16BPush), {1u, 0u});
+    pipe_["gemm_f32_h"] = mk("gemm_bf16", sizeof(Bf16BPush), {1u, 1u});
+  }
   pipe_["outlier_union"] = mk("outlier_union", 24);
   pipe_["outlier_gather"] = mk("outlier_gather", 40);
   pipe_["group"] = mk("group", sizeof(GroupPush));
@@ -145,8 +151,10 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   pipe_["inkling_ctrl_apply"] = mk("inkling_ctrl_apply", sizeof(CtrlApplyPush), {1u});
   for (uint32_t bt = 2; bt <= MaxVerify; ++bt)
     pipe_["inkling_ctrl_apply_b" + std::to_string(bt)] = mk("inkling_ctrl_apply", sizeof(CtrlApplyPush), {bt});
-  pipe_["inkling_ctrl_gemm"] = mk("inkling_ctrl_gemm", sizeof(CtrlGemmPush), {0u, 0u});
-  pipe_["inkling_ctrl_gemm_hh"] = mk("inkling_ctrl_gemm", sizeof(CtrlGemmPush), {1u, 1u});
+  if (hasCoop) {
+    pipe_["inkling_ctrl_gemm"] = mk("inkling_ctrl_gemm", sizeof(CtrlGemmPush), {0u, 0u});
+    pipe_["inkling_ctrl_gemm_hh"] = mk("inkling_ctrl_gemm", sizeof(CtrlGemmPush), {1u, 1u});
+  }
   pipe_["inkling_sconv"] = mk("inkling_sconv", sizeof(SconvPush), {0u});
   pipe_["inkling_sconv_k"] = mk("inkling_sconv", sizeof(SconvPush), {1u});
   pipe_["inkling_sconv_v"] = mk("inkling_sconv", sizeof(SconvPush), {2u});
@@ -162,12 +170,14 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   pipe_["inkling_attn_prep_h"] = mk("inkling_attn_prep", sizeof(InkAttnPrepPush), {1u, 0u, 1u});
   pipe_["inkling_attn_prep_hh"] = mk("inkling_attn_prep", sizeof(InkAttnPrepPush), {1u, 1u, 1u});
   pipe_["inkling_attn"] = mk("inkling_attn", sizeof(InkAttnPush));
-  for (uint32_t bt = 2; bt <= MaxVerify; ++bt)
-    pipe_["inkling_attn_b" + std::to_string(bt)] = mk("inkling_attn_b", sizeof(InkAttnBPush), {bt});
-  pipe_["inkling_attn_fa"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {0u, 0u});
-  pipe_["inkling_attn_fa_h"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {1u, 0u});
-  pipe_["inkling_attn_fa_s"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {0u, 1u});
-  pipe_["inkling_attn_fa_hs"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {1u, 1u});
+  if (hasCoop) {
+    for (uint32_t bt = 2; bt <= MaxVerify; ++bt)
+      pipe_["inkling_attn_b" + std::to_string(bt)] = mk("inkling_attn_b", sizeof(InkAttnBPush), {bt});
+    pipe_["inkling_attn_fa"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {0u, 0u});
+    pipe_["inkling_attn_fa_h"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {1u, 0u});
+    pipe_["inkling_attn_fa_s"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {0u, 1u});
+    pipe_["inkling_attn_fa_hs"] = mk("inkling_attn_fa", sizeof(InkAttnFaPush), {1u, 1u});
+  }
   pipe_["inkling_attn_fa_merge"] = mk("inkling_attn_fa_merge", sizeof(InkAttnFaMergePush), {0u});
   pipe_["inkling_attn_fa_merge_h"] = mk("inkling_attn_fa_merge", sizeof(InkAttnFaMergePush), {1u});
   pipe_["inkling_attn_merge"] = mk("inkling_attn_merge", sizeof(InkAttnMergePush));
@@ -269,6 +279,9 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
   embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
   if (!opt_.draft.empty()) {
+    if (!hasCoop)
+      throw sq::Error("DSpark drafting (--draft) requires VK_KHR_cooperative_matrix; "
+                      "omit --draft on RDNA2");
     const auto &hw = ck_.weight("lm_head");
     uint32_t draftVocab = opt_.mtpVocabSet ? opt_.mtpVocab : 0u;
     dspark_ = std::make_unique<DsparkEngine>(
@@ -603,7 +616,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
                       (H + 15) / 16, 1);
       gpu_.barrier();
     } else {
-      const bool fp16Ctrl = (!verifyMode && T >= 16u);
+      const bool fp16Ctrl = (!verifyMode && T >= 16u && gpu_.info().cooperativeMatrix);
       for (uint32_t j = 0; j < 3; ++j) {
         CtrlPrepPush cp{srcs[j], msgAddr, S("ctrl_in"), H, j, 4u, c.eps};
         gpu_.dispatch(pipe_[fp16Ctrl ? "inkling_ctrl_prep_hh" : "inkling_ctrl_prep"], cp, T);
@@ -611,7 +624,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
         inkling_dense_proj(bp + "loop_" + cnames[j] + "_ctrl_down.weight", S("ctrl_in"), T,
                            S("ctrl_h"), batchMode, 2 * H, c.loopGateRank, false, fp16Ctrl);
         gpu_.barrier();
-        if (T >= 16) {
+        if (T >= 16 && gpu_.info().cooperativeMatrix) {
           CtrlGemmPush cg{S("ctrl_h"), addr(bp + "loop_" + cnames[j] + "_ctrl_gain.weight"),
                           addr(bp + "loop_" + cnames[j] + "_ctrl_forget.weight"),
                           srcs[j], msgAddr, S(dsts[j]), H, c.loopGateRank, j, T};
@@ -705,8 +718,11 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
     }
   }
 
-  const bool useAttnB = batchMode && T >= 2 && T <= MaxVerify && !std::getenv("ENGINE_FORCE_FA");
-  const bool useFa = batchMode && T >= 2 && !useAttnB && !std::getenv("ENGINE_SPLITK_ATTN");
+  const bool useAttnB =
+      batchMode && T >= 2 && T <= MaxVerify && gpu_.info().cooperativeMatrix &&
+      !std::getenv("ENGINE_FORCE_FA");
+  const bool useFa = batchMode && T >= 2 && !useAttnB && gpu_.info().cooperativeMatrix &&
+                     !std::getenv("ENGINE_SPLITK_ATTN");
   bool fp16AttnPipe = false;
   if (!batchMode || verifyMode) {
     if (allUnit) {
@@ -983,14 +999,14 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   stamp("mix");
   uint64_t ffnIn = S("xn");
   if (msgAddr != 0) {
-    const bool fp16Ctrl = (batchMode && !verifyMode && T >= 16u);
+    const bool fp16Ctrl = (batchMode && !verifyMode && T >= 16u && gpu_.info().cooperativeMatrix);
     CtrlPrepPush cp{ffnIn, msgAddr, S("ctrl_in"), H, 3u, 4u, c.eps};
     gpu_.dispatch(pipe_[fp16Ctrl ? "inkling_ctrl_prep_hh" : "inkling_ctrl_prep"], cp, T);
     gpu_.barrier();
     inkling_dense_proj(bp + "loop_ffn_ctrl_down.weight", S("ctrl_in"), T,
                        S("ctrl_h"), batchMode, 2 * H, c.loopGateRank, false, fp16Ctrl);
     gpu_.barrier();
-    if (batchMode && T >= 16) {
+    if (batchMode && T >= 16 && gpu_.info().cooperativeMatrix) {
       CtrlGemmPush cg{S("ctrl_h"), addr(bp + "loop_ffn_ctrl_gain.weight"),
                       addr(bp + "loop_ffn_ctrl_forget.weight"),
                       ffnIn, msgAddr, S("tmp"), H, c.loopGateRank, 3u, T};
@@ -1303,7 +1319,7 @@ void Model::inkling_prefill(const std::vector<uint32_t> &ids) {
   const uint32_t H = c.hidden;
   if (pos_ + ids.size() > opt_.capacity) throw sq::Error("context capacity exhausted");
   ensure_kv(pos_ + uint32_t(ids.size()));
-  if (ids.size() == 1 || std::getenv("ENGINE_SERIAL_PREFILL")) {
+  if (ids.size() == 1 || !gpu_.info().cooperativeMatrix || std::getenv("ENGINE_SERIAL_PREFILL")) {
     for (std::size_t i = 0; i < ids.size(); ++i) inkling_step(ids[i], -1);
     return;
   }

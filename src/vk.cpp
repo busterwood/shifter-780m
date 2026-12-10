@@ -63,7 +63,11 @@ Gpu::Gpu(bool verbose) {
   std::vector<VkExtensionProperties> exts(ne);
   vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ne, exts.data());
   std::vector<const char *> want;
-  if (has_ext(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+  // ENGINE_NO_WMMA=1 forces the RDNA2 (no cooperative matrix) code path on
+  // hardware that does expose it, so RDNA3/780M maintainers can exercise the
+  // fallbacks without a 680M.
+  if (!std::getenv("ENGINE_NO_WMMA") &&
+      has_ext(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
     want.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     info_.cooperativeMatrix = true;
   }
@@ -801,6 +805,9 @@ void Gpu::dump_pipeline_info(VkPipeline pipe, const std::string &name,
 }
 
 void Gpu::dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy, uint32_t gz) {
+  if (p.pipeline == VK_NULL_HANDLE)
+    throw Error("attempted dispatch of unavailable pipeline (requires cooperativeMatrix): " +
+                p.name);
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
   vkCmdPushConstants(cmd_, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.push, push);
   vkCmdDispatch(cmd_, gx, gy, gz);
@@ -808,6 +815,9 @@ void Gpu::dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy
 
 void Gpu::dispatch_indirect(const Pipeline &p, const void *push, const Buffer &buf,
                             std::size_t off) {
+  if (p.pipeline == VK_NULL_HANDLE)
+    throw Error("attempted dispatch of unavailable pipeline (requires cooperativeMatrix): " +
+                p.name);
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
   vkCmdPushConstants(cmd_, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.push, push);
   vkCmdDispatchIndirect(cmd_, buf.buffer, off);
