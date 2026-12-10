@@ -26,12 +26,57 @@ void main() {
   uint words = p.K / 16u; // uvec4 per row
   V4 W = V4(p.w + g * p.K);
   V4 X = V4(a8 + A8_CODES);
-  int acc = 0;
-  for (uint i = l; i < words; i += LANES) {
-    uvec4 w = W.v[i], x = X.v[i];
-    acc += dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
-           dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+  // Up to 8 independent loads in flight per lane: rows with large K and few rows (e.g. the
+  // 4096->2048 output projections) are latency-bound with one load per iteration.
+  // Integer accumulation is exact, so the result is bit-identical to the 1-load loop.
+  int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+  uint i = l;
+  for (; i + 7u * LANES < words; i += 8u * LANES) {
+    uvec4 w0 = W.v[i + 0u * LANES], x0 = X.v[i + 0u * LANES];
+    uvec4 w1 = W.v[i + 1u * LANES], x1 = X.v[i + 1u * LANES];
+    uvec4 w2 = W.v[i + 2u * LANES], x2 = X.v[i + 2u * LANES];
+    uvec4 w3 = W.v[i + 3u * LANES], x3 = X.v[i + 3u * LANES];
+    uvec4 w4 = W.v[i + 4u * LANES], x4 = X.v[i + 4u * LANES];
+    uvec4 w5 = W.v[i + 5u * LANES], x5 = X.v[i + 5u * LANES];
+    uvec4 w6 = W.v[i + 6u * LANES], x6 = X.v[i + 6u * LANES];
+    uvec4 w7 = W.v[i + 7u * LANES], x7 = X.v[i + 7u * LANES];
+    acc0 += dotPacked4x8EXT(int(w0.x), int(x0.x)) + dotPacked4x8EXT(int(w0.y), int(x0.y)) +
+            dotPacked4x8EXT(int(w0.z), int(x0.z)) + dotPacked4x8EXT(int(w0.w), int(x0.w));
+    acc1 += dotPacked4x8EXT(int(w1.x), int(x1.x)) + dotPacked4x8EXT(int(w1.y), int(x1.y)) +
+            dotPacked4x8EXT(int(w1.z), int(x1.z)) + dotPacked4x8EXT(int(w1.w), int(x1.w));
+    acc2 += dotPacked4x8EXT(int(w2.x), int(x2.x)) + dotPacked4x8EXT(int(w2.y), int(x2.y)) +
+            dotPacked4x8EXT(int(w2.z), int(x2.z)) + dotPacked4x8EXT(int(w2.w), int(x2.w));
+    acc3 += dotPacked4x8EXT(int(w3.x), int(x3.x)) + dotPacked4x8EXT(int(w3.y), int(x3.y)) +
+            dotPacked4x8EXT(int(w3.z), int(x3.z)) + dotPacked4x8EXT(int(w3.w), int(x3.w));
+    acc0 += dotPacked4x8EXT(int(w4.x), int(x4.x)) + dotPacked4x8EXT(int(w4.y), int(x4.y)) +
+            dotPacked4x8EXT(int(w4.z), int(x4.z)) + dotPacked4x8EXT(int(w4.w), int(x4.w));
+    acc1 += dotPacked4x8EXT(int(w5.x), int(x5.x)) + dotPacked4x8EXT(int(w5.y), int(x5.y)) +
+            dotPacked4x8EXT(int(w5.z), int(x5.z)) + dotPacked4x8EXT(int(w5.w), int(x5.w));
+    acc2 += dotPacked4x8EXT(int(w6.x), int(x6.x)) + dotPacked4x8EXT(int(w6.y), int(x6.y)) +
+            dotPacked4x8EXT(int(w6.z), int(x6.z)) + dotPacked4x8EXT(int(w6.w), int(x6.w));
+    acc3 += dotPacked4x8EXT(int(w7.x), int(x7.x)) + dotPacked4x8EXT(int(w7.y), int(x7.y)) +
+            dotPacked4x8EXT(int(w7.z), int(x7.z)) + dotPacked4x8EXT(int(w7.w), int(x7.w));
   }
+  for (; i + 3u * LANES < words; i += 4u * LANES) {
+    uvec4 w0 = W.v[i + 0u * LANES], x0 = X.v[i + 0u * LANES];
+    uvec4 w1 = W.v[i + 1u * LANES], x1 = X.v[i + 1u * LANES];
+    uvec4 w2 = W.v[i + 2u * LANES], x2 = X.v[i + 2u * LANES];
+    uvec4 w3 = W.v[i + 3u * LANES], x3 = X.v[i + 3u * LANES];
+    acc0 += dotPacked4x8EXT(int(w0.x), int(x0.x)) + dotPacked4x8EXT(int(w0.y), int(x0.y)) +
+            dotPacked4x8EXT(int(w0.z), int(x0.z)) + dotPacked4x8EXT(int(w0.w), int(x0.w));
+    acc1 += dotPacked4x8EXT(int(w1.x), int(x1.x)) + dotPacked4x8EXT(int(w1.y), int(x1.y)) +
+            dotPacked4x8EXT(int(w1.z), int(x1.z)) + dotPacked4x8EXT(int(w1.w), int(x1.w));
+    acc2 += dotPacked4x8EXT(int(w2.x), int(x2.x)) + dotPacked4x8EXT(int(w2.y), int(x2.y)) +
+            dotPacked4x8EXT(int(w2.z), int(x2.z)) + dotPacked4x8EXT(int(w2.w), int(x2.w));
+    acc3 += dotPacked4x8EXT(int(w3.x), int(x3.x)) + dotPacked4x8EXT(int(w3.y), int(x3.y)) +
+            dotPacked4x8EXT(int(w3.z), int(x3.z)) + dotPacked4x8EXT(int(w3.w), int(x3.w));
+  }
+  for (; i < words; i += LANES) {
+    uvec4 w = W.v[i], x = X.v[i];
+    acc0 += dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
+            dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+  }
+  int acc = (acc0 + acc1) + (acc2 + acc3);
   acc = (LANES == 16u) ? subgroupClusteredAdd(acc, 16u) : subgroupAdd(acc);
   uint n = U32(a8).v[1];
   float sparse = 0;
