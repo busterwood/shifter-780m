@@ -305,16 +305,6 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["mtp_argmax_p1"] = mk("mtp_argmax_p1", sizeof(MtpArgmaxP1Push));
   pipe_["mtp_argmax_p2"] = mk("mtp_argmax_p2", sizeof(MtpArgmaxP2Push));
 
-  // M1 safety: speculative decode still needs WMMA verify attention until the
-  // M2 fallback lands. Disable it instead of crashing mid-request (serve.py
-  // defaults --spec-k 3).
-  if (!hasCoop && opt_.specK > 0) {
-    std::fprintf(stderr,
-                 "spec: speculative decode needs VK_KHR_cooperative_matrix; "
-                 "disabling --spec-k %u until the RDNA2 verify fallback is in\n",
-                 opt_.specK);
-    opt_.specK = 0;
-  }
   mtpEnabled_ = (opt_.mtp || opt_.specK > 0) && ck_.has_mtp();
 
   // Open optional SSD-backed PLE engram table
@@ -1008,9 +998,22 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         MergePush mg{R("part"), gateBase, R("attn_o"), chunks, maxPos, 0, c.heads, AttnChunk};
         gpu_.dispatch(pipe_["attn_merge"], mg, c.heads);
       } else {
-        uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
-        AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks};
-        gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(T)), at, c.kvHeads, chunks);
+        const uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
+        if (gpu_.info().cooperativeMatrix) {
+          AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks};
+          gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(T)), at, c.kvHeads, chunks);
+        } else {
+          // RDNA2: one attn_dec dispatch per verify token. chunksT <= chunks so
+          // attn_dec.comp:108 (p.n - chunk*CHUNK) never underflows.
+          for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t nt = pos0 + t + 1;
+            const uint32_t chunksT = (nt + AttnChunk - 1) / AttnChunk;
+            AttnPush at{R("q") + uint64_t(t) * c.heads * 256u * 4u, kc, vc,
+                        R("part") + uint64_t(t) * c.heads * chunks * 258u * 4u,
+                        c.heads, c.kvHeads, nt, opt_.capacity, chunks};
+            gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunksT);
+          }
+        }
         gpu_.barrier();
         MergePush mg{R("part"), gateBase, R("attn_o"), chunks, pos0 + 1, QW, c.heads, AttnChunk};
         gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, T);
@@ -1025,14 +1028,15 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       QsaTopkPush tk{R("qsa_scores"), R("qsa_sel"), pos0, scoreStride, QsaTopPools};
       gpu_.dispatch(pipe_["q4_qsa_topk"], tk, T);
       gpu_.barrier();
-      if (!verifyMode) {
+      if (!verifyMode || !gpu_.info().cooperativeMatrix) {
         const uint32_t chunks = QsaTopPools / 32u; // 16 chunks of 32 pools (128 cells each)
         QsaAttnPush sa{R("q"), kc, vc, R("qsa_sel"), R("part"), gateBase,
                        c.heads, c.kvHeads, pos0, opt_.capacity, chunks, QsaTopPools, QW};
         gpu_.dispatch(pipe_["q4_qsa_attn_dec"], sa, c.kvHeads, chunks, T);
         gpu_.barrier();
+        // Verify tokens are gated per row, so gateStride must be QW (not 0).
         MergePush mg{R("part"), gateBase, R("attn_o"), chunks, (chunks - 1u) * 128u + 1u,
-                     0u, c.heads, 128u};
+                     verifyMode ? QW : 0u, c.heads, 128u};
         gpu_.dispatch(pipe_["attn_merge"], mg, c.heads, T);
       } else {
         // Grouped WMMA QSA attention across all T verify tokens (loads shared KV union ONCE!)
@@ -2571,8 +2575,17 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
     }
     if (idx < nMtp) {
       uint32_t rem = nMtp - idx;
-      qwen4_mtp_kv(batch_.address + boff_["mtp_emb"] + uint64_t(idx) * H * 4,
-                   specHiddens_.address, rem, pos_, rem > 1, false);
+      if (rem > 1 && !gpu_.info().cooperativeMatrix) {
+        // RDNA2: qwen4_mtp_kv's batched path is a WMMA GEMM; run it per token,
+        // advancing both the embedding and the hidden-state source.
+        for (uint32_t k = 0; k < rem; ++k) {
+          qwen4_mtp_kv(batch_.address + boff_["mtp_emb"] + uint64_t(idx + k) * H * 4,
+                       specHiddens_.address + uint64_t(k) * HCD * 4, 1, pos_ + k, false, false);
+        }
+      } else {
+        qwen4_mtp_kv(batch_.address + boff_["mtp_emb"] + uint64_t(idx) * H * 4,
+                     specHiddens_.address, rem, pos_, rem > 1, false);
+      }
     }
   }
 
