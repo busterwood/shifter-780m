@@ -194,6 +194,8 @@ DsparkEngine::DsparkEngine(const std::filesystem::path &ggufPath, const std::fil
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spvDir / (std::string(name) + ".spv"), push, std::move(spec));
   };
+  // Pipelines built from cooperative-matrix/WMMA shaders (RDNA3 only).
+  const bool hasCoop = gpu_.info().cooperativeMatrix;
   pipe_["quant_2304"] = mk("quant", sizeof(QuantPush), {2304u / 12u, 0u, 0u, 128u, 3u});
   pipe_["quant_3072"] = mk("quant", sizeof(QuantPush), {3072u / 12u, 0u, 0u, 128u, 3u});
   pipe_["quant_swiglu_9216"] = mk("quant", sizeof(QuantPush), {9216u / 12u, 1u, 0u, 128u, 3u});
@@ -201,8 +203,10 @@ DsparkEngine::DsparkEngine(const std::filesystem::path &ggufPath, const std::fil
   pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
   pipe_["outlier_union"] = mk("outlier_union", sizeof(OutlierUnionPush));
   pipe_["outlier_gather"] = mk("outlier_gather", sizeof(OutlierGatherPush));
-  pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
-  pipe_["gemm8_32"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u});
+  if (hasCoop) {
+    pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
+    pipe_["gemm8_32"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 0u});
+  }
   for (uint32_t bt = 2; bt <= 8; ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
@@ -214,7 +218,8 @@ DsparkEngine::DsparkEngine(const std::filesystem::path &ggufPath, const std::fil
   pipe_["dspark_mix_norm"] = mk("dspark_mix_norm", sizeof(MixNormPush));
   pipe_["dspark_prep_kv_blk"] = mk("dspark_prep_kv", sizeof(PrepKvPush), {0u});
   pipe_["dspark_prep_kv_ctx"] = mk("dspark_prep_kv", sizeof(PrepKvPush), {1u});
-  pipe_["dspark_attn"] = mk("dspark_attn", sizeof(AttnPush));
+  if (hasCoop)
+    pipe_["dspark_attn"] = mk("dspark_attn", sizeof(AttnPush));
   pipe_["dspark_attn_merge"] = mk("dspark_attn_merge", sizeof(AttnMergePush));
   pipe_["dspark_markov_step"] = mk("dspark_markov_step", sizeof(MarkovStepPush));
   pipe_["dspark_fold_argmax"] = mk("dspark_fold_argmax", sizeof(FoldArgmaxPush));
@@ -519,7 +524,7 @@ void DsparkEngine::store_context_kv(uint32_t T, uint32_t pos0, const vk::Buffer 
       gpu_.barrier();
 
       // Project cnt tokens to ctxKv [cnt, 2*kvDim]: WMMA GEMM for batches >= 16, batched GEMV for small T.
-      if (cnt >= 16u) {
+      if (cnt >= 16u && gpu_.info().cooperativeMatrix) {
         gpu_.dispatch(pipe_["outlier_union"],
                       OutlierUnionPush{W + woff_["ctxA8"], W + woff_["ctxUcols"], cnt, H}, 1u);
         gpu_.barrier();

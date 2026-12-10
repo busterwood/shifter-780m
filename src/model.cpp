@@ -72,6 +72,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
+  // Pipelines built from cooperative-matrix/WMMA shaders (RDNA3 only).
+  const bool hasCoop = gpu_.info().cooperativeMatrix;
   for (uint32_t k : {512u, 1024u, 2048u, 4096u}) {
     pipe_["quant_" + std::to_string(k)] = mk("quant", sizeof(QuantPush), {k / 16, 0u, 0u});
     pipe_["quant_h_" + std::to_string(k)] = mk("quant", sizeof(QuantPush), {k / 16, 0u, 1u});
@@ -91,7 +93,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["mtp_argmax_p2"] = mk("mtp_argmax_p2", sizeof(MtpArgmaxP2Push));
   for (uint32_t bt = 2; bt <= 5; ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
-    pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt});
+    if (hasCoop)
+      pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt});
   }
   for (uint32_t bits : {4u, 5u, 6u})
     for (uint32_t lanes : {16u, 32u})
@@ -116,32 +119,38 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["combine_norm_h"] = mk("combine_norm", sizeof(CombineNormPush), {1u});
   pipe_["combine_moe_norm"] = mk("combine_moe_norm", sizeof(CombineMoeNormPush), {0u});
   pipe_["combine_moe_norm_h"] = mk("combine_moe_norm", sizeof(CombineMoeNormPush), {1u});
-  for (uint32_t codec : {4u, 5u, 6u, 8u, 14u})
-    for (uint32_t rps : {16u, 32u})
-      pipe_["gemm" + std::to_string(codec) + "_" + std::to_string(rps)] =
-          mk("gemm", sizeof(GemmPush), {codec, rps, 0u});
-  for (uint32_t codec : {4u, 5u, 6u, 14u}) {
-    pipe_["gemm" + std::to_string(codec) + "_32_h"] = mk("gemm", sizeof(GemmPush), {codec, 32u, 1u});
-    pipe_["gemm128_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 0u});
-    pipe_["gemm128_h_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 1u});
+  if (hasCoop) {
+    for (uint32_t codec : {4u, 5u, 6u, 8u, 14u})
+      for (uint32_t rps : {16u, 32u})
+        pipe_["gemm" + std::to_string(codec) + "_" + std::to_string(rps)] =
+            mk("gemm", sizeof(GemmPush), {codec, rps, 0u});
+    for (uint32_t codec : {4u, 5u, 6u, 14u}) {
+      pipe_["gemm" + std::to_string(codec) + "_32_h"] = mk("gemm", sizeof(GemmPush), {codec, 32u, 1u});
+      pipe_["gemm128_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 0u});
+      pipe_["gemm128_h_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 1u});
+    }
+    pipe_["gemm8_32_h"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 1u});
+    pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
+    pipe_["gemm_i8_128_h"] = mk("gemm_i8", sizeof(GemmPush), {2u, 1u});
   }
-  pipe_["gemm8_32_h"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 1u});
-  pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
-  pipe_["gemm_i8_128_h"] = mk("gemm_i8", sizeof(GemmPush), {2u, 1u});
   pipe_["group"] = mk("group", sizeof(GroupPush));
   pipe_["combine_moe"] = mk("combine_moe", sizeof(CombineMoePush));
   pipe_["gdn_conv_b"] = mk("gdn_conv_b", sizeof(ConvBPush), {0u, 0u});
   pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
-  pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u});
-  pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u});
-  pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u});
-  pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u});
+  if (hasCoop) {
+    pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u});
+    pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u});
+    pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u});
+    pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u});
+  }
   pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
-  pipe_["gemm_bf16"] = mk("gemm_bf16", 40);
+  if (hasCoop)
+    pipe_["gemm_bf16"] = mk("gemm_bf16", 40);
   pipe_["logprob"] = mk("logprob", 32);
   pipe_["act_a4"] = mk("act_a4", 104); // 100-byte block, C++ struct padded to 104
   pipe_["prep_qs"] = mk("prep_qs", 32);
-  pipe_["gemm_a4"] = mk("gemm_a4", 128);
+  if (hasCoop)
+    pipe_["gemm_a4"] = mk("gemm_a4", 128);
   pipe_["outlier_union"] = mk("outlier_union", 24);
   pipe_["outlier_gather"] = mk("outlier_gather", 40);
 
