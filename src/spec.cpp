@@ -130,8 +130,21 @@ void Model::verify_layer(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx
     gpu_.barrier();
 
     uint32_t chunks = (pos0 + Tn + AttnChunk - 1) / AttnChunk;
-    AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks};
-    gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(Tn)), at, c.kvHeads, chunks);
+    if (gpu_.info().cooperativeMatrix) {
+      AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks};
+      gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(Tn)), at, c.kvHeads, chunks);
+    } else {
+      // RDNA2: one attn_dec dispatch per verify token. chunksT <= chunks keeps
+      // attn_dec.comp's p.n - chunk*CHUNK from underflowing.
+      for (uint32_t t = 0; t < Tn; ++t) {
+        const uint32_t nt = pos0 + t + 1;
+        const uint32_t chunksT = (nt + AttnChunk - 1) / AttnChunk;
+        AttnPush at{R("q") + uint64_t(t) * c.heads * 256u * 4u, kc, vc,
+                    R("part") + uint64_t(t) * c.heads * chunks * 258u * 4u,
+                    c.heads, c.kvHeads, nt, opt_.capacity, chunks};
+        gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunksT);
+      }
+    }
     gpu_.barrier();
 
     MergePush mg{R("part"), R("big") + uint64_t(c.heads * 256 + c.kvHeads * 256) * 4, R("attn_o"),
