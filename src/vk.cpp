@@ -444,6 +444,7 @@ Buffer Gpu::alloc_sparse(std::size_t virtualBytes, const char *what) {
     throw Error(std::string("no device-local sparse memory type for ") + what);
   }
   b.sparseMemType = t;
+  b.sparseTypeBits = req.memoryTypeBits;
   b.sparseAlign = req.alignment;
   VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
   ai.buffer = b.buffer;
@@ -466,7 +467,21 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
   mai.allocationSize = slabBytes;
   mai.memoryTypeIndex = b.sparseMemType;
   VkDeviceMemory slab = VK_NULL_HANDLE;
-  check(vkAllocateMemory(device_, &mai, nullptr, &slab), what);
+  VkResult ar = vkAllocateMemory(device_, &mai, nullptr, &slab);
+  if (ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) {
+    // Device-local heap is full: on an APU the GTT (host-visible) heap is the same DRAM,
+    // exactly like Gpu::alloc() falls back. Bind this slab from a host-visible type instead.
+    uint32_t t = find_memory(b.sparseTypeBits,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    if (t != UINT32_MAX && t != b.sparseMemType) {
+      mai.memoryTypeIndex = t;
+      ar = vkAllocateMemory(device_, &mai, nullptr, &slab);
+      if (ar == VK_SUCCESS)
+        std::fprintf(stderr, "vk: %s: device-local heap full, slab of %.1f MiB bound from host-visible (GTT) memory\n",
+                     what, double(slabBytes) / 1048576.0);
+    }
+  }
+  check(ar, what);
 
   std::vector<VkSparseMemoryBind> binds(nSlices);
   for (uint32_t s = 0; s < nSlices; ++s) {

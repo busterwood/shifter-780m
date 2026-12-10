@@ -28,6 +28,7 @@ struct Buffer {
   void *map = nullptr; // host-visible buffers only
   bool sparse = false;
   uint32_t sparseMemType = 0;
+  uint32_t sparseTypeBits = 0;  // memoryTypeBits of the sparse resource (for GTT fallback)
   VkDeviceSize sparseAlign = 0;
   std::size_t sparseCommitted = 0;
   std::vector<VkDeviceMemory> sparseSlabs;
