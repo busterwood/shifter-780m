@@ -2,6 +2,8 @@
 // Batched BF16 GEMV:
 //   y[t][r] = (yBias != 0 ? yBias[r] : 0.0) + sum_{k=0..K-1} W[r, k] * x[t][k]
 // Specialization constant BT = batch size (1..8). One row per subgroup (4 rows/WG).
+// When BT * K <= 4096 the BT input rows are staged once per workgroup in LDS: every row used to
+// re-read them from memory (BT x 2 fp32 per BF16 pair, several times the weight bytes).
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
@@ -13,11 +15,22 @@ layout(push_constant, scalar) uniform P {
   uint K, wStride, xStride, rows, yStride;
 } p;
 
+shared vec4 xs[1024];
+
 void main() {
   uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
-  if (row >= p.rows) return;
   uint lane = gl_SubgroupInvocationID;
   uint n8 = p.K >> 3u;
+  const bool lds = F32_W == 0u && BT * p.K <= 4096u;
+  if (lds) {
+    uint q = p.K >> 2u;
+    for (uint j = gl_LocalInvocationIndex; j < BT * q; j += 128u) {
+      uint t = j / q, jj = j - t * q;
+      xs[j] = F4(p.x + uint64_t(t) * p.xStride * 4u).v[jj];
+    }
+    barrier();
+  }
+  if (row >= p.rows) return;
   V4 W4 = V4(p.w + uint64_t(row) * p.wStride * 2u);
   F4 WF4 = F4(p.w + uint64_t(row) * p.wStride * 4u);
 
@@ -36,12 +49,35 @@ void main() {
       }
     }
   } else {
-    for (uint i = lane; i < n8; i += 32u) {
+    uint q = p.K >> 2u;
+    uint i0 = lane;
+    for (; i0 + 7u * 32u < n8; i0 += 8u * 32u) {
+      uvec4 wv[8];
+      [[unroll]] for (uint u = 0u; u < 8u; ++u) wv[u] = W4.v[i0 + u * 32u];
+      [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+        uint i = i0 + u * 32u;
+        uvec4 w = wv[u];
+        [[unroll]] for (uint t = 0u; t < BT; ++t) {
+          vec4 x0, x1;
+          if (lds) { x0 = xs[t * q + 2u * i]; x1 = xs[t * q + 2u * i + 1u]; }
+          else { F4 X4 = F4(p.x + uint64_t(t) * p.xStride * 4u); x0 = X4.v[2u * i]; x1 = X4.v[2u * i + 1u]; }
+          acc[t] = fma(uintBitsToFloat(w.x << 16u), x0.x, acc[t]);
+          acc[t] = fma(uintBitsToFloat(w.x & 0xFFFF0000u), x0.y, acc[t]);
+          acc[t] = fma(uintBitsToFloat(w.y << 16u), x0.z, acc[t]);
+          acc[t] = fma(uintBitsToFloat(w.y & 0xFFFF0000u), x0.w, acc[t]);
+          acc[t] = fma(uintBitsToFloat(w.z << 16u), x1.x, acc[t]);
+          acc[t] = fma(uintBitsToFloat(w.z & 0xFFFF0000u), x1.y, acc[t]);
+          acc[t] = fma(uintBitsToFloat(w.w << 16u), x1.z, acc[t]);
+          acc[t] = fma(uintBitsToFloat(w.w & 0xFFFF0000u), x1.w, acc[t]);
+        }
+      }
+    }
+    for (uint i = i0; i < n8; i += 32u) {
       uvec4 w = W4.v[i];
       [[unroll]] for (uint t = 0u; t < BT; ++t) {
-        F4 X4 = F4(p.x + uint64_t(t) * p.xStride * 4u);
-        vec4 x0 = X4.v[2u * i];
-        vec4 x1 = X4.v[2u * i + 1u];
+        vec4 x0, x1;
+        if (lds) { x0 = xs[t * q + 2u * i]; x1 = xs[t * q + 2u * i + 1u]; }
+        else { F4 X4 = F4(p.x + uint64_t(t) * p.xStride * 4u); x0 = X4.v[2u * i]; x1 = X4.v[2u * i + 1u]; }
         acc[t] = fma(uintBitsToFloat(w.x << 16u), x0.x, acc[t]);
         acc[t] = fma(uintBitsToFloat(w.x & 0xFFFF0000u), x0.y, acc[t]);
         acc[t] = fma(uintBitsToFloat(w.y << 16u), x0.z, acc[t]);
