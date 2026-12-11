@@ -61,6 +61,9 @@ ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
 EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
 CAND_SLOT = PIN_SLOTS + 4
 FG_SAVE_SLOT = PIN_SLOTS + 5
+SESSION_BASE_SLOT = PIN_SLOTS + 6  # --session-slots: (KV, split-state) slot pairs of parked conversations
+SESSION_MIN_TOKENS = 2048  # shorter conversations are cheap to prefill again
+SESSION_MIN_FREE_MIB = 1024  # do not park a conversation when host memory is this low
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
 
@@ -143,7 +146,8 @@ def _is_worker_input_error(message):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS):
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS,
+                 session_slots=0, session_max_tokens=32768, stall_timeout=0.0):
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
         if draft:
             cmd += ["--draft", draft]
@@ -182,7 +186,18 @@ class Engine:
         self.fg_saved_tokens = None
         self.fg_waiting = 0
         self._fg_wait_lock = threading.Lock()
+        self.session_slots = max(0, int(session_slots))
+        self.session_max_tokens = int(session_max_tokens)
+        self.sessions = {}    # slot pair -> {"tokens", "split", "last_used"}: conversations parked on the GPU
+        self.stall_timeout = float(stall_timeout)
+        self._busy_since = None  # monotonic time of the last worker output while a reply is awaited
+        self.kv_row_bytes = 512
         self._spawn()
+        if self.kv_row_bytes != 512:
+            # A snapshot only loads into an engine with the KV format that wrote it (ENGINE_KV_Q8).
+            self.model_fp = hashlib.sha256(f"{self.model_fp}:kv{self.kv_row_bytes}".encode()).hexdigest()[:32]
+        if self.stall_timeout > 0:
+            threading.Thread(target=self._stall_watchdog, daemon=True).start()
         if self.cache_dir:
             self._load_disk_cache()
 
@@ -195,7 +210,9 @@ class Engine:
             self.p = None
             raise WorkerFailure(f"engine failed to start: {e}") from None
         try:
-            self.capacity, self.spec_k, self.vision = self._parse_hello(self.read())
+            hello = self.read()
+            self.capacity, self.spec_k, self.vision = self._parse_hello(hello)
+            self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
         except WorkerInputError as e:
             # An error reply is never a hello; report it as the startup failure.
             self._retire_worker()
@@ -218,6 +235,7 @@ class Engine:
         """Terminate and reap the worker, then close its pipes."""
         p = self.p
         self.p = None
+        self._busy_since = None
         if p is None:
             return
         try:
@@ -249,6 +267,7 @@ class Engine:
         self.tokens = []
         self.active = {}
         self.pinned = {}  # GPU snapshot slots died with the worker process
+        self.sessions = {}
         self.live_owner = "active"
         self.fg_saved_tokens = None
         self._retire_worker()
@@ -268,6 +287,7 @@ class Engine:
         p = self.p
         if p is None:
             raise WorkerFailure(self.broken_reason or "engine process is not running")
+        self._busy_since = time.monotonic()
         try:
             p.stdin.write(json.dumps(req) + "\n")
             p.stdin.flush()
@@ -416,6 +436,8 @@ class Engine:
                 raise WorkerFailure(f"engine read failed: {e}") from None
             if not line:
                 raise WorkerFailure("engine exited")
+            if self._busy_since is not None:
+                self._busy_since = time.monotonic()
             try:
                 msg = json.loads(line)
             except ValueError:
@@ -430,7 +452,25 @@ class Engine:
                 if _is_worker_input_error(err):
                     raise WorkerInputError(err)
                 raise WorkerFailure(err)
+            self._busy_since = None
             return msg
+
+    def _stall_watchdog(self):
+        """Kill a worker that stops answering (a GPU hang that never reports device loss).
+
+        Every reply and every prefill progress line (sent at least every 0.5 s while feeding)
+        resets the clock; the blocked read then sees EOF and the normal recovery restarts it."""
+        while True:
+            time.sleep(5)
+            t, p = self._busy_since, self.p
+            if t is None or p is None or time.monotonic() - t <= self.stall_timeout:
+                continue
+            sys.stderr.write(f"engine: no reply for {self.stall_timeout:.0f} s, killing the worker\n")
+            self._busy_since = None
+            try:
+                p.kill()
+            except OSError:
+                pass
 
     def _choose_pin_slot(self):
         for slot in range(PIN_SLOTS):
@@ -536,6 +576,61 @@ class Engine:
             else:
                 self.disk_pins.pop(key, None)
 
+    def _session_pair(self, i):
+        return SESSION_BASE_SLOT + 2 * i, SESSION_BASE_SLOT + 2 * i + 1
+
+    def _drop_session(self, i):
+        self.sessions.pop(i, None)
+        for slot in self._session_pair(i):
+            self.call(op="free_snapshot", slot=slot)
+
+    def _park_live(self, prompt, keep=None):
+        """Before another conversation replaces the live one, copy the live KV+state (and the state
+        at its longest checkpoint, normally the end of the last prompt) into a free slot pair, so a
+        client alternating between conversations does not prefill each one again on every switch.
+        `keep` is the parked conversation about to be resumed: it is never evicted."""
+        live = self.tokens
+        n = len(live)
+        if (not self.session_slots or self.live_owner != "active" or n < SESSION_MIN_TOKENS
+                or n > self.session_max_tokens):
+            return
+        if len(prompt) > n and prompt[:n] == live:
+            return  # continues the live conversation
+        ckpt_slot, ckpt = max(self.active.items(), key=lambda kv: len(kv[1]), default=(None, None))
+        if ckpt is not None and len(prompt) > len(ckpt) and prompt[:len(ckpt)] == ckpt:
+            return  # same conversation, resumed from its own checkpoint
+        free = _mem_available_mib()
+        if free is not None and free < SESSION_MIN_FREE_MIB:
+            sys.stderr.write(f"session: not parking {n} tokens, only {free:.0f} MiB available\n")
+            return
+        # session_slots + 1 pairs: one is always free, so parking never overwrites `keep`.
+        i = next(k for k in range(self.session_slots + 1) if k not in self.sessions)
+        kv_slot, st_slot = self._session_pair(i)
+        t0 = time.time()
+        self.call(op="snapshot", slot=kv_slot, kv=True)
+        rec = {"tokens": list(live), "split": None, "last_used": time.monotonic()}
+        if ckpt is not None and SESSION_MIN_TOKENS <= len(ckpt) < n:
+            if self.call(op="restore", slot=ckpt_slot).get("ok"):
+                self.call(op="snapshot", slot=st_slot, kv=False)
+                rec["split"] = list(ckpt)
+                self.tokens = list(ckpt)
+                self.active = {s: t for s, t in self.active.items() if len(t) <= len(ckpt)}
+        self.sessions[i] = rec
+        sys.stderr.write(f"session: parked {n} tokens in pair {i} ({time.time() - t0:.2f} s)\n")
+        while len(self.sessions) - (keep in self.sessions) > self.session_slots:
+            old = min((k for k in self.sessions if k != keep), key=lambda k: self.sessions[k]["last_used"])
+            self._drop_session(old)
+
+    def _resume_session(self, i, use_split):
+        """Make parked conversation i live again; return its reusable prefix length (0 on failure)."""
+        rec = self.sessions[i]
+        kv_slot, st_slot = self._session_pair(i)
+        ok = self.call(op="restore", slot=kv_slot).get("ok")
+        if ok and use_split:
+            ok = self.call(op="restore", slot=st_slot).get("ok")  # state at the checkpoint, KV kept
+        self._drop_session(i)
+        return len(rec["split"] if use_split else rec["tokens"]) if ok else 0
+
     @staticmethod
     def _raw_ids(toks):
         return [t[0] if isinstance(t, tuple) else t for t in toks]
@@ -606,7 +701,23 @@ class Engine:
                 if prompt[:n] == toks:
                     best_len, best_pri, best_kind, best_ref = n, 1, "disk", key
 
-        if best_kind == "disk":
+        for i, rec in self.sessions.items():
+            for kind, toks in (("session", rec["tokens"]), ("session_split", rec["split"])):
+                n = len(toks or ())
+                if 0 < n < len(prompt) and n > best_len and prompt[:n] == toks:
+                    best_len, best_pri, best_kind, best_ref = n, 2, kind, i
+
+        if best_kind != "live":
+            self._park_live(prompt, keep=best_ref if best_kind.startswith("session") else None)
+        if best_kind in ("session", "session_split"):
+            self.active = {}
+            done = self._resume_session(best_ref, best_kind == "session_split")
+            if done:
+                self.last_cache = f"session@{done}"
+            else:
+                self.call(op="reset")
+                self.last_cache = "miss"
+        elif best_kind == "disk":
             rec = self.disk_pins[best_ref]
             slot = self._choose_pin_slot()
             res = self.call(op="load_snapshot", slot=slot, path=rec["kv_path"])
@@ -1199,7 +1310,9 @@ class Model:
         self._compaction_lock = threading.Lock()
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
-                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
+                             session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
+                             stall_timeout=args.worker_stall_timeout)
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -2227,6 +2340,14 @@ def main():
     ap.add_argument("--capacity", type=int, default=204800)
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
+    ap.add_argument("--session-slots", type=int, default=0,
+                    help="Conversations kept parked in GPU snapshots when another one takes over the engine, "
+                         "so clients alternating between chats do not prefill them again (default 0: off)")
+    ap.add_argument("--session-max-tokens", type=int, default=32768,
+                    help="Do not park conversations longer than this (each parked one holds a KV copy)")
+    ap.add_argument("--worker-stall-timeout", type=float, default=0.0,
+                    help="Kill and restart the engine worker after this many seconds without any reply "
+                         "or progress while a request is pending (default 0: off)")
     ap.add_argument("--no-thinking", action="store_true",
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
