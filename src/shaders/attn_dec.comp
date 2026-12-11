@@ -19,6 +19,11 @@ layout(push_constant, scalar) uniform P {
 } p;
 
 struct H8 { f16vec4 a, b; };
+layout(constant_id = 0) const uint KVQ8 = 0; // 1 = Q8 KV rows (see common.glsl)
+const uint KVROW = KVQ8 != 0u ? KVQ8_ROW : 512u;
+H8 h8_of(uvec4 r) {
+  return H8(f16vec4(unpackFloat2x16(r.x), unpackFloat2x16(r.y)), f16vec4(unpackFloat2x16(r.z), unpackFloat2x16(r.w)));
+}
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer F16V8 { H8 v[]; };
 
 const uint G = 8;
@@ -47,7 +52,8 @@ void main() {
   }
   barrier();
 
-  F16V8 K = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512);
+  uint64_t kB = p.kcache + uint64_t(kvh) * p.capacity * KVROW;
+  F16V8 K = F16V8(kB);
   float mySc[G];
   [[unroll]] for (uint h = 0; h < G; ++h) mySc[h] = -1e30;
   uint pos0 = chunk * CHUNK + sg * 16u;
@@ -57,7 +63,7 @@ void main() {
     H8 k[4];
     [[unroll]] for (uint u = 0; u < 4u; ++u) {
       uint pos = pos0 + p0 + u;
-      if (pos < p.n) k[u] = K.v[pos * 32u + lane];
+      if (pos < p.n) k[u] = KVQ8 != 0u ? h8_of(kvq8_ld8(kB + uint64_t(pos) * KVQ8_ROW, lane)) : K.v[pos * 32u + lane];
     }
     for (uint h = 0u; h < G; ++h) {
       float q0 = os[h][0u * 32u + lane], q1 = os[h][1u * 32u + lane];
@@ -106,7 +112,53 @@ void main() {
   barrier();
 
   uint count = min(CHUNK, p.n - chunk * CHUNK);
-  F16V2 V = F16V2(p.vcache + (uint64_t(kvh) * p.capacity + chunk * CHUNK) * 512);
+  uint64_t vB = p.vcache + (uint64_t(kvh) * p.capacity + chunk * CHUNK) * KVROW;
+  F16V2 V = F16V2(vB);
+  if (KVQ8 != 0u) {
+    // Q8 rows: each thread owns 4 dims (one 32-bit code word) over a quarter of the chunk's rows, so a
+    // row costs one 4-byte code load + one block-max load per thread; the 4 quarters are summed via os.
+    uint dq = t & 63u, qt = t >> 6;
+    uint j0 = qt * (CHUNK / 4), j1 = min(count, j0 + CHUNK / 4);
+    vec4 o4[G];
+    [[unroll]] for (uint h = 0; h < G; ++h) o4[h] = vec4(0.0);
+    uint j = j0;
+    for (; j + 4 <= j1; j += 4) {
+      vec4 v[4];
+      [[unroll]] for (uint k = 0; k < 4; ++k) {
+        uint64_t row = vB + uint64_t(j + k) * KVQ8_ROW;
+        v[k] = unpackSnorm4x8(U32(row + dq * 4u).v[0]) * float(F16(row + 256u + (dq >> 3u) * 2u).v[0]);
+      }
+      [[unroll]] for (uint h = 0; h < G; ++h)
+        [[unroll]] for (uint k = 0; k < 4; ++k) o4[h] = fma(vec4(pr[h][j + k]), v[k], o4[h]);
+    }
+    for (; j < j1; ++j) {
+      uint64_t row = vB + uint64_t(j) * KVQ8_ROW;
+      vec4 v = unpackSnorm4x8(U32(row + dq * 4u).v[0]) * float(F16(row + 256u + (dq >> 3u) * 2u).v[0]);
+      [[unroll]] for (uint h = 0; h < G; ++h) o4[h] = fma(vec4(pr[h][j]), v, o4[h]);
+    }
+    [[unroll]] for (uint r = 1u; r < 4u; ++r) {
+      if (qt == r)
+        [[unroll]] for (uint h = 0; h < G; ++h)
+          [[unroll]] for (uint c = 0; c < 4u; ++c) os[h][4u * dq + c] = o4[h][c];
+      barrier();
+      if (qt == 0u)
+        [[unroll]] for (uint h = 0; h < G; ++h)
+          [[unroll]] for (uint c = 0; c < 4u; ++c) o4[h][c] += os[h][4u * dq + c];
+      barrier();
+    }
+    if (qt == 0u)
+      [[unroll]] for (uint h = 0; h < G; ++h) {
+        F32 part = F32(p.part + (uint64_t(kvh * G + h) * p.chunks + chunk) * 258 * 4);
+        if (t == 0) {
+          float l = 0.0;
+          [[unroll]] for (uint k = 0; k < 8; ++k) l += red[h][k];
+          part.v[0] = m[h] * LN2;
+          part.v[1] = l;
+        }
+        [[unroll]] for (uint c = 0; c < 4u; ++c) part.v[2u + 4u * dq + c] = o4[h][c];
+      }
+    return;
+  }
   uint dp = t & 127u, hf = t >> 7;
   uint i0 = hf * (CHUNK / 2), i1 = min(count, i0 + CHUNK / 2);
   vec2 o[G];

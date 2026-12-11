@@ -46,3 +46,28 @@ const uint A8_MAX_OUT = 32u;
 float silu(float x) { return x / (1.0 + exp(-x)); }
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 float softplus(float x) { return x > 20.0 ? x : log(1.0 + exp(x)); }
+
+// ---- Q8 KV cache rows (Qwen4, ENGINE_KV_Q8=1) ---------------------------------------------------
+// One row = 256 int8 codes + 8 fp16 block maxima (one per 32 dims) = 272 B (FP16 rows are 512 B).
+// value[d] = code[d] / 127 * amax[d / 32]  (32-wide blocks, like llama.cpp q8_0).
+const uint KVQ8_ROW = 272u;
+// Halfs [i8 * 8, i8 * 8 + 8) of a row, packed like an FP16 uvec4 load.
+uvec4 kvq8_ld8(uint64_t row, uint i8) {
+  uvec2 w = V2U(row + uint64_t(i8) * 8u).v[0];
+  float d = float(F16(row + 256u + uint64_t(i8 >> 2u) * 2u).v[0]);
+  vec4 a = unpackSnorm4x8(w.x) * d, b = unpackSnorm4x8(w.y) * d;
+  return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}
+// Halfs [i4 * 4, i4 * 4 + 4) of a row, packed like an FP16 uvec2 load.
+uvec2 kvq8_ld4(uint64_t row, uint i4) {
+  uint w = U32(row + uint64_t(i4) * 4u).v[0];
+  float d = float(F16(row + 256u + uint64_t(i4 >> 3u) * 2u).v[0]);
+  vec4 a = unpackSnorm4x8(w) * d;
+  return uvec2(packHalf2x16(a.xy), packHalf2x16(a.zw));
+}
+// Halfs [i2 * 2, i2 * 2 + 2) of a row.
+f16vec2 kvq8_ld2(uint64_t row, uint i2) {
+  uint w = uint(U16(row + uint64_t(i2) * 2u).v[0]);
+  float d = float(F16(row + 256u + uint64_t(i2 >> 4u) * 2u).v[0]);
+  return f16vec2(unpackSnorm4x8(w).xy * d);
+}

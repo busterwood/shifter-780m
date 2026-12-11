@@ -18,6 +18,8 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint DECODE_SPLIT = 1;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
+layout(constant_id = 2) const uint KVQ8 = 0; // 1 = Q8 KV rows (see common.glsl)
+const uint KVROW = KVQ8 != 0u ? KVQ8_ROW : 512u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, selPools, partOrOut, gate;
@@ -48,8 +50,8 @@ void main() {
   vec4 o0 = vec4(0.0), o1 = vec4(0.0);
   float m = -1e30, l = 0.0;
 
-  uint64_t kBase = p.kcache + uint64_t(kvh) * p.capacity * 512u;
-  uint64_t vBase = p.vcache + uint64_t(kvh) * p.capacity * 512u;
+  uint64_t kBase = p.kcache + uint64_t(kvh) * p.capacity * KVROW;
+  uint64_t vBase = p.vcache + uint64_t(kvh) * p.capacity * KVROW;
   U32 SEL = U32(p.selPools + uint64_t(t) * p.topK * 4u);
 
   uint pStart = (DECODE_SPLIT != 0u) ? (chunk * 32u) : 0u;
@@ -67,9 +69,9 @@ void main() {
       // All 256 threads cooperatively load 4 cells x 256 halfs (4 halfs/thread)
       uint cIdx = tid >> 6;          // 0..3
       uint d4 = (tid & 63u) << 2;    // 0, 4, ..., 252
-      uint64_t cellOff = uint64_t(cell0 + cIdx) * 512u;
-      uvec2 kp = V2U(kBase + cellOff).v[tid & 63u];
-      uvec2 vp = V2U(vBase + cellOff).v[tid & 63u];
+      uint64_t cellOff = uint64_t(cell0 + cIdx) * KVROW;
+      uvec2 kp = KVQ8 != 0u ? kvq8_ld4(kBase + cellOff, tid & 63u) : V2U(kBase + cellOff).v[tid & 63u];
+      uvec2 vp = KVQ8 != 0u ? kvq8_ld4(vBase + cellOff, tid & 63u) : V2U(vBase + cellOff).v[tid & 63u];
       vec2 k01 = unpackHalf2x16(kp.x), k23 = unpackHalf2x16(kp.y);
       vec2 v01 = unpackHalf2x16(vp.x), v23 = unpackHalf2x16(vp.y);
       sK[cIdx][d4 + 0u] = float16_t(k01.x); sK[cIdx][d4 + 1u] = float16_t(k01.y);
@@ -103,9 +105,9 @@ void main() {
     uint cIdx = tid >> 6;
     uint d4 = (tid & 63u) << 2;
     if (cIdx < tail) {
-      uint64_t cellOff = uint64_t(cell0 + cIdx) * 512u;
-      uvec2 kp = V2U(kBase + cellOff).v[tid & 63u];
-      uvec2 vp = V2U(vBase + cellOff).v[tid & 63u];
+      uint64_t cellOff = uint64_t(cell0 + cIdx) * KVROW;
+      uvec2 kp = KVQ8 != 0u ? kvq8_ld4(kBase + cellOff, tid & 63u) : V2U(kBase + cellOff).v[tid & 63u];
+      uvec2 vp = KVQ8 != 0u ? kvq8_ld4(vBase + cellOff, tid & 63u) : V2U(vBase + cellOff).v[tid & 63u];
       vec2 k01 = unpackHalf2x16(kp.x), k23 = unpackHalf2x16(kp.y);
       vec2 v01 = unpackHalf2x16(vp.x), v23 = unpackHalf2x16(vp.y);
       sK[cIdx][d4 + 0u] = float16_t(k01.x); sK[cIdx][d4 + 1u] = float16_t(k01.y);

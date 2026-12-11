@@ -7,6 +7,10 @@
 //   followed by an exact WMMA pass over the tile's <= 19 incomplete tail cells.
 // Grid = ((bt + 15) / 16, nkv), local_size_x = 256.
 #include "common.glsl"
+layout(constant_id = 1) const uint KVQ8 = 0; // 1 = Q8 KV rows (see common.glsl)
+const uint KVROW = KVQ8 != 0u ? KVQ8_ROW : 512u;
+#define KLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvKB + uint64_t(r) * KVQ8_ROW, (c)) : K.v[(r) * 32u + (c)])
+#define VLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvVB + uint64_t(r) * KVQ8_ROW, (c)) : V.v[(r) * 32u + (c)])
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -41,8 +45,10 @@ void main() {
   uint qStride4 = (p.nh * 256u) >> 3;
   uint qBase4 = (tok0 * p.nh * 256u + h * 256u) >> 3;
   V4 Q4 = V4(p.qh);
-  V4 K = V4(p.kcache + uint64_t(kvh) * p.capacity * 512u);
-  V4 V = V4(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+  uint64_t kvKB = p.kcache + uint64_t(kvh) * p.capacity * KVROW;
+  V4 K = V4(kvKB);
+  uint64_t kvVB = p.vcache + uint64_t(kvh) * p.capacity * KVROW;
+  V4 V = V4(kvVB);
 
   uint q_local = lane & 15u;
   uint halfId = lane >> 4;
@@ -90,14 +96,14 @@ void main() {
     uint c5 = sPoolId[0][(40u + srow) >> 2] * 4u + (srow & 3u);
     uint c6 = sPoolId[0][(48u + srow) >> 2] * 4u + (srow & 3u);
     uint c7 = sPoolId[0][(56u + srow) >> 2] * 4u + (srow & 3u);
-    nk0 = K.v[c0 * 32u + scol];
-    nk1 = K.v[c1 * 32u + scol];
-    nk2 = K.v[c2 * 32u + scol];
-    nk3 = K.v[c3 * 32u + scol];
-    nk4 = K.v[c4 * 32u + scol];
-    nk5 = K.v[c5 * 32u + scol];
-    nk6 = K.v[c6 * 32u + scol];
-    nk7 = K.v[c7 * 32u + scol];
+    nk0 = KLD(c0, scol);
+    nk1 = KLD(c1, scol);
+    nk2 = KLD(c2, scol);
+    nk3 = KLD(c3, scol);
+    nk4 = KLD(c4, scol);
+    nk5 = KLD(c5, scol);
+    nk6 = KLD(c6, scol);
+    nk7 = KLD(c7, scol);
   }
 
   for (uint ub = 0u; ub < nBlocks; ++ub) {
@@ -129,14 +135,14 @@ void main() {
     // Overlap sparse V gather loads with all 64 S^T WMMAs!
     uint vp0 = sPoolId[cur][k_grp * 2u + 0u] * 4u;
     uint vp1 = sPoolId[cur][k_grp * 2u + 1u] * 4u;
-    uvec4 vr0 = V.v[(vp0 + 0u) * 32u + vCol4];
-    uvec4 vr1 = V.v[(vp0 + 1u) * 32u + vCol4];
-    uvec4 vr2 = V.v[(vp0 + 2u) * 32u + vCol4];
-    uvec4 vr3 = V.v[(vp0 + 3u) * 32u + vCol4];
-    uvec4 vr4 = V.v[(vp1 + 0u) * 32u + vCol4];
-    uvec4 vr5 = V.v[(vp1 + 1u) * 32u + vCol4];
-    uvec4 vr6 = V.v[(vp1 + 2u) * 32u + vCol4];
-    uvec4 vr7 = V.v[(vp1 + 3u) * 32u + vCol4];
+    uvec4 vr0 = VLD((vp0 + 0u), vCol4);
+    uvec4 vr1 = VLD((vp0 + 1u), vCol4);
+    uvec4 vr2 = VLD((vp0 + 2u), vCol4);
+    uvec4 vr3 = VLD((vp0 + 3u), vCol4);
+    uvec4 vr4 = VLD((vp1 + 0u), vCol4);
+    uvec4 vr5 = VLD((vp1 + 1u), vCol4);
+    uvec4 vr6 = VLD((vp1 + 2u), vCol4);
+    uvec4 vr7 = VLD((vp1 + 3u), vCol4);
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -242,14 +248,14 @@ void main() {
     uint nc5 = sPoolId[nxt][(40u + srow) >> 2] * 4u + (srow & 3u);
     uint nc6 = sPoolId[nxt][(48u + srow) >> 2] * 4u + (srow & 3u);
     uint nc7 = sPoolId[nxt][(56u + srow) >> 2] * 4u + (srow & 3u);
-    nk0 = K.v[nc0 * 32u + scol];
-    nk1 = K.v[nc1 * 32u + scol];
-    nk2 = K.v[nc2 * 32u + scol];
-    nk3 = K.v[nc3 * 32u + scol];
-    nk4 = K.v[nc4 * 32u + scol];
-    nk5 = K.v[nc5 * 32u + scol];
-    nk6 = K.v[nc6 * 32u + scol];
-    nk7 = K.v[nc7 * 32u + scol];
+    nk0 = KLD(nc0, scol);
+    nk1 = KLD(nc1, scol);
+    nk2 = KLD(nc2, scol);
+    nk3 = KLD(nc3, scol);
+    nk4 = KLD(nc4, scol);
+    nk5 = KLD(nc5, scol);
+    nk6 = KLD(nc6, scol);
+    nk7 = KLD(nc7, scol);
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bp0, bp1, bp2, bp3;
     coopMatLoad(bp0, Ps[sg], 0u * PB2, PS2, gl_CooperativeMatrixLayoutColumnMajor);
@@ -278,17 +284,17 @@ void main() {
     uint maxRow = lastPos;
     [[unroll]] for (uint u = 0u; u < 4u; ++u) {
       uint lr = u * 8u + srow; // 0..31
-      uvec4 kv = K.v[min(tailBase + lr, maxRow) * 32u + scol];
+      uvec4 kv = KLD(min(tailBase + lr, maxRow), scol);
       KV[lr * RS2 + scol * 2u] = kv.xy;
       KV[lr * RS2 + scol * 2u + 1u] = kv.zw;
     }
     barrier();
 
     uint tvBase = tailBase + k_grp * 4u;
-    uvec4 tv0 = V.v[min(tvBase + 0u, maxRow) * 32u + vCol4];
-    uvec4 tv1 = V.v[min(tvBase + 1u, maxRow) * 32u + vCol4];
-    uvec4 tv2 = V.v[min(tvBase + 2u, maxRow) * 32u + vCol4];
-    uvec4 tv3 = V.v[min(tvBase + 3u, maxRow) * 32u + vCol4];
+    uvec4 tv0 = VLD(min(tvBase + 0u, maxRow), vCol4);
+    uvec4 tv1 = VLD(min(tvBase + 1u, maxRow), vCol4);
+    uvec4 tv2 = VLD(min(tvBase + 2u, maxRow), vCol4);
+    uvec4 tv3 = VLD(min(tvBase + 3u, maxRow), vCol4);
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);

@@ -281,6 +281,9 @@ private:
   std::vector<std::array<uint32_t, 4>> ropeCoords_;
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
+  bool kvQ8_ = false;              // ENGINE_KV_Q8=1: Qwen4 KV rows = 256 int8 + 8 fp16 block maxima (272 B)
+  uint32_t kvSlabTokens_ = 1024;   // sparse KV commit granularity (4096 for Q8 rows: 4096 * 272 = 17 * 64 KiB)
+  uint64_t kv_row_bytes() const { return kvQ8_ ? kvElemBytes_ : 512u; }
   bool mtpEnabled_ = false;
   uint32_t mtpKvLayer_ = 0;
   uint32_t gdnLayers_ = 0;
