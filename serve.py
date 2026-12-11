@@ -638,12 +638,45 @@ TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</to
 PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 
 
-def parse_tool_calls(text):
+def _is_string_schema(sch):
+    """True when a JSON schema accepts a string: type "string" (alone or in a type list), an
+    anyOf/oneOf branch that does, or an untyped enum of strings."""
+    if not isinstance(sch, dict):
+        return False
+    t = sch.get("type")
+    if t == "string" or (isinstance(t, list) and "string" in t):
+        return True
+    if any(_is_string_schema(b) for k in ("anyOf", "oneOf") for b in sch.get(k) or []):
+        return True
+    return t is None and bool(sch.get("enum")) and all(isinstance(e, str) for e in sch["enum"])
+
+
+def _string_params(tools):
+    """{tool name: names of its parameters whose schema accepts a string}."""
+    out = {}
+    for t in tools or []:
+        fn = t.get("function", t) if isinstance(t, dict) else {}
+        if not isinstance(fn, dict):
+            continue
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        out[fn.get("name")] = {k for k, sch in props.items() if _is_string_schema(sch)}
+    return out
+
+
+def parse_tool_calls(text, tools=None):
+    # Parameter values are raw text in the Qwen XML format. Decode them as JSON (numbers, booleans,
+    # arrays, objects) except where the tool's schema says the parameter is a string: there "42",
+    # "true" or the body of a .json file must stay text (issue #14).
+    strings = _string_params(tools)
     calls = []
     for m in TOOL_RE.finditer(text):
         args = {}
+        keep = strings.get(m.group(1).strip(), set())
         for p in PARAM_RE.finditer(m.group(2)):
             v = p.group(2)
+            if p.group(1) in keep:
+                args[p.group(1)] = v
+                continue
             try:
                 args[p.group(1)] = json.loads(v)
             except ValueError:
@@ -1937,7 +1970,7 @@ class Handler(BaseHTTPRequestHandler):
                 reasoning, content = text.split("</think>", 1)
             else:
                 reasoning, content = text, ""
-        content, calls = parse_tool_calls(content.strip("\n"))
+        content, calls = parse_tool_calls(content.strip("\n"), body.get("tools"))
         if calls:
             finish = "tool_calls"
         usage = self._build_usage(m, reasoning)
