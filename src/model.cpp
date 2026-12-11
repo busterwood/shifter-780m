@@ -428,8 +428,7 @@ uint64_t Model::addr(const std::string &tensor) {
   return arenas_[it->second.arena].address + it->second.off;
 }
 
-// Expert -> input-scale row for a stacked expert weight. Each expert's rows
-// must lie inside one segment; several experts may share a segment.
+// MTP draft shortlist: the ids listed in ENGINE_MTP_VOCAB_FILE first, then the default order.
 std::vector<uint32_t> mtp_proposal_order(const std::vector<uint32_t> &prop, uint32_t vocab) {
   const char *path = std::getenv("ENGINE_MTP_VOCAB_FILE");
   if (!path || !*path || prop.empty())
@@ -468,6 +467,8 @@ std::vector<uint32_t> mtp_proposal_order(const std::vector<uint32_t> &prop, uint
   return out;
 }
 
+// Expert -> input-scale row for a stacked expert weight. Each expert's rows
+// must lie inside one segment; several experts may share a segment.
 std::vector<uint32_t> Model::expert_scale_rows(const sq::Weight &w) const {
   const uint32_t experts = ck_.config().experts;
   const uint64_t rows = w.n / experts;
