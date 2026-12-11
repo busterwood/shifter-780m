@@ -53,6 +53,8 @@ private:
   bool verbose_ = false;
 
   uint32_t layers_ = 27;
+  // Default 1 keeps each submission short enough for the amdgpu watchdog; 0 = a single submission.
+  uint32_t layersPerSubmit_ = 1;
   uint32_t hidden_ = 1152;
   uint32_t heads_ = 16;
   uint32_t headDim_ = 72;

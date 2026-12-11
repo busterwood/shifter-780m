@@ -1,8 +1,10 @@
 #include "vision.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
@@ -152,6 +154,12 @@ VisionModel::VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
   pipe_["gelu"] = mk("vit_gelu_tanh", sizeof(VitGeluPush));
 
   load_mmproj(mmprojPath);
+  if (const char *e = std::getenv("ENGINE_VIT_LAYERS_PER_SUBMIT")) {
+    char *end = nullptr;
+    const unsigned long v = std::strtoul(e, &end, 10);
+    if (end != e && *end == '\0' && v <= 0xFFFFFFFFul)
+      layersPerSubmit_ = uint32_t(v);
+  }
   if (verbose_) {
     std::fprintf(stderr, "vision: loaded %s (%uL hidden=%u heads=%u merge=%u out=%u, %.1f MB VRAM)\n",
                  mmprojPath.filename().c_str(), layers_, hidden_, heads_, spatialMerge_,
@@ -464,6 +472,12 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
   const uint32_t nUnits = nPatches / (spatialMerge_ * spatialMerge_);
   const uint32_t patchDim = 3u * patchSize_ * patchSize_;
 
+  // Progress lines let a ring-timeout crash be attributed to image encoding.
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string lps = layersPerSubmit_ ? std::to_string(layersPerSubmit_) : "all";
+  std::fprintf(stderr, "vision: encoding %ux%u (%u patches, %u tokens, layers/submit=%s)\n", width,
+               height, nPatches, nUnits, lps.c_str());
+
   ensure_scratch(nPatches);
 
   // 1. Pack normalized image patches & bilinear-interpolated 2D pos embeddings in 2x2 merge order.
@@ -583,6 +597,12 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
 
     gemm(pfx + "ffn_down.weight", R("ffn"), R("x"), nPatches, pfx + "ffn_down.bias", R("x"));
     gpu_.barrier();
+
+    // Optional per-chunk submits keep one ViT job short enough for the amdgpu watchdog.
+    if (layersPerSubmit_ && (il + 1) % layersPerSubmit_ == 0 && il + 1 < layers_) {
+      gpu_.submit_wait();
+      gpu_.begin();
+    }
   }
 
   // Post-LN per patch -> x holds [nUnits, 4 * hidden_] already contiguous in 2x2 merge order.
@@ -602,6 +622,9 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
   gemm("mm.2.weight", R("mm_hid"), R("mm_out"), nUnits, "mm.2.bias", 0ull);
   gpu_.host_barrier();
   gpu_.submit_wait();
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::fprintf(stderr, "vision: encoded in %.0f ms\n", ms);
 
   outEmbeddings.resize(size_t(nUnits) * outHidden_);
   gpu_.download(scratch_, soff_["mm_out"], outEmbeddings.data(), outEmbeddings.size() * 4u);
