@@ -447,12 +447,12 @@ class Engine:
             if msg.get("progress"):
                 self._on_progress(msg)
                 continue
+            self._busy_since = None  # any reply, an error included, ends the wait
             if "error" in msg:
                 err = str(msg["error"])
                 if _is_worker_input_error(err):
                     raise WorkerInputError(err)
                 raise WorkerFailure(err)
-            self._busy_since = None
             return msg
 
     def _stall_watchdog(self):

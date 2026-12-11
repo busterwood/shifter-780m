@@ -92,6 +92,8 @@ class SimWorker:
         if op == "free_snapshot":
             self.snaps.pop(r["slot"], None)
             return {"ok": True}
+        if op == "too_long":
+            return {"error": "context capacity exceeded"}
         return {"ok": True}
 
     def terminate(self):
@@ -228,6 +230,19 @@ class WatchdogTest(unittest.TestCase):
     def test_off_by_default(self):
         e = make_engine([SimWorker()])
         self.assertEqual(e.stall_timeout, 0.0)
+
+    def test_rejected_request_does_not_leave_the_worker_busy(self):
+        # An input error (e.g. a prompt longer than the context) is a reply: the idle worker that sent
+        # it must not be killed by the watchdog once the stall timeout has passed.
+        w = SimWorker()
+        with mock.patch.object(serve.time, "sleep", lambda s: REAL_SLEEP(0.01)):
+            e = make_engine([w], stall_timeout=0.2)
+            with self.assertRaises(serve.WorkerInputError):
+                e.call(op="too_long")
+            REAL_SLEEP(0.6)
+        self.assertFalse(w.killed.is_set())
+        self.assertIs(e.p, w)
+        self.assertIsNone(e._busy_since)
 
 
 if __name__ == "__main__":
