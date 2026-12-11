@@ -1221,8 +1221,11 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   const uint64_t sgA8 = R("a8") + uint64_t(gw.codec == sq::Codec::EXL3 ? 2u * E : E) * Rec4k;
   Bf16Push rt{addr(p + "moe.router"), R("cur"), R("rlog"), H, c.experts + 1};
   gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
-  QuantPush q1s{R("cur"), 0, unitInScale_.count(sg.name) ? 0ull : addr(sg.inputScale), 0, 0, 0,
-                sgA8, H, 0, 0, 0, Rec4k};
+  // Shared expert: with decode-only SQ copies (ENGINE_DENSE_SQ) its activations are quantized with the
+  // copies' H512 signs, so the SQ GEMVs below read about half the bytes of the INT8 rows.
+  const bool sharedSq = gw.codec == sq::Codec::EXL3 && !sg.dq.empty() && !sd.dq.empty() && unitInScale_.count(sg.name) && unitInScale_.count(sd.name);
+  QuantPush q1s{R("cur"), sharedSq ? addr(sg.dqSigns) : 0ull,
+                unitInScale_.count(sg.name) ? 0ull : addr(sg.inputScale), 0, 0, 0, sgA8, H, 0, 0, 0, Rec4k};
   gpu_.dispatch(pipe_["quant_2048"], q1s, 1);
   gpu_.barrier();
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
@@ -1251,15 +1254,21 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     gpu_.dispatch(pipe_.at(gPipe), gu, F / 128u, E);
     Exl3GemvPush uu{addr(uw.core), a8U, addr(uw.svh), R("gu"), R("sel"), H, F, gStrideB, Rec4k, 2 * F, F};
     gpu_.dispatch(pipe_.at(gPipe), uu, F / 128u, E);
-    GemvI8Push gus{addr(sg.core), sgA8, addr(sg.outputScale),
-                   R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
+    if (sharedSq) {
+      GemvSqPush gus{addr(sg.dq), sgA8, addr(sg.dqScale), R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
+      gpu_.dispatch(pipe_.at(sg.dqBits == 4u ? "sq4_32" : "sq5_32"), gus, (2 * F + 3) / 4, 1);
+    } else {
+      GemvI8Push gus{addr(sg.core), sgA8, addr(sg.outputScale),
+                     R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
+      gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
+    }
     gpu_.barrier();
     stamp("moe.gateup");
 
     Exl3QuantPush qd{R("gu"), addr(dw.suh), R("sel"), 0, R("a8"), F, 2 * F, Rec4k, 0};
     gpu_.dispatch(pipe_.at(q512), qd, E);
-    QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
+    QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, sharedSq ? addr(sd.dqSigns) : 0ull,
+                  unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
                   0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
     gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);
     gpu_.barrier();
@@ -1268,9 +1277,14 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     Exl3GemvPush dn{addr(dw.core), R("a8"), addr(dw.svh), R("yd"), R("sel"),
                     F, H, dStrideB, Rec4k, H, 0u};
     gpu_.dispatch(pipe_.at(dPipe), dn, H / 128u, E);
-    GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
-                   R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
+    if (sharedSq) {
+      GemvSqPush dns{addr(sd.dq), R("a8") + uint64_t(E) * Rec4k, addr(sd.dqScale), R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
+      gpu_.dispatch(pipe_.at(sd.dqBits == 4u ? "sq4_32" : "sq5_32"), dns, (H + 3) / 4, 1);
+    } else {
+      GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
+                     R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
+      gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
+    }
     gpu_.barrier();
     stamp("moe.down");
   } else {

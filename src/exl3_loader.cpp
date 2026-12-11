@@ -712,7 +712,7 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   const char *dqEnv = std::getenv("ENGINE_DENSE_SQ");
   const uint32_t dqBits = dqEnv ? uint32_t(std::atoi(dqEnv)) : 0u;
   if (dqBits && dqBits != 4u && dqBits != 5u) throw Error("ENGINE_DENSE_SQ must be 4 or 5");
-  if (dqBits) std::fprintf(stderr, "exl3: decode-only rotated SQ%u copies for gdn/attention projections\n", dqBits);
+  if (dqBits) std::fprintf(stderr, "exl3: decode-only rotated SQ%u copies for gdn/attention projections and the shared expert\n", dqBits);
   auto reg_dq = [&](const std::string &name, const float *W, uint32_t N, uint32_t K) {
     if (!dqBits || K % 512u) return;
     std::vector<float> sg = dq_signs(K, std::hash<std::string>{}(name));
@@ -945,9 +945,11 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
             auto wu = decode_exl3_matrix(st, hfP + "mlp.shared_expert.up_proj", n2, k2);
             wg.insert(wg.end(), wu.begin(), wu.end());
             reg_i8(shP + "moe.shared.gate", wg.data(), n1 + n2, k1);
+            reg_dq(shP + "moe.shared.gate", wg.data(), n1 + n2, k1);  // decode-only SQ copy; prefill/verify keep INT8
 
             auto wd = decode_exl3_matrix(st, hfP + "mlp.shared_expert.down_proj", n1, k1);
             reg_i8(shP + "moe.shared.down", wd.data(), n1, k1);
+            reg_dq(shP + "moe.shared.down", wd.data(), n1, k1);
           }
 
           // C. PLE (layer 1)
