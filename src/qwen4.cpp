@@ -547,7 +547,7 @@ void Model::qwen4_upload_weights() {
       }
     }
     // Build packed INT8 MTP shortlist head if mtp_proposal is available
-    const auto &prop = m.mtp_proposal();
+    const auto prop = mtp_proposal_order(m.mtp_proposal(), m.config().vocab);
     if (opt_.mtpVocab > 0 && opt_.mtpVocab < m.config().vocab && !prop.empty()) {
       uint32_t target = std::min<uint32_t>(opt_.mtpVocab, uint32_t(prop.size()));
       target = (target / 4u) * 4u;
