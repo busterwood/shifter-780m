@@ -114,7 +114,6 @@ function setState(on,text){
 function setBusy(b){
   busy=b;
   sendBtn.disabled=b;
-  input.disabled=b;
   stopBtn.style.display=b?"":"none";
   if(!b){statusEl.textContent="";setState(false,"idle");}
 }
@@ -133,7 +132,7 @@ stopBtn.onclick=()=>{if(ctrl)ctrl.abort();};
 async function send(){
   const text=input.value.trim();
   if(!text||busy)return;
-  input.value="";autosize();
+  input.value="";autosize();input.focus();
   $("empty").style.display="none";
   addMsg("user").textContent=text;
   msgs.push({role:"user",content:text});
@@ -198,7 +197,7 @@ async function send(){
       body.innerHTML=`<span class="err">error: ${esc(e.message)}</span>`;
     }
   }finally{
-    ctrl=null;setBusy(false);
+    ctrl=null;setBusy(false);input.focus();
   }
 }
 sendBtn.onclick=send;
