@@ -23,6 +23,15 @@ Key `serve.py` flags:
 - `--image-max-tokens 4096` (max visual tokens per image before `smart_resize` downscaling)
 - `--cache-dir ~/.cache/shifter-780m` (set empty `""` to disable disk prefix cache persistence)
 - `--spec-k N`, `--mtp-vocab V` (`--spec-k 0` disables speculative decoding)
+  - **Non-English text:** with `--mtp-vocab V` the MTP draft only picks from the first `V` token ids, which follow
+    the BPE merge order and favour English and code. On Italian prose (Qwen4 EXL3, `--spec-k 1`, greedy, 400 tokens)
+    the draft acceptance was 54% with `32768`, 56% with `65536` and 80% with `--mtp-vocab 0` (full vocabulary):
+    20.6 / 20.5 / 22.4 tok/s against 18.6 without MTP, even though the full-vocabulary draft costs 9.9 instead of
+    4.3 ms per round. English on the same setup: 58% / 63% accepted. For languages other than English, try
+    `--mtp-vocab 0`.
+  - `ENGINE_SPEC_CONF=a,b,c` (default `0.40,0.15,0.25`) sets the draft confidence gates: stop drafting below `a`,
+    drop a later draft below `b`, skip the first draft below `c`. Lowering `c` to 0.15 / 0.05 made the Italian run
+    slower (19.4 / 19.1 tok/s); 0.35 gave 20.2.
 - `--no-thinking` (default thinking off when requests omit `enable_thinking` / `reasoning_effort`)
 - `--no-preserve-thinking` (strip `<think>` blocks from earlier assistant turns instead of keeping them for KV prefix cache reuse)
 

@@ -55,6 +55,12 @@ void decode_b5_i8(uint sg, uint baseOff, uint k5_idx0, uint k5_idx1, uint k5_idx
   q1 = decode_mul1_i8_quad((lo >> 15u) & 0xFFFFu, (lo >> 10u) & 0xFFFFu, (lo >> 5u) & 0xFFFFu, lo & 0xFFFFu);
 }
 
+void dot8(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7,
+          int s0, int s1, int s2, int s3, inout ivec2 a) {
+  a.x += dotPacked4x8EXT(p0, s0) + dotPacked4x8EXT(p1, s1) + dotPacked4x8EXT(p2, s2) + dotPacked4x8EXT(p3, s3);
+  a.y += dotPacked4x8EXT(p4, s0) + dotPacked4x8EXT(p5, s1) + dotPacked4x8EXT(p6, s2) + dotPacked4x8EXT(p7, s3);
+}
+
 void main() {
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
@@ -351,6 +357,104 @@ void main() {
       v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
       uint64_t outPtr = p.out_ + (uint64_t(rec0) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * 4u;
       F4(outPtr).v[lane] = v;
+    }
+    return;
+  }
+
+  if (nTok == 2u && BITS != 5u) {
+    // Both verify tokens picked this expert: decode each trellis tile once and dot it with the two
+    // records. The generic chunk loop below keeps per-token arrays behind dynamic t < curT branches and
+    // cost ~4x a single-token expert; this costs ~1.2x, with the same exact 10-bit mul1_hash decode.
+    ivec2 acc1[2][TILES_W], acc2[2][TILES_W];
+    [[unroll]] for (uint t = 0u; t < 2u; ++t)
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) { acc1[t][ni] = ivec2(0); acc2[t][ni] = ivec2(0); }
+    uint64_t aB[2];
+    aB[0] = p.a_rec + uint64_t(rec0) * uint64_t(p.aStrideB);
+    aB[1] = aB[0] + uint64_t(p.aStrideB);
+    for (uint kt = kWave; kt < KT; kt += K_WAVES) {
+      int s1[2][4], s2[2][4];
+      [[unroll]] for (uint t = 0u; t < 2u; ++t) {
+        U16 A1 = U16(aB[t] + EXL3_A1_OFF + uint64_t(kt * 16u));
+        uint b01 = uint(A1.v[m]), b23 = uint(A1.v[m + 4u]);
+        s1[t][0] = int(splat_u8(b01)); s1[t][1] = int(splat_u8(b01 >> 8u));
+        s1[t][2] = int(splat_u8(b23)); s1[t][3] = int(splat_u8(b23 >> 8u));
+        s2[t][0] = 0; s2[t][1] = 0; s2[t][2] = 0; s2[t][3] = 0;
+        if (RESIDUAL != 0u) {
+          U16 A2 = U16(aB[t] + EXL3_A1_OFF + uint64_t(p.K) + uint64_t(kt * 16u));
+          uint r01 = uint(A2.v[m]), r23 = uint(A2.v[m + 4u]);
+          s2[t][0] = int(splat_u8(r01)); s2[t][1] = int(splat_u8(r01 >> 8u));
+          s2[t][2] = int(splat_u8(r23)); s2[t][3] = int(splat_u8(r23 >> 8u));
+        }
+      }
+      uint64_t rowTileBase = tBase + uint64_t((kt * NT + nbWave) * TILE_U32) * 4u;
+      uint tw[TILES_W];
+      U32 Tbuf = U32(rowTileBase);
+      if (BITS == 4u) {
+        [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) tw[ni] = Tbuf.v[ni * 32u + lane];
+      } else {
+        [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) tw[ni] = Tbuf.v[ni * 24u + clampL24];
+      }
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+        uint w0, w1, w2, w3, w4, w5, w6, w7;
+        if (BITS == 4u) {
+          uint b = tw[ni];
+          uint a = subgroupShuffle(b, shuf4);
+          uint sb = (b >> 20u) | (a << 12u);
+          w0 = (sb >> 8u) & 0xFFFFu; w1 = (sb >> 4u) & 0xFFFFu; w2 = sb & 0xFFFFu; w3 = b >> 16u;
+          w4 = (b >> 12u) & 0xFFFFu; w5 = (b >> 8u) & 0xFFFFu; w6 = (b >> 4u) & 0xFFFFu; w7 = b & 0xFFFFu;
+        } else {
+          uint64_t m64 = (uint64_t(subgroupShuffle(tw[ni], k3_i0)) << 32ul) | uint64_t(subgroupShuffle(tw[ni], k3_i2));
+          uint t7 = uint(m64 >> k3_s2);
+          uint t3 = uint(m64 >> (k3_s2 + 12u));
+          w0 = (t3 >> 9u) & 0xFFFFu; w1 = (t3 >> 6u) & 0xFFFFu; w2 = (t3 >> 3u) & 0xFFFFu; w3 = t3 & 0xFFFFu;
+          w4 = (t7 >> 9u) & 0xFFFFu; w5 = (t7 >> 6u) & 0xFFFFu; w6 = (t7 >> 3u) & 0xFFFFu; w7 = t7 & 0xFFFFu;
+        }
+        int p0 = int(mul1_hash(w0) ^ 0x80808080u), p1 = int(mul1_hash(w1) ^ 0x80808080u);
+        int p2 = int(mul1_hash(w2) ^ 0x80808080u), p3 = int(mul1_hash(w3) ^ 0x80808080u);
+        int p4 = int(mul1_hash(w4) ^ 0x80808080u), p5 = int(mul1_hash(w5) ^ 0x80808080u);
+        int p6 = int(mul1_hash(w6) ^ 0x80808080u), p7 = int(mul1_hash(w7) ^ 0x80808080u);
+        [[unroll]] for (uint t = 0u; t < 2u; ++t) {
+          dot8(p0, p1, p2, p3, p4, p5, p6, p7, s1[t][0], s1[t][1], s1[t][2], s1[t][3], acc1[t][ni]);
+          if (RESIDUAL != 0u)
+            dot8(p0, p1, p2, p3, p4, p5, p6, p7, s2[t][0], s2[t][1], s2[t][2], s2[t][3], acc2[t][ni]);
+        }
+      }
+    }
+    vec4 sv2 = vec4(0.0);
+    if (sg == 0u) {
+      V2U SV = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u);
+      uvec2 svp = SV.v[lane];
+      sv2 = vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+    }
+    [[unroll]] for (uint t = 0u; t < 2u; ++t) {
+      float q1s = F32(aB[t]).v[0];
+      float q2s = F32(aB[t]).v[1];
+      float biasTerm = (1536.0 * MUL1_K_INV + MUL1_K_BIAS) * F32(aB[t]).v[2];
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+        acc1[t][ni] += subgroupShuffleXor(acc1[t][ni], 1u);
+        acc1[t][ni] += subgroupShuffleXor(acc1[t][ni], 2u);
+        if (RESIDUAL != 0u) {
+          acc2[t][ni] += subgroupShuffleXor(acc2[t][ni], 1u);
+          acc2[t][ni] += subgroupShuffleXor(acc2[t][ni], 2u);
+        }
+        if (m == 0u) {
+          vec2 val = MUL1_K_INV * (q1s * vec2(acc1[t][ni]) + (RESIDUAL != 0u ? q2s * vec2(acc2[t][ni]) : vec2(0.0)));
+          s_red[kWave][colBase + ni * 16u + col0]      = val.x;
+          s_red[kWave][colBase + ni * 16u + col0 + 8u] = val.y;
+        }
+      }
+      barrier();
+      if (sg == 0u) {
+        uint base4 = lane * 4u;
+        vec4 v = vec4(biasTerm);
+        [[unroll]] for (uint w = 0u; w < K_WAVES; ++w)
+          v += vec4(s_red[w][base4], s_red[w][base4 + 1u], s_red[w][base4 + 2u], s_red[w][base4 + 3u]);
+        had128_wave(v, lane);
+        v *= sv2;
+        uint64_t outPtr = p.out_ + (uint64_t(rec0 + t) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * 4u;
+        F4(outPtr).v[lane] = v;
+      }
+      if (t == 0u) barrier();
     }
     return;
   }

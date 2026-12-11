@@ -1,16 +1,24 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 // y[t][r] = sum_k W[r,k] * x[t][k], W BF16 row-major, x FP32. One row per
-// subgroup; gl_WorkGroupID.y = token t. Uses coalesced 128-bit loads for both
-// W (8 BF16s per uvec4) and X (2 vec4s per 8 floats) with 4 accumulators.
+// subgroup; gl_WorkGroupID.y = token t. Coalesced 128-bit W loads (8 BF16s per uvec4), up to 8
+// in flight per lane; for K <= 2048 x is staged once per workgroup in LDS (it was read from memory
+// again by every row: twice the bytes of the weights), which doubles the decode router speed.
 #include "common.glsl"
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint F32_W = 0;
 layout(push_constant, scalar) uniform P { uint64_t w, x, y; uint K, rows; } p;
+shared vec4 xs[512];  // x of this token when K <= 2048: loaded once, read by the 4 row subgroups
 void main() {
   uint row = gl_WorkGroupID.x * 4 + gl_SubgroupID;
-  if (row >= p.rows) return;
   uint t = gl_WorkGroupID.y;
   F4 X4 = F4(p.x + uint64_t(t) * p.K * 4);
+  const bool lds = F32_W == 0u && p.K <= 2048u;
+  if (lds) {
+    for (uint j = gl_LocalInvocationIndex; j < p.K / 4u; j += 128u) xs[j] = X4.v[j];
+    barrier();
+  }
+  if (row >= p.rows) return;
   uint n8 = p.K >> 3; // groups of 8 elements (1 uvec4 of BF16 or 2 vec4 of F32, 2 vec4 of FP32)
   float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
   if (F32_W != 0u) {
@@ -31,7 +39,28 @@ void main() {
     }
   } else {
     V4 W4 = V4(p.w + uint64_t(row) * p.K * 2);
-    for (uint i = gl_SubgroupInvocationID; i < n8; i += 32) {
+    uint i0 = gl_SubgroupInvocationID;
+    // Decode rows are short (K = 2048: 8 loads per lane): issue 8 independent loads before using any,
+    // so each lane keeps them all in flight instead of waiting on one load per iteration.
+    for (; i0 + 7 * 32 < n8; i0 += 8 * 32) {
+      uvec4 wv[8];
+      [[unroll]] for (uint u = 0; u < 8; ++u) wv[u] = W4.v[i0 + u * 32];
+      [[unroll]] for (uint u = 0; u < 8; ++u) {
+        uint i = i0 + u * 32;
+        uvec4 w = wv[u];
+        vec4 x0 = lds ? xs[2 * i] : X4.v[2 * i];
+        vec4 x1 = lds ? xs[2 * i + 1] : X4.v[2 * i + 1];
+        s0 = fma(uintBitsToFloat(w.x << 16), x0.x, s0);
+        s1 = fma(uintBitsToFloat(w.x & 0xFFFF0000u), x0.y, s1);
+        s2 = fma(uintBitsToFloat(w.y << 16), x0.z, s2);
+        s3 = fma(uintBitsToFloat(w.y & 0xFFFF0000u), x0.w, s3);
+        s0 = fma(uintBitsToFloat(w.z << 16), x1.x, s0);
+        s1 = fma(uintBitsToFloat(w.z & 0xFFFF0000u), x1.y, s1);
+        s2 = fma(uintBitsToFloat(w.w << 16), x1.z, s2);
+        s3 = fma(uintBitsToFloat(w.w & 0xFFFF0000u), x1.w, s3);
+      }
+    }
+    for (uint i = i0; i < n8; i += 32) {
       uvec4 w = W4.v[i];
       vec4 x0 = X4.v[2 * i];
       vec4 x1 = X4.v[2 * i + 1];
