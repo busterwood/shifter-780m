@@ -45,6 +45,10 @@ struct ImageSpan {
   std::vector<float> emb;   // [nx * ny * hidden] FP32 from VisionModel
 };
 
+// MTP draft shortlist order: when ENGINE_MTP_VOCAB_FILE names a file of token ids (one per line, '#' starts a
+// comment, best first), those ids come first and the checkpoint's default proposal order follows.
+std::vector<uint32_t> mtp_proposal_order(const std::vector<uint32_t> &prop, uint32_t vocab);
+
 class Model {
 public:
   Model(const std::filesystem::path &gguf, const std::filesystem::path &spvDir, Options o);
