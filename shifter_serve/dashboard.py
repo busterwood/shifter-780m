@@ -218,6 +218,7 @@ footer{color:var(--dim2);font-size:12px;text-align:center;padding:10px 0 18px}
     <span style="margin-left:auto;display:flex;gap:10px;align-items:center">
       <span class="pill" id="status"><span class="dot"></span><span id="status-text">idle</span></span>
       <span class="pill">GPU&nbsp;<b id="gpu" style="color:var(--fg)">\u2013</b></span>
+      <a class="pill" href="/chat" style="text-decoration:none">chat</a>
     </span>
   </div>
 </header>

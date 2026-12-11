@@ -10,6 +10,7 @@ from shifter_serve.engine import ClientGone, Preempted
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.output import InklingParser, parse_tool_calls
 from shifter_serve import responses as responses_api
+from shifter_serve.chat import chat_html
 from shifter_serve.dashboard import dashboard_html
 
 
@@ -130,6 +131,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, snap)
         elif api_path(self.path) == "":
             data = dashboard_html().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif api_path(self.path) == "/chat":
+            data = chat_html().encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))

@@ -50,11 +50,12 @@ Only one request runs at a time; ephemeral background utility prompts (such as t
 
 ---
 
-## Dashboard and statistics
+## Dashboard, chat UI, and statistics
 
-`serve.py` serves a built-in statistics dashboard (no extra dependencies, single self-contained HTML page):
+`serve.py` serves a built-in statistics dashboard and a minimal chat interface (no extra dependencies, single self-contained HTML pages):
 
 - **`GET /`** — live dashboard: session totals (requests, tokens in/out, average decode and prefill tok/s, cache hit rate, speculative acceptance, uptime), GPU utilization (via sysfs), a decode/prefill speed chart over the last 100 requests, and a recent-requests table.
+- **`GET /chat`** — ultra-basic chat UI (think OpenWebUI stripped to the bone): one streaming chat window against `/v1/chat/completions`, live prefill progress and tok/s, collapsible reasoning blocks, a stop button, and a clear button. Conversation lives only in the page (no history, no projects, no tools); reloading starts fresh.
 - **`GET /stats`** — the same data as JSON: `{model, capacity, uptime_s, gpu_busy_percent, requests, totals, cache_hits, finishes, recent[]}` where each recent record has `t`, `n`, `finish`, `prompt_tokens`, `completion_tokens`, `cached_tokens`, `prefilled`, `prefill_s`, `decode_s`, `prefill_tok_s`, `tok_s`, `spec_rounds/accepted/drafted`, and `cache` (`live`/`active`/`pinned`/`disk`/`miss`).
 - **`--stats-log`** — every finished request is also appended as one JSON line to `~/.cache/shifter-780m/stats.jsonl` (default), so history survives server restarts. Only metadata is recorded — never prompt or response text.
 
