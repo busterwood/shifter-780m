@@ -22,6 +22,8 @@ namespace {
 struct QuantPush { uint64_t x, signs, scaleIn, sel, scaleMap, tok, out; uint32_t K, xStride, rowBase, rowStride, outStride; float beta, lb; };
 struct GemvI8Push { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rows, a8Stride, outStride; };
 struct GemvI8BPush { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
+static constexpr uint64_t DqExpandBytes = 32ull << 20; // largest SQ dense weight expanded to INT8
+
 struct GemvSqPush { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
 struct GemvSqBPush { uint64_t w, a8, scaleOut, out, actExp, cntBuf, offBuf; uint32_t K, rowsPerExpert, a8Stride, outStride, T; };
 struct GemvShi4Push { uint64_t w, corr, a8, scaleOut, out, sel; uint32_t K, rowsPerExpert, a8Stride, outStride; };
@@ -179,6 +181,11 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["shi4b_32"] = mk("gemv_shi4_b", sizeof(GemvShi4BPush), {32u, 5u, 0u});
   pipe_["shi4b_16"] = mk("gemv_shi4_b", sizeof(GemvShi4BPush), {16u, 5u, 0u});
   pipe_["sq4_32"] = mk("gemv_sq", sizeof(GemvSqPush), {4u, 32u, 0u});
+  pipe_["sq5_32"] = mk("gemv_sq", sizeof(GemvSqPush), {5u, 32u, 0u});
+  pipe_["sqbv4_32"] = mk("gemv_sq_b", sizeof(GemvSqBPush), {4u, 32u, MaxVerify});
+  pipe_["sqbv5_32"] = mk("gemv_sq_b", sizeof(GemvSqBPush), {5u, 32u, MaxVerify});
+  pipe_["sq_expand_4"] = mk("sq_expand", 24, {4u});
+  pipe_["sq_expand_5"] = mk("sq_expand", 24, {5u});
   pipe_["sq6_32"] = mk("gemv_sq", sizeof(GemvSqPush), {6u, 32u, 0u});
   pipe_["sqb6_32"] = mk("gemv_sq_b", sizeof(GemvSqBPush), {6u, 32u, 5u});
 
@@ -512,6 +519,7 @@ void Model::qwen4_upload_weights() {
   for (auto *w : all) {
     add(w->core), add(w->inputScale), add(w->outputScale), add(w->signs), add(w->corrections);
     add(w->suh), add(w->svh);
+    add(w->dq), add(w->dqScale), add(w->dqSigns);
     // Check if INT8 / SQ6 has all-1.0 (or absent) inputScale so quant can skip reading scaleIn
     if (w->codec == sq::Codec::I8 || w->codec == sq::Codec::SQ6) {
       if (w->inputScale.empty()) {
@@ -630,6 +638,7 @@ void Model::qwen4_upload_weights() {
       gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
     }
   }
+  ck_.release_owned(names, embed_);
   ck_.release_exl3_page_cache();
 }
 
@@ -697,7 +706,10 @@ void Model::qwen4_alloc_batch() {
   region("ys", B * H * 4);
   region("mtp_emb", B * H * 4);
   region("mtp_cat", B * HC * 2 * H * 4);
+  region("dqexp", DqExpandBytes);
+  region("dqzero", 256);
   batch_ = gpu_.alloc(at, "qwen4 prefill scratch");
+  gpu_.fill_zero(batch_);
 }
 
 void Model::qwen4_ensure_qsa(uint32_t needPositions) {
@@ -758,6 +770,38 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
   const std::string qKey = std::string(swiglu ? "quant_swiglu" : "quant") +
                            (inFp16 ? "_h_" : "_") + std::to_string(K);
 
+  const bool dq = !w.dq.empty();
+  if (dq && (siAddr != 0ull || swiglu)) throw sq::Error("qwen4_linear: SQ copy needs unit input scale on " + name);
+  if (dq && !batchMode) {
+    // Rotated SQ copy (decode and MTP verify): activations quantized with the copy's
+    // H512 signs; one batch column per gl_WorkGroupID.y, rows addressed through a zero
+    // selector so every column reads the same weight rows.
+    const uint64_t recs = verifyMode ? batch_.address + boff_["recd"] : scratch_.address + off_["a8"];
+    QuantPush q{in, addr(w.dqSigns), 0, 0, 0, 0, recs, K, xs, 0, 0, recStride};
+    gpu_.dispatch(pipe_.at(qKey), q, T);
+    gpu_.barrier();
+    const auto &gp = pipe_.at(w.dqBits == 4u ? "sq4_32" : "sq5_32");
+    const uint64_t rowBytes = uint64_t(K / 32u) * (4u * w.dqBits + 1u);
+    const uint64_t zero = batch_.address + boff_["dqzero"];
+    const bool batched = verifyMode && T >= 2u && T <= MaxVerify;
+    auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
+      if (a >= b) return;
+      if (batched) {
+        // MTP verify: decode each SQ block once and apply it to all T records.
+        GemvSqBPush g{addr(w.dq) + a * rowBytes, recs, addr(w.dqScale) + a * 2, dst + (a - origin) * 4,
+                      0, 0, 0, K, uint32_t(b - a), recStride, ld, T};
+        gpu_.dispatch(pipe_.at(w.dqBits == 4u ? "sqbv4_32" : "sqbv5_32"), g, uint32_t((b - a + 3) / 4), 1);
+        return;
+      }
+      GemvSqPush g{addr(w.dq) + a * rowBytes, recs, addr(w.dqScale) + a * 2,
+                   dst + (a - origin) * 4, zero, K, uint32_t(b - a), recStride, ld};
+      gpu_.dispatch(gp, g, uint32_t((b - a + 3) / 4), T);
+    };
+    if (split == 0) run(0, N, y, ldy, 0);
+    else { run(0, split, y, ldy, 0); run(split, N, y2, ldy2, split); }
+    return;
+  }
+
   if (!batchMode && !verifyMode) {
     // T == 1 decode (or T == 4 for MTP eh_proj when T > 1 uses verify path)
     const uint64_t recs = scratch_.address + off_["a8"];
@@ -800,14 +844,27 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
   const uint64_t recs = BA + boff_["recd"];
   const uint64_t ucols = BA + boff_["ucols"];
   const uint64_t wu = BA + boff_["wu"];
-  QuantPush q{in, signs, siAddr, 0, 0, 0, recs, K, xs, 0, 0, recStride};
+  uint64_t wCore, wScale, qSigns = signs;
+  if (dq) {
+    if (uint64_t(N) * K > DqExpandBytes) throw sq::Error("qwen4_linear: SQ expand scratch too small for " + name);
+    gpu_.barrier(); // the previous GEMM may still read the expand scratch
+    struct { uint64_t src, dst; uint32_t blocks; } ex{addr(w.dq), BA + boff_["dqexp"], N * (K / 32u)};
+    gpu_.dispatch(pipe_.at(w.dqBits == 4u ? "sq_expand_4" : "sq_expand_5"), ex, (ex.blocks + 63u) / 64u);
+    wCore = BA + boff_["dqexp"];
+    wScale = addr(w.dqScale);
+    qSigns = addr(w.dqSigns);
+  } else {
+    wCore = addr(w.core);
+    wScale = addr(w.outputScale);
+  }
+  QuantPush q{in, qSigns, siAddr, 0, 0, 0, recs, K, xs, 0, 0, recStride};
   gpu_.dispatch(pipe_.at(qKey), q, T);
   gpu_.barrier();
 
   struct { uint64_t a8, ucols; uint32_t T, K; } un{recs, ucols, T, K};
   gpu_.dispatch(pipe_.at(K > 4096u ? "outlier_union_8k" : "outlier_union"), un, 1);
   gpu_.barrier();
-  struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{addr(w.core), ucols, wu, K, 0, N};
+  struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{wCore, ucols, wu, K, 0, N};
   gpu_.dispatch(pipe_["outlier_gather"], ga, (N + 31u) / 32u, K / 32u);
   gpu_.barrier();
 
@@ -818,7 +875,7 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
   const uint32_t tm = use128 ? 128u : 64u;
   auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
     if (a >= b) return;
-    GemmPush g{addr(w.core), recs, addr(w.outputScale), dst, 0, 0, wu, 0,
+    GemmPush g{wCore, recs, wScale, dst, 0, 0, wu, 0,
                K, uint32_t(b - a), 0, uint32_t(a), T, ld, uint32_t(a - origin), N, 0};
     gpu_.dispatch(pipe_.at(gp), g, uint32_t((b - a + 127) / 128), (T + tm - 1) / tm, 1);
   };
@@ -1164,8 +1221,11 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   const uint64_t sgA8 = R("a8") + uint64_t(gw.codec == sq::Codec::EXL3 ? 2u * E : E) * Rec4k;
   Bf16Push rt{addr(p + "moe.router"), R("cur"), R("rlog"), H, c.experts + 1};
   gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
-  QuantPush q1s{R("cur"), 0, unitInScale_.count(sg.name) ? 0ull : addr(sg.inputScale), 0, 0, 0,
-                sgA8, H, 0, 0, 0, Rec4k};
+  // Shared expert: with decode-only SQ copies (ENGINE_DENSE_SQ) its activations are quantized with the
+  // copies' H512 signs, so the SQ GEMVs below read about half the bytes of the INT8 rows.
+  const bool sharedSq = gw.codec == sq::Codec::EXL3 && !sg.dq.empty() && !sd.dq.empty() && unitInScale_.count(sg.name) && unitInScale_.count(sd.name);
+  QuantPush q1s{R("cur"), sharedSq ? addr(sg.dqSigns) : 0ull,
+                unitInScale_.count(sg.name) ? 0ull : addr(sg.inputScale), 0, 0, 0, sgA8, H, 0, 0, 0, Rec4k};
   gpu_.dispatch(pipe_["quant_2048"], q1s, 1);
   gpu_.barrier();
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
@@ -1194,15 +1254,21 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     gpu_.dispatch(pipe_.at(gPipe), gu, F / 128u, E);
     Exl3GemvPush uu{addr(uw.core), a8U, addr(uw.svh), R("gu"), R("sel"), H, F, gStrideB, Rec4k, 2 * F, F};
     gpu_.dispatch(pipe_.at(gPipe), uu, F / 128u, E);
-    GemvI8Push gus{addr(sg.core), sgA8, addr(sg.outputScale),
-                   R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
+    if (sharedSq) {
+      GemvSqPush gus{addr(sg.dq), sgA8, addr(sg.dqScale), R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
+      gpu_.dispatch(pipe_.at(sg.dqBits == 4u ? "sq4_32" : "sq5_32"), gus, (2 * F + 3) / 4, 1);
+    } else {
+      GemvI8Push gus{addr(sg.core), sgA8, addr(sg.outputScale),
+                     R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
+      gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
+    }
     gpu_.barrier();
     stamp("moe.gateup");
 
     Exl3QuantPush qd{R("gu"), addr(dw.suh), R("sel"), 0, R("a8"), F, 2 * F, Rec4k, 0};
     gpu_.dispatch(pipe_.at(q512), qd, E);
-    QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
+    QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, sharedSq ? addr(sd.dqSigns) : 0ull,
+                  unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
                   0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
     gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);
     gpu_.barrier();
@@ -1211,9 +1277,14 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     Exl3GemvPush dn{addr(dw.core), R("a8"), addr(dw.svh), R("yd"), R("sel"),
                     F, H, dStrideB, Rec4k, H, 0u};
     gpu_.dispatch(pipe_.at(dPipe), dn, H / 128u, E);
-    GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
-                   R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
-    gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
+    if (sharedSq) {
+      GemvSqPush dns{addr(sd.dq), R("a8") + uint64_t(E) * Rec4k, addr(sd.dqScale), R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
+      gpu_.dispatch(pipe_.at(sd.dqBits == 4u ? "sq4_32" : "sq5_32"), dns, (H + 3) / 4, 1);
+    } else {
+      GemvI8Push dns{addr(sd.core), R("a8") + uint64_t(E) * Rec4k, addr(sd.outputScale),
+                     R("yd") + uint64_t(E) * H * 4, 0, F, H, Rec4k, 0};
+      gpu_.dispatch(pipe_["gemv_i8_16"], dns, (H + 7) / 8);
+    }
     gpu_.barrier();
     stamp("moe.down");
   } else {

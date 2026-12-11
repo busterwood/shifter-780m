@@ -44,6 +44,9 @@ struct Weight {
   std::vector<Segment> segments;
   bool rotated = false; // signs -> normalized Hadamard -> input scale
   uint32_t hadamardBlock = 0;
+  // Optional decode-only copy (ENGINE_DENSE_SQ=4|5): H512-rotated SQ{4,5}-G8A1S1 rows.
+  std::string dq, dqScale, dqSigns;
+  uint32_t dqBits = 0;
 };
 
 // A logical parameter's row slice of one weight.
@@ -93,6 +96,8 @@ public:
   const std::vector<Bytes> *scatter(const std::string &name) const;
   bool embed_exl3(uint32_t token, float *dst) const;
   void release_exl3_page_cache() const;
+  // Free host copies of CPU-decoded tensors already uploaded to the GPU (keeps `keep`).
+  void release_owned(const std::vector<std::string> &names, const void *keep);
   void decode_exl3_head_shortlist(const std::vector<uint32_t> &ids, std::vector<uint8_t> &outSq4,
                                   std::vector<uint16_t> &outScaleBf16) const;
   const Weight &weight(const std::string &name) const;

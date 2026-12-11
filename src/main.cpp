@@ -1,3 +1,4 @@
+#include <map>
 // engine: run Qwen3.6-35B-A3B SQ4 on the GPU from token IDs.
 //   engine --model M.gguf --ids 760,6511,314 [--gen N] [--logits FILE]
 //          [--hidden LAYER FILE] [--timing] [--capacity N] [--spv DIR]
@@ -120,12 +121,30 @@ int main(int argc, char **argv) try {
     if (pplChunks > 0) chunks = std::min<size_t>(chunks, size_t(pplChunks));
     double nll = 0;
     size_t count = 0;
+    std::ofstream argmaxOut;
+    if (const char *am = std::getenv("ENGINE_PPL_ARGMAX")) argmaxOut.open(am, std::ios::binary);
     auto t0 = std::chrono::steady_clock::now();
     for (size_t ch = 0; ch < chunks; ++ch) {
       std::vector<uint32_t> ids(toks.begin() + ch * pplCtx, toks.begin() + (ch + 1) * pplCtx - 1);
       std::vector<uint32_t> tg(toks.begin() + ch * pplCtx + 1, toks.begin() + (ch + 1) * pplCtx);
       pm.reset();
-      auto lp = pm.prefill_logprobs(ids, tg);
+      std::vector<float> lp;
+      if (std::getenv("ENGINE_PPL_DECODE")) {
+        // Token-by-token (decode path) log-probabilities, for decode-only weight copies.
+        for (size_t i = 0; i < ids.size(); ++i) {
+          std::vector<float> lg = pm.step(ids[i]);
+          float mx = *std::max_element(lg.begin(), lg.end());
+          double se = 0;
+          for (float v : lg) se += std::exp(double(v - mx));
+          lp.push_back(float(double(lg[tg[i]] - mx) - std::log(se)));
+          if (argmaxOut) {
+            uint32_t am = uint32_t(std::max_element(lg.begin(), lg.end()) - lg.begin());
+            argmaxOut.write(reinterpret_cast<const char *>(&am), 4);
+          }
+        }
+      } else {
+        lp = pm.prefill_logprobs(ids, tg);
+      }
       for (size_t i = pplCtx / 2 - 1; i < lp.size(); ++i) nll -= lp[i], ++count;
       std::fprintf(stderr, "[%zu/%zu] ppl %.4f  (%.0f s)\n", ch + 1, chunks, std::exp(nll / double(count)),
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -462,6 +481,11 @@ int main(int argc, char **argv) try {
     uint32_t totalDrafted = 0, totalAccepted = 0, rounds = 0;
     auto gt0 = std::chrono::steady_clock::now();
     uint32_t nextTok = tok;
+    using clk = std::chrono::steady_clock;
+    auto msSince = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
+    double tDraft = 0, tVerify = 0, tCommit = 0, tStep = 0;
+    uint32_t nStep = 0, nVerify = 0;
+    std::map<std::string, double> verAcc;
     while (int(out.size()) < gen && m.position() < m.capacity()) {
       uint32_t rem = uint32_t(gen - int(out.size()));
       uint32_t remCap = m.capacity() - m.position();
@@ -469,7 +493,9 @@ int main(int argc, char **argv) try {
                        ? std::min({m.spec_k(), m.max_verify() - 1, rem, remCap - 1})
                        : 0u;
       if (K == 0) {
+        auto t0 = clk::now();
         auto lg = m.step(nextTok);
+        tStep += msSince(t0), ++nStep;
         nextTok = argmax(lg);
         out.push_back(nextTok);
         ++rounds;
@@ -477,6 +503,7 @@ int main(int argc, char **argv) try {
       }
       std::vector<uint32_t> batch{nextTok};
       uint32_t cur = nextTok;
+      auto tD0 = clk::now();
       if (m.dspark_enabled()) {
         auto props = m.dspark_draft_block(nextTok, K);
         for (uint32_t p : props) batch.push_back(p);
@@ -502,15 +529,22 @@ int main(int argc, char **argv) try {
         }
       }
       uint32_t drafted = uint32_t(batch.size() - 1);
+      tDraft += msSince(tD0);
       if (drafted == 0) {
+        auto t0 = clk::now();
         auto lg = m.step(nextTok);
+        tStep += msSince(t0), ++nStep;
         nextTok = argmax(lg);
         out.push_back(nextTok);
         ++rounds;
         continue;
       }
       std::vector<std::vector<float>> tlogits;
+      auto tV0 = clk::now();
       m.verify_forward(batch, tlogits);
+      tVerify += msSince(tV0), ++nVerify;
+      if (o.timing)
+        for (auto &[k, v] : m.last_timing()) verAcc[k] += v;
       uint32_t keep = 1, acc = 0;
       uint32_t corr = 0;
       bool rejected = false;
@@ -527,7 +561,9 @@ int main(int argc, char **argv) try {
           break;
         }
       }
+      auto tC0 = clk::now();
       m.verify_commit(batch, keep, tlogits[keep - 1], true);
+      tCommit += msSince(tC0);
       totalDrafted += drafted;
       totalAccepted += acc;
       ++rounds;
@@ -535,6 +571,10 @@ int main(int argc, char **argv) try {
       nextTok = rejected ? corr : argmax(tlogits[keep - 1]);
       out.push_back(nextTok);
     }
+    std::fprintf(stderr, "spec profile: rounds=%u draft %.1f ms/round, verify %.1f ms x%u, commit %.1f ms/verify, step %.1f ms x%u\n",
+                 rounds, tDraft / std::max(1u, rounds), tVerify / std::max(1u, nVerify), nVerify,
+                 tCommit / std::max(1u, nVerify), tStep / std::max(1u, nStep), nStep);
+    for (auto &[k, v] : verAcc) std::fprintf(stderr, "   verify %-12s %8.3f ms\n", k.c_str(), v / std::max(1u, nVerify));
     double gsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - gt0).count();
     std::fprintf(stderr, "spec decode (K=%u, vocab=%zu): %zu tokens in %.3f s (%.1f tok/s), "
                  "rounds=%u avg=%.2f tok/round accept=%u/%u (%.1f%%)\n",

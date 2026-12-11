@@ -15,7 +15,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <fcntl.h>
 #include <fstream>
 #include <mutex>
@@ -237,6 +239,106 @@ void quantize_i8_channel(const float *W, uint32_t N, uint32_t K,
   }
 }
 
+
+// Rotated SQ{4,5}-G8A1S1 row quantization for the decode-only dense copies.
+// Each 512-column block is multiplied by +-1 signs and a normalized Hadamard (the same
+// transform quant.comp applies to the activation when given `signs`), so W x = W' x'.
+// Per row: one BF16 scale, chosen among a few clipping factors by squared error;
+// per group of 8: the best of the four G8A1S1 states.
+void quantize_sq_rot(const float *W, uint32_t N, uint32_t K, uint32_t bits,
+                     const std::vector<float> &signs, std::vector<uint8_t> &codes,
+                     std::vector<uint8_t> &scalesBf16) {
+  const uint32_t BB = 4u * bits + 1u, blocks = K / 32u;
+  const int qmax = (1 << (bits - 1)) - 1, qmin = -(1 << (bits - 1));
+  const float pmax = float((2 * qmax + 1) * 2);
+  codes.assign(size_t(N) * blocks * BB, 0);
+  scalesBf16.resize(size_t(N) * 2);
+  uint16_t *sc = reinterpret_cast<uint16_t *>(scalesBf16.data());
+  auto quant_group = [&](const float *y, int *q, uint32_t &st) {
+    float best = 1e30f;
+    for (uint32_t s = 0; s < 4u; ++s) {
+      const float step = float(1u << (s >> 1)), off = float(s & 1u) * step;
+      float err = 0.0f;
+      int qt[8];
+      for (uint32_t j = 0; j < 8u; ++j) {
+        int v = std::clamp(int(std::lrintf((y[j] - off) / (2.0f * step))), qmin, qmax);
+        qt[j] = v;
+        float d = y[j] - (float(2 * v) * step + off);
+        err += d * d;
+      }
+      if (err < best) {
+        best = err, st = s;
+        std::memcpy(q, qt, sizeof(qt));
+      }
+    }
+    return best;
+  };
+  std::atomic<uint32_t> next{0};
+  unsigned nTh = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+  std::vector<std::thread> th;
+  for (unsigned t = 0; t < nTh; ++t)
+    th.emplace_back([&]() {
+      std::vector<float> row(K), y(K);
+      while (true) {
+        uint32_t n = next.fetch_add(16u);
+        if (n >= N) break;
+        for (uint32_t r = n; r < std::min(N, n + 16u); ++r) {
+          const float *src = W + size_t(r) * K;
+          for (uint32_t k = 0; k < K; ++k) row[k] = src[k] * signs[k];
+          for (uint32_t k0 = 0; k0 < K; k0 += 512u) fwht_inplace(&row[k0], 512u);
+          float amax = 0.0f;
+          for (uint32_t k = 0; k < K; ++k) amax = std::max(amax, std::fabs(row[k]));
+          float bestErr = 1e30f;
+          uint16_t bestSb = f32_to_bf16(amax > 0.0f ? amax / pmax : 1.0f);
+          if (amax > 0.0f)
+            for (float f : {1.0f, 0.9f, 0.8f, 0.7f, 0.6f}) {
+              uint16_t sb = f32_to_bf16(amax * f / pmax);
+              float inv = 1.0f / bf16_to_f32(sb), err = 0.0f;
+              int q[8];
+              uint32_t st;
+              for (uint32_t k = 0; k < K; ++k) y[k] = row[k] * inv;
+              for (uint32_t g = 0; g < K / 8u; ++g) err += quant_group(&y[size_t(g) * 8u], q, st);
+              err *= bf16_to_f32(sb) * bf16_to_f32(sb);
+              if (err < bestErr) bestErr = err, bestSb = sb;
+            }
+          sc[r] = bestSb;
+          const float inv = 1.0f / bf16_to_f32(bestSb);
+          for (uint32_t k = 0; k < K; ++k) y[k] = row[k] * inv;
+          uint8_t *d = codes.data() + size_t(r) * blocks * BB;
+          for (uint32_t b = 0; b < blocks; ++b) {
+            uint8_t *bp = d + size_t(b) * BB;
+            uint8_t states = 0;
+            for (uint32_t g = 0; g < 4u; ++g) {
+              int q[8];
+              uint32_t st = 0;
+              quant_group(&y[size_t(b) * 32u + g * 8u], q, st);
+              states |= uint8_t(st << (2u * g));
+              for (uint32_t j = 0; j < 8u; ++j) {
+                uint32_t e = g * 8u + j, bit = e * bits;
+                uint32_t v = uint32_t(q[j]) & ((1u << bits) - 1u);
+                uint32_t word = v << (bit & 7u);
+                bp[bit >> 3] |= uint8_t(word & 0xFFu);
+                if ((bit & 7u) + bits > 8u) bp[(bit >> 3) + 1] |= uint8_t(word >> 8);
+              }
+            }
+            bp[4u * bits] = states;
+          }
+        }
+      }
+    });
+  for (auto &t : th) t.join();
+}
+
+std::vector<float> dq_signs(uint32_t K, uint64_t seed) {
+  std::vector<float> s(K);
+  uint64_t x = seed * 0x9E3779B97F4A7C15ull + 0x2545F4914F6CDD1Dull;
+  for (uint32_t k = 0; k < K; ++k) {
+    x ^= x >> 12, x ^= x << 25, x ^= x >> 27;
+    s[k] = ((x * 0x2545F4914F6CDD1Dull) >> 63) ? -1.0f : 1.0f;
+  }
+  return s;
+}
+
 // GDN 32-value-head permutation: HF [16, 2, ...] -> GGUF/shifter [2, 16, ...]
 inline uint32_t perm32_dst(uint32_t hHf) { return (hHf & 1u) * 16u + (hHf >> 1u); }
 
@@ -301,6 +403,24 @@ bool Checkpoint::embed_exl3(uint32_t token, float *dst) const {
     for (uint32_t i = 0; i < 256u; ++i) out[i] = vals[i] * sg[i];
   }
   return true;
+}
+
+void Checkpoint::release_owned(const std::vector<std::string> &names, const void *keep) {
+  std::map<const uint8_t *, std::vector<uint8_t> *> byPtr;
+  for (auto &b : owned_)
+    if (!b.empty()) byPtr[b.data()] = &b;
+  size_t freed = 0;
+  for (const auto &n : names) {
+    auto it = direct_.find(n);
+    if (it == direct_.end() || !it->second.data || it->second.data == keep) continue;
+    auto ob = byPtr.find(it->second.data);
+    if (ob == byPtr.end()) continue;
+    freed += ob->second->size();
+    std::vector<uint8_t>().swap(*ob->second);
+    byPtr.erase(ob);
+    it->second.data = nullptr;
+  }
+  if (freed) std::fprintf(stderr, "exl3: released %.0f MiB of host tensor copies after upload\n", double(freed) / 1048576.0);
 }
 
 void Checkpoint::release_exl3_page_cache() const {
@@ -589,6 +709,43 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
     w.outputScale = name + ".scale_out";
     weights_[name] = std::move(w);
   };
+  const char *dqEnv = std::getenv("ENGINE_DENSE_SQ");
+  const uint32_t dqBits = dqEnv ? uint32_t(std::atoi(dqEnv)) : 0u;
+  if (dqBits && dqBits != 4u && dqBits != 5u) throw Error("ENGINE_DENSE_SQ must be 4 or 5");
+  if (dqBits) std::fprintf(stderr, "exl3: decode-only rotated SQ%u copies for gdn/attention projections and the shared expert\n", dqBits);
+  auto reg_dq = [&](const std::string &name, const float *W, uint32_t N, uint32_t K) {
+    if (!dqBits || K % 512u) return;
+    std::vector<float> sg = dq_signs(K, std::hash<std::string>{}(name));
+    std::vector<uint8_t> c, s, sb(size_t(K) * 2);
+    quantize_sq_rot(W, N, K, dqBits, sg, c, s);
+    auto *p16 = reinterpret_cast<uint16_t *>(sb.data());
+    for (uint32_t k = 0; k < K; ++k) p16[k] = f32_to_bf16(sg[k]);
+    store_owned(name + ".dq", std::move(c));
+    store_owned(name + ".dq_scale", std::move(s));
+    store_owned(name + ".dq_signs", std::move(sb));
+    std::lock_guard<std::mutex> lk(mu);
+    Weight &w = weights_.at(name);
+    w.dq = name + ".dq";
+    w.dqScale = name + ".dq_scale";
+    w.dqSigns = name + ".dq_signs";
+    w.dqBits = dqBits;
+  };
+  auto reg_dense = [&](const std::string &name, const float *W, uint32_t N, uint32_t K) {
+    if (!dqBits || K % 512u) {
+      reg_i8(name, W, N, K);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      Weight w;
+      w.name = name;
+      w.codec = Codec::I8; // logical codec; storage is the rotated SQ copy only
+      w.n = N;
+      w.k = K;
+      weights_[name] = std::move(w);
+    }
+    reg_dq(name, W, N, K);
+  };
   auto reg_bf16 = [&](const std::string &name, const std::vector<float> &vals, uint32_t N, uint32_t K) {
     std::vector<uint8_t> buf(vals.size() * 2);
     auto *p = reinterpret_cast<uint16_t *>(buf.data());
@@ -788,9 +945,11 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
             auto wu = decode_exl3_matrix(st, hfP + "mlp.shared_expert.up_proj", n2, k2);
             wg.insert(wg.end(), wu.begin(), wu.end());
             reg_i8(shP + "moe.shared.gate", wg.data(), n1 + n2, k1);
+            reg_dq(shP + "moe.shared.gate", wg.data(), n1 + n2, k1);  // decode-only SQ copy; prefill/verify keep INT8
 
             auto wd = decode_exl3_matrix(st, hfP + "mlp.shared_expert.down_proj", n1, k1);
             reg_i8(shP + "moe.shared.down", wd.data(), n1, k1);
+            reg_dq(shP + "moe.shared.down", wd.data(), n1, k1);
           }
 
           // C. PLE (layer 1)
@@ -818,11 +977,11 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
             perm32_rows(&wqkv[size_t(4096u) * H], 128u, H); // V part
             perm32_rows(wz.data(), 128u, H);                // Z part
             wqkv.insert(wqkv.end(), wz.begin(), wz.end());
-            reg_i8(shP + "gdn.query", wqkv.data(), n1 + n2, H);
+            reg_dense(shP + "gdn.query", wqkv.data(), n1 + n2, H);
 
             auto wo = decode_exl3_matrix(st, hfP + "linear_attn.out_proj", n1, k1); // [2048, 4096]
             perm32_cols(wo.data(), n1, 128u);
-            reg_i8(shP + "gdn.output", wo.data(), n1, k1);
+            reg_dense(shP + "gdn.output", wo.data(), n1, k1);
 
             auto pa = st.read_f32(hfP + "linear_attn.in_proj_a.weight");
             auto pb = st.read_f32(hfP + "linear_attn.in_proj_b.weight");
@@ -866,10 +1025,10 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
             }
             std::memcpy(&qkvg[size_t(qRows) * H], wk.data(), size_t(kvRows) * H * sizeof(float));
             std::memcpy(&qkvg[size_t(2u * qRows + kvRows) * H], wv.data(), size_t(kvRows) * H * sizeof(float));
-            reg_i8(shP + "attention.query", qkvg.data(), 2u * qRows + 2u * kvRows, H);
+            reg_dense(shP + "attention.query", qkvg.data(), 2u * qRows + 2u * kvRows, H);
 
             auto wo = decode_exl3_matrix(st, hfP + "self_attn.o_proj", no, ko);
-            reg_i8(shP + "attention.output", wo.data(), no, ko);
+            reg_dense(shP + "attention.output", wo.data(), no, ko);
 
             // attn_prep.comp adds +1.0 to query_norm / key_norm -> store HF weights directly!
             reg_bf16(shP + "attention.query_norm", st.read_f32(hfP + "self_attn.q_norm.weight"), 1u, k.headDim);

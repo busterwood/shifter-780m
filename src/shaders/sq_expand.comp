@@ -1,0 +1,34 @@
+#version 460
+// Expand SQ{4,5}-G8A1S1 rows into INT8 operands P = (2q + (s&1)) << (s>>1), which fit
+// in a signed byte for BITS <= 5, so the INT8 prefill GEMM can run on an SQ weight.
+// One invocation per 32-weight block; output row-major [rows][K] INT8.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint BITS = 4;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t src, dst;
+  uint blocks;
+} p;
+
+void main() {
+  uint b = gl_GlobalInvocationID.x;
+  if (b >= p.blocks) return;
+  const uint BB = 4u * BITS + 1u;
+  U8 S = U8(p.src + uint64_t(b) * BB);
+  uint states = uint(S.v[4u * BITS]);
+  U32 D = U32(p.dst + uint64_t(b) * 32u);
+  for (uint w4 = 0u; w4 < 8u; ++w4) {
+    uint packed = 0u;
+    for (uint j = 0u; j < 4u; ++j) {
+      uint e = w4 * 4u + j, bit = e * BITS;
+      uint v = uint(S.v[bit >> 3]) | (uint(S.v[(bit >> 3) + 1u]) << 8);
+      v = (v >> (bit & 7u)) & ((1u << BITS) - 1u);
+      int q = int(v ^ (1u << (BITS - 1u))) - int(1u << (BITS - 1u));
+      uint s = (states >> (2u * (e / 8u))) & 3u;
+      int P = (2 * q + int(s & 1u)) << (s >> 1);
+      packed |= (uint(P) & 0xFFu) << (8u * j);
+    }
+    D.v[w4] = packed;
+  }
+}
