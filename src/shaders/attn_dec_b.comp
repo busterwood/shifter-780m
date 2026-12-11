@@ -10,6 +10,10 @@
 //   streams all 16-key blocks of V through KVw[sg] (zero WG barriers in V
 //   loop, zero online-softmax O rescaling).
 #include "common.glsl"
+layout(constant_id = 1) const uint KVQ8 = 0; // 1 = Q8 KV rows (see common.glsl)
+const uint KVROW = KVQ8 != 0u ? KVQ8_ROW : 512u;
+#define KLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvKB + uint64_t(r) * KVQ8_ROW, (c)) : K.v[(r) * 32u + (c)])
+#define VLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvVB + uint64_t(r) * KVQ8_ROW, (c)) : V.v[(r) * 32u + (c)])
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -69,8 +73,10 @@ void main() {
   }
   barrier(); // Barrier #1: Q is ready in QP.
 
-  V4 K = V4(p.kcache + uint64_t(kvh) * p.capacity * 512u);
-  V4 V = V4(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+  uint64_t kvKB = p.kcache + uint64_t(kvh) * p.capacity * KVROW;
+  V4 K = V4(kvKB);
+  uint64_t kvVB = p.vcache + uint64_t(kvh) * p.capacity * KVROW;
+  V4 V = V4(kvVB);
 
   uint q_local = lane & 15u;
   uint halfId = lane >> 4;
@@ -91,8 +97,8 @@ void main() {
   if (waveActive) {
     uint r0 = min(kbBase + lr, maxRow);
     uint r1 = min(kbBase + 8u + lr, maxRow);
-    uvec4 nk0 = K.v[r0 * 32u + lc];
-    uvec4 nk1 = K.v[r1 * 32u + lc];
+    uvec4 nk0 = KLD(r0, lc);
+    uvec4 nk1 = KLD(r1, lc);
 
     [[unroll]] for (uint d = 0; d < 8u; ++d) {
       KVw[sg][lr * KS + lc] = nk0;
@@ -102,8 +108,8 @@ void main() {
 
       if (d + 1u < 8u) {
         uint nextOff = (d + 1u) * 4u + lc;
-        nk0 = K.v[r0 * 32u + nextOff];
-        nk1 = K.v[r1 * 32u + nextOff];
+        nk0 = KLD(r0, nextOff);
+        nk1 = KLD(r1, nextOff);
       }
 
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ak0, ak1;
@@ -187,8 +193,8 @@ void main() {
   }
 
   uint vCol = sg * 4u + lc;
-  uvec4 nv0 = V.v[min(chunkBase + lr, maxRow) * 32u + vCol];
-  uvec4 nv1 = V.v[min(chunkBase + 8u + lr, maxRow) * 32u + vCol];
+  uvec4 nv0 = VLD(min(chunkBase + lr, maxRow), vCol);
+  uvec4 nv1 = VLD(min(chunkBase + 8u + lr, maxRow), vCol);
 
   for (uint kb = 0; kb < nkb; ++kb) {
     KVw[sg][lr * KS + lc] = nv0;
@@ -198,8 +204,8 @@ void main() {
 
     if (kb + 1u < nkb) {
       uint nb = chunkBase + (kb + 1u) * 16u;
-      nv0 = V.v[min(nb + lr, maxRow) * 32u + vCol];
-      nv1 = V.v[min(nb + 8u + lr, maxRow) * 32u + vCol];
+      nv0 = VLD(min(nb + lr, maxRow), vCol);
+      nv1 = VLD(min(nb + 8u + lr, maxRow), vCol);
     }
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> av0, av1;

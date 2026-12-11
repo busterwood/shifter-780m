@@ -8,6 +8,10 @@
 // - Output `part` matches attn_merge.comp's exact format!
 // Grid = (nkv = 2, chunks), local_size_x = 256.
 #include "common.glsl"
+layout(constant_id = 1) const uint KVQ8 = 0; // 1 = Q8 KV rows (see common.glsl)
+const uint KVROW = KVQ8 != 0u ? KVQ8_ROW : 512u;
+#define KLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvKB + uint64_t(r) * KVQ8_ROW, (c)) : K.v[(r) * 32u + (c)])
+#define VLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvVB + uint64_t(r) * KVQ8_ROW, (c)) : V.v[(r) * 32u + (c)])
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -115,8 +119,10 @@ void main() {
   }
   barrier(); // Barrier #1: Q in QP & cell IDs in sCell
 
-  V4 K = V4(p.kcache + uint64_t(kvh) * p.capacity * 512u);
-  V4 V = V4(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+  uint64_t kvKB = p.kcache + uint64_t(kvh) * p.capacity * KVROW;
+  V4 K = V4(kvKB);
+  uint64_t kvVB = p.vcache + uint64_t(kvh) * p.capacity * KVROW;
+  V4 V = V4(kvVB);
 
   uint q_local = lane & 15u;
   uint halfId = lane >> 4;
@@ -132,8 +138,8 @@ void main() {
   if (waveActive) {
     uint r0 = sCell[sg * 16u + lr];
     uint r1 = sCell[sg * 16u + 8u + lr];
-    uvec4 nk0 = K.v[r0 * 32u + lc];
-    uvec4 nk1 = K.v[r1 * 32u + lc];
+    uvec4 nk0 = KLD(r0, lc);
+    uvec4 nk1 = KLD(r1, lc);
 
     [[unroll]] for (uint d = 0u; d < 8u; ++d) {
       KVw[sg][lr * KS + lc] = nk0;
@@ -143,8 +149,8 @@ void main() {
 
       if (d + 1u < 8u) {
         uint nextOff = (d + 1u) * 4u + lc;
-        nk0 = K.v[r0 * 32u + nextOff];
-        nk1 = K.v[r1 * 32u + nextOff];
+        nk0 = KLD(r0, nextOff);
+        nk1 = KLD(r1, nextOff);
       }
 
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ak0, ak1;
@@ -239,8 +245,8 @@ void main() {
   }
 
   uint vCol = sg * 4u + lc;
-  uvec4 nv0 = V.v[sCell[lr] * 32u + vCol];
-  uvec4 nv1 = V.v[sCell[8u + lr] * 32u + vCol];
+  uvec4 nv0 = VLD(sCell[lr], vCol);
+  uvec4 nv1 = VLD(sCell[8u + lr], vCol);
 
   for (uint kb = 0u; kb < nkb; ++kb) {
     KVw[sg][lr * KS + lc] = nv0;
@@ -250,8 +256,8 @@ void main() {
 
     if (kb + 1u < nkb) {
       uint nb = (kb + 1u) * 16u;
-      nv0 = V.v[sCell[nb + lr] * 32u + vCol];
-      nv1 = V.v[sCell[nb + 8u + lr] * 32u + vCol];
+      nv0 = VLD(sCell[nb + lr], vCol);
+      nv1 = VLD(sCell[nb + 8u + lr], vCol);
     }
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> av0, av1;

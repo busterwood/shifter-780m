@@ -459,7 +459,7 @@ void Model::ensure_kv(uint32_t needPositions) {
   if (isQwen4_) qwen4_ensure_qsa(needPositions);
   if (!kv_.sparse || needPositions <= kvCommitted_)
     return;
-  constexpr uint32_t SlabTokens = 1024;
+  const uint32_t SlabTokens = kvSlabTokens_;
   uint32_t target = ((needPositions + SlabTokens - 1) / SlabTokens) * SlabTokens;
   if (target > opt_.capacity)
     target = opt_.capacity;
@@ -655,7 +655,7 @@ void Model::record_layer(uint32_t i, bool normDone, uint64_t nextNormW) {
     uint32_t a = 0;
     for (uint32_t j = 0; j < i; ++j)
       a += c.fullAttention[j];
-    uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+    uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
     uint64_t kc = kv_.address + uint64_t(a) * 2 * kvBytes, vc = kc + kvBytes;
     record_linear(p + "attention.query", R("xn"), R("big"), 0);
     gpu_.barrier();
@@ -822,7 +822,7 @@ void Model::record_mtp_kv_single(uint64_t embAddr, uint64_t hidAddr, uint32_t mt
   gpu_.barrier();
   record_linear("mtp.layers.0.attention.query", R("xn"), R("big"), 0);
   gpu_.barrier();
-  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
   uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
   PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
               addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,
@@ -872,7 +872,7 @@ void Model::mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidd
   gpu_.barrier();
   stamp("mtp.in");
 
-  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
   uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
   record_linear("mtp.layers.0.attention.query", R("xn"), R("big"), 0);
   gpu_.barrier();

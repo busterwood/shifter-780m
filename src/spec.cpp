@@ -115,7 +115,7 @@ void Model::verify_layer(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx
     gpu_.barrier();
     stamp("gdn.out");
   } else {
-    uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+    uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
     uint64_t kc = kv_.address + uint64_t(attnIdx) * 2 * kvBytes, vc = kc + kvBytes;
     const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
 
@@ -398,7 +398,7 @@ void Model::verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
         gpu_.barrier();
         verify_linear("mtp.layers.0.attention.query", R("xn"), mtpCount, R("big"), QW);
         gpu_.barrier();
-        uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+        uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
         uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
         PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
                     addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,

@@ -4,6 +4,10 @@
 // - Shared KV[64 * 33] (33.8 KB) + Ps[8][128] (16.4 KB) = 50.2 KB LDS.
 // - Overlaps V global loads with S^T WMMAs and next-K global loads with O^T WMMAs.
 #include "common.glsl"
+layout(constant_id = 2) const uint KVQ8 = 0; // 1 = Q8 KV rows (see common.glsl)
+const uint KVROW = KVQ8 != 0u ? KVQ8_ROW : 512u;
+#define KLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvKB + uint64_t(r) * KVQ8_ROW, (c)) : K.v[(r) * 32u + (c)])
+#define VLD(r, c) (KVQ8 != 0u ? kvq8_ld8(kvVB + uint64_t(r) * KVQ8_ROW, (c)) : V.v[(r) * 32u + (c)])
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -50,8 +54,10 @@ void main() {
   uint qStride4 = (p.nh * 256u) >> 3;
   uint qBase4 = (tok0 * p.nh * 256u + h * 256u) >> 3;
   V4 Q4 = V4(p.qh);
-  V4 K = V4(p.kcache + uint64_t(kvh) * p.capacity * 512u);
-  V4 V = V4(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+  uint64_t kvKB = p.kcache + uint64_t(kvh) * p.capacity * KVROW;
+  V4 K = V4(kvKB);
+  uint64_t kvVB = p.vcache + uint64_t(kvh) * p.capacity * KVROW;
+  V4 V = V4(kvVB);
 
   uint q_local = lane & 15u;
   uint halfId = lane >> 4;
@@ -77,14 +83,14 @@ void main() {
   uint kBase0 = kbStart * 64u;
   uvec4 nk0, nk1, nk2, nk3, nk4, nk5, nk6, nk7;
   if (kbStart < nkb) {
-    nk0 = K.v[min(kBase0 +  0u + srow, maxRow) * 32u + scol];
-    nk1 = K.v[min(kBase0 +  8u + srow, maxRow) * 32u + scol];
-    nk2 = K.v[min(kBase0 + 16u + srow, maxRow) * 32u + scol];
-    nk3 = K.v[min(kBase0 + 24u + srow, maxRow) * 32u + scol];
-    nk4 = K.v[min(kBase0 + 32u + srow, maxRow) * 32u + scol];
-    nk5 = K.v[min(kBase0 + 40u + srow, maxRow) * 32u + scol];
-    nk6 = K.v[min(kBase0 + 48u + srow, maxRow) * 32u + scol];
-    nk7 = K.v[min(kBase0 + 56u + srow, maxRow) * 32u + scol];
+    nk0 = KLD(min(kBase0 +  0u + srow, maxRow), scol);
+    nk1 = KLD(min(kBase0 +  8u + srow, maxRow), scol);
+    nk2 = KLD(min(kBase0 + 16u + srow, maxRow), scol);
+    nk3 = KLD(min(kBase0 + 24u + srow, maxRow), scol);
+    nk4 = KLD(min(kBase0 + 32u + srow, maxRow), scol);
+    nk5 = KLD(min(kBase0 + 40u + srow, maxRow), scol);
+    nk6 = KLD(min(kBase0 + 48u + srow, maxRow), scol);
+    nk7 = KLD(min(kBase0 + 56u + srow, maxRow), scol);
   }
 
   for (uint kb = kbStart; kb < nkb; ++kb) {
@@ -102,14 +108,14 @@ void main() {
 
     // Overlap V global loads with all 64 S^T WMMAs!
     uint vkBase = kbBase + k_grp * 8u;
-    uvec4 vr0 = V.v[min(vkBase + 0u, maxRow) * 32u + vCol4];
-    uvec4 vr1 = V.v[min(vkBase + 1u, maxRow) * 32u + vCol4];
-    uvec4 vr2 = V.v[min(vkBase + 2u, maxRow) * 32u + vCol4];
-    uvec4 vr3 = V.v[min(vkBase + 3u, maxRow) * 32u + vCol4];
-    uvec4 vr4 = V.v[min(vkBase + 4u, maxRow) * 32u + vCol4];
-    uvec4 vr5 = V.v[min(vkBase + 5u, maxRow) * 32u + vCol4];
-    uvec4 vr6 = V.v[min(vkBase + 6u, maxRow) * 32u + vCol4];
-    uvec4 vr7 = V.v[min(vkBase + 7u, maxRow) * 32u + vCol4];
+    uvec4 vr0 = VLD(min(vkBase + 0u, maxRow), vCol4);
+    uvec4 vr1 = VLD(min(vkBase + 1u, maxRow), vCol4);
+    uvec4 vr2 = VLD(min(vkBase + 2u, maxRow), vCol4);
+    uvec4 vr3 = VLD(min(vkBase + 3u, maxRow), vCol4);
+    uvec4 vr4 = VLD(min(vkBase + 4u, maxRow), vCol4);
+    uvec4 vr5 = VLD(min(vkBase + 5u, maxRow), vCol4);
+    uvec4 vr6 = VLD(min(vkBase + 6u, maxRow), vCol4);
+    uvec4 vr7 = VLD(min(vkBase + 7u, maxRow), vCol4);
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -230,14 +236,14 @@ void main() {
 
     // Branchless next-K prefetch overlapped with all 64 O^T WMMAs!
     uint nkbBase = min(kb + 1u, nkb - 1u) * 64u;
-    nk0 = K.v[min(nkbBase +  0u + srow, maxRow) * 32u + scol];
-    nk1 = K.v[min(nkbBase +  8u + srow, maxRow) * 32u + scol];
-    nk2 = K.v[min(nkbBase + 16u + srow, maxRow) * 32u + scol];
-    nk3 = K.v[min(nkbBase + 24u + srow, maxRow) * 32u + scol];
-    nk4 = K.v[min(nkbBase + 32u + srow, maxRow) * 32u + scol];
-    nk5 = K.v[min(nkbBase + 40u + srow, maxRow) * 32u + scol];
-    nk6 = K.v[min(nkbBase + 48u + srow, maxRow) * 32u + scol];
-    nk7 = K.v[min(nkbBase + 56u + srow, maxRow) * 32u + scol];
+    nk0 = KLD(min(nkbBase +  0u + srow, maxRow), scol);
+    nk1 = KLD(min(nkbBase +  8u + srow, maxRow), scol);
+    nk2 = KLD(min(nkbBase + 16u + srow, maxRow), scol);
+    nk3 = KLD(min(nkbBase + 24u + srow, maxRow), scol);
+    nk4 = KLD(min(nkbBase + 32u + srow, maxRow), scol);
+    nk5 = KLD(min(nkbBase + 40u + srow, maxRow), scol);
+    nk6 = KLD(min(nkbBase + 48u + srow, maxRow), scol);
+    nk7 = KLD(min(nkbBase + 56u + srow, maxRow), scol);
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bp0, bp1, bp2, bp3;
     coopMatLoad(bp0, Ps[sg], 0u * PB2, PS2, gl_CooperativeMatrixLayoutColumnMajor);

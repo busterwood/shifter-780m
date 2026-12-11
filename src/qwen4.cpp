@@ -143,6 +143,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
+  if (const char *e = std::getenv("ENGINE_KV_Q8"); e && *e && std::string(e) != "0") {
+    kvQ8_ = true;
+    kvElemBytes_ = 272;    // 256 int8 codes + 8 fp16 block maxima per KV head per position
+    kvSlabTokens_ = 4096;  // keeps sparse slab binds 64 KiB-aligned
+    std::fprintf(stderr, "kv cache: Q8 rows (%u B per head per position instead of 512)\n", kvElemBytes_);
+  }
+  const uint32_t kq = kvQ8_ ? 1u : 0u; // KVQ8 specialization constant of the KV shaders
 
   // Quantization pipelines: K = 256 (H128 C=2), 512, 2048, 4096, 8192
   pipe_["quant_256"] = mk("quant", sizeof(QuantPush), {32u, 0u, 0u, 128u, 2u});
@@ -165,8 +172,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
-    pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt});
-    pipe_["q4_qsa_attn_b" + std::to_string(bt)] = mk("qwen4_qsa_attn_b", sizeof(QsaAttnBPush), {bt});
+    pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt, kq});
+    pipe_["q4_qsa_attn_b" + std::to_string(bt)] = mk("qwen4_qsa_attn_b", sizeof(QsaAttnBPush), {bt, kq});
   }
   for (uint32_t bt = 1; bt <= 5; ++bt) {
     pipe_["q4_hc_up_mix_dec" + std::to_string(bt)] = mk("qwen4_hc_up_mix_dec", sizeof(HcUpMixDecPush), {bt, 1u, Rec256});
@@ -239,12 +246,12 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gdn_rec_b_q4"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u, 1u});
 
   // Dense Attention + QSA Lightning Indexer
-  pipe_["attn_prep"] = mk("attn_prep", sizeof(PrepPush));
-  pipe_["attn_dec"] = mk("attn_dec", sizeof(AttnPush));
+  pipe_["attn_prep"] = mk("attn_prep", sizeof(PrepPush), {kq});
+  pipe_["attn_dec"] = mk("attn_dec", sizeof(AttnPush), {kq});
   pipe_["attn_merge"] = mk("attn_merge", sizeof(MergePush));
-  pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u});
-  pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u});
-  pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u});
+  pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u, kq});
+  pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u, kq});
+  pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u, kq});
   pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
   pipe_["q4_qsa_pool"] = mk("qwen4_qsa_pool", sizeof(QsaPoolPush));
@@ -252,11 +259,11 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["q4_qsa_score_wmma"] = mk("qwen4_qsa_score_wmma", sizeof(QsaScoreWmmaPush));
   pipe_["q4_qsa_topk"] = mk("qwen4_qsa_topk", sizeof(QsaTopkPush));
   pipe_["q4_qsa_union"] = mk("qwen4_qsa_union", sizeof(QsaUnionPush));
-  pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa", sizeof(QsaFaPush), {1u});
+  pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa", sizeof(QsaFaPush), {1u, kq});
   pipe_["q4_qsa_merge"] = mk("qwen4_qsa_merge", sizeof(QsaMergePush));
-  pipe_["q4_qsa_attn_dec"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {1u, 0u});
-  pipe_["q4_qsa_attn_pf"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 0u});
-  pipe_["q4_qsa_attn_pf_h"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 1u});
+  pipe_["q4_qsa_attn_dec"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {1u, 0u, kq});
+  pipe_["q4_qsa_attn_pf"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 0u, kq});
+  pipe_["q4_qsa_attn_pf_h"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 1u, kq});
 
   // HC + PLE + MTP + MoE routing
   pipe_["q4_hc_replicate"] = mk("qwen4_hc_replicate", sizeof(HcReplicatePush));
@@ -374,13 +381,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   state_ = gpu_.alloc(pleRingOff_ + pleRingBytes, "qwen4 state");
 
   // Attention KV cache (sparse virtual paged when supported)
-  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2 * 2;
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes() * 2;
   uint64_t kvTotalBytes = uint64_t(qsaLayers_) * kvBytes;
-  uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
+  uint64_t sliceStride = uint64_t(opt_.capacity) * kv_row_bytes();
   if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
     vk::Buffer sp = gpu_.alloc_sparse(kvTotalBytes, "kv cache");
     if (sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 &&
-        (uint64_t(1024) * 512 % sp.sparseAlign) == 0) {
+        (uint64_t(kvSlabTokens_) * kv_row_bytes() % sp.sparseAlign) == 0) {
       kv_ = std::move(sp);
       kvCommitted_ = 0;
     } else {
@@ -918,7 +925,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   auto R = [&](const char *n) { return base + om.at(n); };
 
   const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
-  const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
   const uint64_t kc = kv_.address + uint64_t(attnIdx) * 2 * kvBytes, vc = kc + kvBytes;
   const uint64_t rawK = qsaRawK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity / 4u) * 256u;
@@ -1779,7 +1786,7 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
   }
   gpu_.barrier();
 
-  const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
   const uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
   const uint64_t rawK = qsaRawK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity / 4u) * 256u;

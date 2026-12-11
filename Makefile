@@ -27,7 +27,7 @@ ifeq ($(WITH_HSA),1)
   ENGINE_LIBS += $(HSA_LINK)
 endif
 
-all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn $(BUILD)/bench_fa $(BUILD)/bench_gemm_vk $(BUILD)/bench_moe_vk
+all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn $(BUILD)/bench_kvq8 $(BUILD)/bench_fa $(BUILD)/bench_gemm_vk $(BUILD)/bench_moe_vk
 
 $(BUILD)/%.o: $(SRC)/%.cpp $(wildcard $(SRC)/*.hpp)
 	@mkdir -p $(BUILD)
@@ -35,6 +35,9 @@ $(BUILD)/%.o: $(SRC)/%.cpp $(wildcard $(SRC)/*.hpp)
 
 $(BUILD)/engine: $(OBJS) $(ENGINE_DEPS)
 	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(ENGINE_LIBS)
+
+$(BUILD)/bench_kvq8: bench/bench_kvq8.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_attn: bench/bench_attn.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
