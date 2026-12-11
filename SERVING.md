@@ -113,6 +113,23 @@ Client notes:
 
 ---
 
+## Streaming errors and worker recovery
+
+- `POST /v1/chat/completions` with `"stream": true` commits the `200` chunked SSE response before prompt prefill. If the request fails after that point, the stream carries a single error event and a terminating zero-length chunk instead of a second HTTP status line:
+
+  ```
+  data: {"error": {"message": "engine exited", "type": "server_error"}}
+
+  0
+  ```
+
+  The error event replaces the `data: [DONE]` sentinel, so treat the error event or the closed chunked body as the end of the stream. Failures before streaming starts keep the normal JSON error response (`400` for request validation, `500` for engine failures). A successful stream still ends with `data: [DONE]` followed by the terminating chunk.
+- If the engine worker exits, its pipes break, it writes output that is not a JSON reply, or it reports an error the server does not recognize as input validation, the server retires it, starts a replacement with the same argv, and fails the in-flight request without replaying it, since output may already have been streamed. Each retirement advances an internal worker generation and drops live KV bookkeeping and GPU pin slots. Disk prefix snapshots and the background-compaction idle gate survive, and later requests reload the disk snapshots. Background compaction candidates created by a retired worker are discarded without sending cleanup requests to the failed worker.
+- Worker error replies that reject a request before changing worker state (the capacity check, a generation op before any feed, an unknown op, or an unparseable request line) return `400` and keep the worker running. Any such rejection also drops the server's live KV bookkeeping, so the next request resets and refeeds instead of reusing a prefix the worker may no longer hold. Other worker errors retire the worker, because their state effects cannot be verified.
+- If a replacement worker fails to start, including when it replies with an error or an incomplete startup hello, that request fails with the original error and a later retirement retries the spawn. Worker startup has no timeout, and there is no inference timeout: a worker that hangs while loading or running a kernel blocks the request. Worker termination is bounded: the server sends SIGTERM, waits 5 s, then sends SIGKILL and waits 5 s more. A worker that survives the kill is logged to stderr and abandoned so recovery still proceeds.
+
+---
+
 ## OpenCode configuration
 
 For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` / `reasoning_effort` under `"body"` (not `"settings"`, which `@ai-sdk/openai-compatible` drops from the HTTP payload) and set `"compatibility": {"reasoningField": "reasoning_content"}` so prior thinking blocks are sent back on follow-up turns and hit the live KV cache. Example `~/.config/opencode/opencode.json` covering all three served models:

@@ -112,6 +112,34 @@ def prefix_key(model_fp, tokens):
     return h.hexdigest()[:24]
 
 
+class WorkerInputError(ValueError):
+    """The worker rejected this request before changing its state."""
+
+
+class WorkerFailure(RuntimeError):
+    """The worker died, its pipes broke, or it reported an unsafe error."""
+
+
+# Worker error replies verified to reject a request before it changes any worker
+# state (see src/serve.cpp); every other error retires the worker.
+WORKER_INPUT_ERRORS = (
+    "context capacity exceeded",
+    "next before any feed",
+    "next_spec before any feed",
+    "unknown op ",
+    "[json.exception.parse_error",
+)
+
+
+# Reply fields the generator reads, checked at the command boundary so a short
+# reply cannot desync live bookkeeping; other ops read only optional fields.
+NEEDED_REPLY_FIELDS = {"next": ("tok", "consumed"), "next_spec": ("toks", "consumed")}
+
+
+def _is_worker_input_error(message):
+    return any(marker in message for marker in WORKER_INPUT_ERRORS)
+
+
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
@@ -125,13 +153,13 @@ class Engine:
             cmd += ["--mmproj", mmproj]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
-        hello = self.read()
-        if not hello.get("ready"):
-            raise RuntimeError(f"engine failed to start: {hello}")
-        self.capacity = hello["capacity"]
-        self.spec_k = int(hello.get("spec_k", 0))
-        self.vision = bool(hello.get("vision", False))
+        self.cmd = cmd  # a replacement worker reuses the exact original argv
+        self.p = None
+        self.generation = 0  # advances on every worker retirement
+        self.broken_reason = None
+        self.capacity = 0
+        self.spec_k = 0
+        self.vision = False
         self.eos = tuple(eos)
         self.model_fp = model_fingerprint(model)
         if draft:
@@ -154,8 +182,123 @@ class Engine:
         self.fg_saved_tokens = None
         self.fg_waiting = 0
         self._fg_wait_lock = threading.Lock()
+        self._spawn()
         if self.cache_dir:
             self._load_disk_cache()
+
+    def _spawn(self):
+        """Start the worker and consume its startup hello."""
+        try:
+            self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True, bufsize=1)
+        except OSError as e:
+            self.p = None
+            raise WorkerFailure(f"engine failed to start: {e}") from None
+        try:
+            self.capacity, self.spec_k, self.vision = self._parse_hello(self.read())
+        except WorkerInputError as e:
+            # An error reply is never a hello; report it as the startup failure.
+            self._retire_worker()
+            raise WorkerFailure(f"engine failed to start: {e}") from None
+        except BaseException:
+            self._retire_worker()
+            raise
+
+    @staticmethod
+    def _parse_hello(hello):
+        """Validate the hello fields the server consumes."""
+        if not hello.get("ready"):
+            raise WorkerFailure(f"engine failed to start: {hello}")
+        try:
+            return int(hello["capacity"]), int(hello.get("spec_k", 0)), bool(hello.get("vision", False))
+        except (KeyError, TypeError, ValueError) as e:
+            raise WorkerFailure(f"engine sent an invalid hello {hello!r}: {e}") from None
+
+    def _retire_worker(self):
+        """Terminate and reap the worker, then close its pipes."""
+        p = self.p
+        self.p = None
+        if p is None:
+            return
+        try:
+            p.terminate()
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                sys.stderr.write("engine: worker survived kill; not reaped\n")
+            except OSError:
+                pass
+        except OSError:
+            pass
+        for pipe in (p.stdin, p.stdout):
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
+
+    def _recover(self, reason):
+        """Retire the failed worker, start a replacement and drop state it owned.
+
+        Callers hold Engine.lock; the generation advances even if the restart
+        fails, and the failed request is not replayed.
+        """
+        self.generation += 1
+        self.tokens = []
+        self.active = {}
+        self.pinned = {}  # GPU snapshot slots died with the worker process
+        self.live_owner = "active"
+        self.fg_saved_tokens = None
+        self._retire_worker()
+        self.broken_reason = str(reason)
+        sys.stderr.write(f"engine: retired worker ({reason})\n")
+        try:
+            self._spawn()
+        except WorkerFailure as e:
+            self.broken_reason = f"{reason}; restart failed: {e}"
+            sys.stderr.write(f"engine: restart failed ({e}); next request retries\n")
+        else:
+            self.broken_reason = None
+            sys.stderr.write(f"engine: restarted worker (generation {self.generation})\n")
+
+    def _request(self, **req):
+        """Send one request and read its reply; no recovery, so restart can reuse it."""
+        p = self.p
+        if p is None:
+            raise WorkerFailure(self.broken_reason or "engine process is not running")
+        try:
+            p.stdin.write(json.dumps(req) + "\n")
+            p.stdin.flush()
+        except (OSError, ValueError) as e:
+            raise WorkerFailure(f"engine write failed: {e}") from None
+        return self.read()
+
+    def call(self, **req):
+        if self.p is None:
+            self._recover("engine process is not running")
+            if self.p is None:
+                raise WorkerFailure(self.broken_reason or "engine process is not running")
+        try:
+            msg = self._request(**req)
+            missing = [f for f in NEEDED_REPLY_FIELDS.get(req.get("op"), ()) if f not in msg]
+            if missing:
+                raise WorkerFailure(
+                    f"engine reply to {req.get('op')} is missing {', '.join(missing)}: {msg}")
+            return msg
+        except WorkerInputError:
+            # A rejection can follow a reset, restore or earlier feed chunk that
+            # the server never recorded, so live bookkeeping is dropped and the
+            # next request resets and refeeds instead of reusing a stale prefix.
+            self.tokens = []
+            self.active = {}
+            self.live_owner = "active"
+            self.fg_saved_tokens = None
+            raise
+        except WorkerFailure as e:
+            self._recover(e)
+            raise
 
     def begin_fg_wait(self):
         with self._fg_wait_lock:
@@ -263,22 +406,31 @@ class Engine:
         self._emit_progress_info(done, total, elapsed)
 
     def read(self):
+        p = self.p
+        if p is None:
+            raise WorkerFailure(self.broken_reason or "engine process is not running")
         while True:
-            line = self.p.stdout.readline()
+            try:
+                line = p.stdout.readline()
+            except (OSError, ValueError) as e:
+                raise WorkerFailure(f"engine read failed: {e}") from None
             if not line:
-                raise RuntimeError("engine exited")
-            msg = json.loads(line)
+                raise WorkerFailure("engine exited")
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                raise WorkerFailure(f"engine sent malformed output: {line[:200]!r}") from None
+            if not isinstance(msg, dict):
+                raise WorkerFailure(f"engine sent unexpected output: {line[:200]!r}")
             if msg.get("progress"):
                 self._on_progress(msg)
                 continue
             if "error" in msg:
-                raise RuntimeError(msg["error"])
+                err = str(msg["error"])
+                if _is_worker_input_error(err):
+                    raise WorkerInputError(err)
+                raise WorkerFailure(err)
             return msg
-
-    def call(self, **req):
-        self.p.stdin.write(json.dumps(req) + "\n")
-        self.p.stdin.flush()
-        return self.read()
 
     def _choose_pin_slot(self):
         for slot in range(PIN_SLOTS):
@@ -557,6 +709,7 @@ class Engine:
         saved_live = False
         saved_tokens = self.tokens
         saved_active = self.active
+        gen = self.generation
         self.last_spec = (0, 0, 0)
         self.last_cached_tokens = 0
         if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
@@ -594,13 +747,15 @@ class Engine:
                     if not msg["consumed"]:
                         break
         finally:
-            if saved_live:
-                self.call(op="restore", slot=EPHEMERAL_SAVE_SLOT)
-                self.tokens = saved_tokens
-                self.active = saved_active
-            else:
-                self.tokens = []
-                self.active = {}
+            # A worker restart retired the saved slot and the live bookkeeping.
+            if self.generation == gen:
+                if saved_live:
+                    self.call(op="restore", slot=EPHEMERAL_SAVE_SLOT)
+                    self.tokens = saved_tokens
+                    self.active = saved_active
+                else:
+                    self.tokens = []
+                    self.active = {}
 
     def generate(self, max_tokens, sampling, allow_spec=True):
         """Yield generated token ids. A stop token is yielded last, not consumed;
@@ -1054,7 +1209,7 @@ class Model:
         self._bg_promoted_info = None
         self._bg_thread = None
         if self.compaction_config.background_enabled():
-            self._bg_thread = threading.Thread(target=self._bg_compaction_loop, daemon=True)
+            self._bg_thread = threading.Thread(target=self._bg_compaction_thread, daemon=True)
             self._bg_thread.start()
         if g is not None:
             del g
@@ -1355,11 +1510,20 @@ class Model:
         self._bg_event.set()
 
     def _abandon_bg_candidate(self, e):
+        if e.p is None:  # nothing to clean up on a dead worker
+            return
         if e.live_owner == "candidate":
             e.ensure_active_live()
         e.call(op="free_snapshot", slot=CAND_SLOT)
         e.call(op="free_snapshot", slot=FG_SAVE_SLOT)
         e.fg_saved_tokens = None
+
+    def _drop_stale_bg_candidate(self, reason):
+        """Drop candidate and promotion metadata without touching a failed worker."""
+        with self._bg_state_lock:
+            self._bg_candidate = None
+            self._bg_promoted_info = None
+        sys.stderr.write(f"bg_compact: dropped candidate ({reason})\n")
 
     def _bg_compaction_loop(self):
         """Opportunistic, resumable background candidate prefill loop (Phase 3)."""
@@ -1369,6 +1533,9 @@ class Model:
             self._bg_event.wait(timeout=1.0)
             self._bg_event.clear()
             while not self._bg_stop:
+                # Never respawn from here: recovery belongs to the next request.
+                if e.p is None:
+                    break
                 if e.fg_waiting > 0:
                     break
                 avail_mib = _mem_available_mib()
@@ -1426,6 +1593,7 @@ class Model:
                         "images": spans,
                         "revision": latest["revision"],
                         "bg_tokens_fed": 0,
+                        "generation": e.generation,
                     }
                     with self._bg_state_lock:
                         self._bg_candidate = cand
@@ -1472,6 +1640,12 @@ class Model:
                 with e.lock:
                     if e.fg_waiting > 0:
                         break
+                    if e.p is None:  # retired while we waited for the lock
+                        break
+                    if cand["generation"] != e.generation:
+                        # The worker that prefilled this candidate is gone.
+                        self._drop_stale_bg_candidate("worker generation changed")
+                        continue
                     if e.live_owner == "active" and e.fg_saved_tokens != e.tokens and len(e.tokens) > 0:
                         e.call(op="snapshot", slot=FG_SAVE_SLOT, kv=True)
                         e.fg_saved_tokens = list(e.tokens)
@@ -1554,6 +1728,15 @@ class Model:
                 if promoted:
                     break
                 time.sleep(0.01)
+
+    def _bg_compaction_thread(self):
+        """Restart the background loop after a worker fault; drops stale state."""
+        while not self._bg_stop:
+            try:
+                self._bg_compaction_loop()
+                return
+            except (WorkerFailure, WorkerInputError) as exc:
+                self._drop_stale_bg_candidate(f"worker failure: {exc}")
 
     def render(self, body, ephemeral=False):
         prompt, _, _, _ = self.prepare_chat(body, ephemeral=ephemeral)
@@ -1739,6 +1922,8 @@ class Model:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     model: Model = None
+    _stream_started = False
+    _stream_done = False
 
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
@@ -1764,6 +1949,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
+        self._stream_started = False
+        self._stream_done = False
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -1774,9 +1961,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_json(404, {"error": {"message": "not found"}})
         except (ValueError, KeyError, TypeError) as e:
-            self.send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
-        except Exception as e:  # engine failure
-            self.send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+            self._send_api_error(400, str(e), "invalid_request_error")
+        except Exception as e:  # engine failure or any other server fault
+            self._send_api_error(500, str(e), "server_error")
 
     def sse(self, obj):
         data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
@@ -1789,10 +1976,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
+        self._stream_started = True
 
     def end_stream(self):
         self.wfile.write(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
         self.wfile.flush()
+        self._stream_done = True
+
+    def _send_api_error(self, code, message, type_):
+        """Report an error, as an SSE event once the 200 stream headers are out."""
+        obj = {"error": {"message": message, "type": type_}}
+        if self._stream_done:
+            sys.stderr.write("http: %s after stream closed: %s\n" % (type_, message))
+            return
+        if not self._stream_started:
+            self.send_json(code, obj)
+            return
+        # A second status line would corrupt the chunked body already sent.
+        self.sse(obj)
+        self.wfile.write(b"0\r\n\r\n")  # terminating chunk, no [DONE] sentinel
+        self.wfile.flush()
+        self._stream_done = True
 
     def _build_usage(self, m, reasoning_text):
         eff_toks = m.stats["effective_prompt_tokens"]
