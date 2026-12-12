@@ -26,7 +26,7 @@ Key `serve.py` flags:
 - `--no-thinking` (default thinking off when requests omit `enable_thinking` / `reasoning_effort`)
 - `--no-preserve-thinking` (strip `<think>` blocks from earlier assistant turns instead of keeping them for KV prefix cache reuse)
 
-Only one request runs at a time; ephemeral background utility prompts (such as title generation) run without clobbering the live KV cache.
+Only one request runs at a time; ephemeral background utility prompts (such as title generation) run without clobbering the live KV cache. A newer request **preempts** the one in flight: the stale generation stops within one decode round (or one 4096-token prefill chunk) and the engine rewinds to the last consistent cache state, so an abandoned answer never poisons the prefix cache. Clients that cancel by closing the HTTP stream (instead of sending a new request) are detected on the next stream write and handled the same way.
 
 ---
 

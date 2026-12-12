@@ -58,11 +58,22 @@ PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
 ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
 ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
+ACTIVE_PREU_SLOT = PIN_SLOTS + 7  # state-only snapshot before the last user message
 EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
 CAND_SLOT = PIN_SLOTS + 4
 FG_SAVE_SLOT = PIN_SLOTS + 5
+PROMPT_SAVE_SLOT = PIN_SLOTS + 6  # state-only rewind point at end-of-prompt (abort recovery)
+FEED_CHUNK = 4096          # max tokens per engine feed call, so long prefills stay preemptible
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
+
+
+class ClientGone(Exception):
+    """The HTTP client closed the connection mid-response (session switch, reload)."""
+
+
+class Preempted(Exception):
+    """A newer foreground request arrived; this one is no longer wanted."""
 
 
 def _http_url(host, port):
@@ -152,7 +163,9 @@ class Engine:
         self.lock = threading.Lock()
         self.live_owner = "active"  # "active" | "candidate"
         self.fg_saved_tokens = None
+        self.prompt_snapshot = None  # tokens at the end of the last prepared prompt (rollback point)
         self.fg_waiting = 0
+        self.fg_serial = 0           # bumped per foreground request; decode/prefill loops watch it
         self._fg_wait_lock = threading.Lock()
         if self.cache_dir:
             self._load_disk_cache()
@@ -160,6 +173,8 @@ class Engine:
     def begin_fg_wait(self):
         with self._fg_wait_lock:
             self.fg_waiting += 1
+            self.fg_serial += 1
+            return self.fg_serial
 
     def end_fg_wait(self):
         with self._fg_wait_lock:
@@ -172,15 +187,16 @@ class Engine:
         if self.fg_saved_tokens is not None:
             res = self.call(op="restore", slot=FG_SAVE_SLOT)
             if res.get("ok"):
+                # The restore puts back the fg conversation's KV over [0, len(tokens)),
+                # so the state-only `active` snapshots taken along it are valid again:
+                # keep them instead of forcing a fresh prefill after every bg candidate.
                 self.tokens = list(self.fg_saved_tokens)
-            else:
-                self.call(op="reset")
-                self.tokens = []
-        else:
-            self.call(op="reset")
-            self.tokens = []
-        self.live_owner = "active"
+                self.live_owner = "active"
+                return
+        self.call(op="reset")
+        self.tokens = []
         self.active = {}
+        self.live_owner = "active"
 
     def _start_progress(self, prompt_tokens, cached_tokens, cache_label, progress_cb=None):
         """Initialize per-prefill progress state across one or more `feed` calls."""
@@ -237,7 +253,7 @@ class Engine:
                         "elapsed_s": round(elapsed, 2),
                         "eta_s": round(eta, 2),
                     })
-                except OSError:
+                except (OSError, ClientGone):
                     # Client closed the HTTP stream early; disable further SSE writes
                     # while continuing to drain engine stdout until `feed` finishes.
                     ctx["cb"] = None
@@ -411,7 +427,29 @@ class Engine:
             return self.call(op="feed", ids=ids, images=imgs)
         return self.call(op="feed", ids=ids)
 
-    def prepare(self, prompt, split=None, sys_split=None, query_split=None, progress_cb=None, images=None):
+    def _feed_range(self, prompt, start, end, images=None, preempted=None, base=0):
+        """Feed [start, end) in FEED_CHUNK-sized calls so a newer request can
+        preempt a long prefill between chunks. Chunk boundaries never split an
+        image span."""
+        pos = start
+        while pos < end:
+            stop = min(pos + FEED_CHUNK, end)
+            if stop < end:
+                for im in (images or ()):
+                    s1 = im["offset"] + im["n_vis"]
+                    if im["offset"] < stop < s1:
+                        stop = min(s1, end)
+            self._feed_slice(prompt, pos, stop, images=images)
+            pos = stop
+            if self._progress_ctx is not None:
+                # Engine progress is relative to the current feed call; keep the
+                # running total so chunked prefills report cumulative progress.
+                self._progress_ctx["base"] = base + (pos - start)
+            if preempted is not None and preempted():
+                raise Preempted
+
+    def prepare(self, prompt, split=None, sys_split=None, query_split=None, preuser_split=None,
+                progress_cb=None, images=None, preempted=None):
         """Bring the engine to the state after `prompt`; return tokens prefilled.
 
         Uses four cache tiers:
@@ -503,6 +541,10 @@ class Engine:
                 checkpoints[sys_split] = "pin"
             elif sys_split >= 64:
                 checkpoints[sys_split] = "active_sys"
+        if (preuser_split and done < preuser_split < len(prompt)
+                and preuser_split not in checkpoints and not crosses_image(preuser_split)
+                and preuser_split >= 64):
+            checkpoints[preuser_split] = "active_preuser"
         if (query_split and done < query_split < len(prompt)
                 and query_split not in checkpoints and not crosses_image(query_split)):
             checkpoints[query_split] = "active_query"
@@ -511,12 +553,13 @@ class Engine:
 
         fed = 0
         completed = False
+        last_ck = None  # (slot, tokens) of the most recent checkpoint taken in this prepare
         self._start_progress(len(prompt), done, self.last_cache, progress_cb=progress_cb)
         try:
             for pos in sorted(checkpoints):
                 kind = checkpoints[pos]
                 if done < pos:
-                    self._feed_slice(prompt, done, pos, images=images)
+                    self._feed_range(prompt, done, pos, images=images, preempted=preempted, base=fed)
                     fed += pos - done
                     self._progress_ctx["base"] = fed
                     done = pos
@@ -527,25 +570,73 @@ class Engine:
                     self.call(op="snapshot", slot=slot, kv=True)
                     self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
                     self._save_pin_to_disk(slot, toks, key)
+                    last_ck = (slot, toks)
                 elif kind == "active_sys":
                     self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False)
                     self.active[ACTIVE_SYS_SLOT] = list(prompt[:done])
+                    last_ck = (ACTIVE_SYS_SLOT, list(prompt[:done]))
+                elif kind == "active_preuser":
+                    self.call(op="snapshot", slot=ACTIVE_PREU_SLOT, kv=False)
+                    self.active[ACTIVE_PREU_SLOT] = list(prompt[:done])
+                    last_ck = (ACTIVE_PREU_SLOT, list(prompt[:done]))
                 elif kind == "active_query":
                     self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False)
                     self.active[ACTIVE_QUERY_SLOT] = list(prompt[:done])
+                    last_ck = (ACTIVE_QUERY_SLOT, list(prompt[:done]))
                 elif kind == "active_split":
                     self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False)
                     self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
+                    last_ck = (ACTIVE_SPLIT_SLOT, list(prompt[:done]))
 
             if done < len(prompt):
-                self._feed_slice(prompt, done, len(prompt), images=images)
+                self._feed_range(prompt, done, len(prompt), images=images, preempted=preempted, base=fed)
                 fed += len(prompt) - done
             completed = True
+        except Preempted:
+            # A newer request superseded this one. Keep whatever cache state is
+            # still consistent (the latest checkpoint, or older snapshots along
+            # the same prefix) and let the newer request start immediately.
+            if last_ck is not None:
+                slot, toks = last_ck
+                if self.call(op="restore", slot=slot).get("ok"):
+                    self.tokens = list(toks)
+                    self.active = {s: t for s, t in self.active.items() if len(t) <= len(toks)}
+                    self.prompt_snapshot = None
+                    raise
+            self.call(op="reset")
+            self.tokens = []
+            self.active = {}
+            self.prompt_snapshot = None
+            raise
         finally:
             self._finish_progress(completed=completed)
         self.tokens = list(prompt)
+        # Snapshot the recurrent state at the exact end of the prompt (state-only:
+        # decode writes KV only at positions >= len(prompt), so the prefix KV stays
+        # valid). If the client disconnects mid-decode, rollback_to_prompt() rewinds
+        # to here and the live cache survives the discarded partial answer.
+        self.prompt_snapshot = list(prompt)
+        if not self.call(op="snapshot", slot=PROMPT_SAVE_SLOT, kv=False).get("ok"):
+            self.prompt_snapshot = None
         self.last_cached_tokens = max(0, len(prompt) - fed)
         return fed
+
+    def rollback_to_prompt(self):
+        """Rewind the engine to the end-of-prompt state after an aborted decode.
+
+        A client that switches sessions/reloads mid-stream leaves a partial answer
+        in the live KV+state that the client then throws away. Restoring the
+        state-only end-of-prompt snapshot keeps `self.tokens` equal to the real
+        conversation, so the next request still hits the live prefix cache.
+        """
+        if self.prompt_snapshot is None:
+            return
+        if self.call(op="restore", slot=PROMPT_SAVE_SLOT).get("ok"):
+            self.tokens = list(self.prompt_snapshot)
+        else:
+            self.call(op="reset")
+            self.tokens = []
+            self.active = {}
 
     def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True, progress_cb=None, images=None):
         """Run a one-shot utility request (e.g. session title) without caching it
@@ -1646,10 +1737,22 @@ class Model:
         except Exception:
             pass
 
-        return split, sys_split, query_split
+        preuser_split = None
+        try:
+            if len(msgs) > 1:
+                pre_str = self.template.render(messages=msgs[:-1], tools=tools,
+                                               add_generation_prompt=False, **kwargs)
+                p, _ = self._encode_with_sentinels(pre_str, sentinels)
+                if 0 < len(p) < len(ids) and ids[:len(p)] == p:
+                    preuser_split = len(p)
+        except Exception:
+            pass
+
+        return split, sys_split, query_split, preuser_split
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
-            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None):
+            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None, serial=None,
+            preuser_split=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
@@ -1668,18 +1771,25 @@ class Model:
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
-                                query_split=query_split, progress_cb=on_progress, images=images)
+                                query_split=query_split, preuser_split=preuser_split,
+                                progress_cb=on_progress, images=images,
+                                preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
                 t1 = time.time()
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
+            clean = False  # False => the consumer vanished mid-decode (client gone)
             try:
                 for tok in gen:
+                    if serial is not None and e.fg_serial != serial:
+                        finish = None  # superseded by a newer request; handler stops quietly
+                        break
                     if t1 is None:
                         t1 = time.time()
                     if tok in self.eos:
                         finish = "stop"
+                        clean = True
                         break
                     out.append(tok)
                     prev = self.tok.decode(out[pre:rd], skip_special_tokens=skip_special_tokens)
@@ -1693,11 +1803,21 @@ class Model:
                     if cut >= 0:
                         yield full[len(text):cut], None
                         finish = "stop"
+                        clean = True
                         break
                     yield delta, None
                     text = full
+                else:
+                    clean = True
             finally:
                 gen.close()
+                if not clean and not ephemeral:
+                    # Rewind past the discarded partial answer so the live prefix
+                    # cache still matches the next request for this conversation.
+                    try:
+                        e.rollback_to_prompt()
+                    except Exception:
+                        pass  # engine already failed; nothing sane to roll back to
             if t1 is None:
                 t1 = time.time()
             decode_s = max(1e-6, time.time() - t1)
@@ -1773,15 +1893,32 @@ class Handler(BaseHTTPRequestHandler):
                 self.completion(body)
             else:
                 self.send_json(404, {"error": {"message": "not found"}})
+        except Preempted:
+            sys.stderr.write("chat: preempted by a newer request\n")
+        except ClientGone:
+            # Client switched sessions/reloaded mid-stream; generation stops and the
+            # engine is rolled back to the prompt state, so nothing to report.
+            sys.stderr.write("chat: client disconnected mid-stream\n")
+        except (BrokenPipeError, ConnectionError):
+            pass  # client hung up; the connection is gone, nothing left to report
         except (ValueError, KeyError, TypeError) as e:
-            self.send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+            try:
+                self.send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+            except OSError:
+                pass
         except Exception as e:  # engine failure
-            self.send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+            try:
+                self.send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+            except OSError:
+                pass
 
     def sse(self, obj):
         data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
-        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-        self.wfile.flush()
+        try:
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self.wfile.flush()
+        except OSError as e:
+            raise ClientGone from e
 
     def start_stream(self):
         self.send_response(200)
@@ -1791,8 +1928,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def end_stream(self):
-        self.wfile.write(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
-        self.wfile.flush()
+        try:
+            self.wfile.write(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
+            self.wfile.flush()
+        except OSError as e:
+            raise ClientGone from e
 
     def _build_usage(self, m, reasoning_text):
         eff_toks = m.stats["effective_prompt_tokens"]
@@ -1816,15 +1956,14 @@ class Handler(BaseHTTPRequestHandler):
     def chat(self, body):
         m = self.model
         ephemeral = is_ephemeral_request(body)
-        if not ephemeral:
-            m.engine.begin_fg_wait()
+        serial = m.engine.begin_fg_wait() if not ephemeral else None
         try:
-            self._chat_locked(body, ephemeral)
+            self._chat_locked(body, ephemeral, serial)
         finally:
             if not ephemeral:
                 m.engine.end_fg_wait()
 
-    def _chat_locked(self, body, ephemeral):
+    def _chat_locked(self, body, ephemeral, serial=None):
         m = self.model
         prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral)
         comp_ctx = (prep_ctx[2], prep_ctx[3])
@@ -1847,14 +1986,15 @@ class Handler(BaseHTTPRequestHandler):
         )
         text, in_think, held, sent_content, finish = "", thinking, "", "", None
         if ephemeral:
-            split = sys_split = query_split = None
+            split = sys_split = query_split = preuser_split = None
         else:
-            split, sys_split, query_split = m.compute_splits(body, ids, prep_ctx=prep_ctx)
+            split, sys_split, query_split, preuser_split = m.compute_splits(body, ids, prep_ctx=prep_ctx)
         if m.is_inkling:
             init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
             ip = InklingParser(initial_mode=init_mode)
             for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
-                                    query_split=query_split, ephemeral=ephemeral,
+                                    query_split=query_split, preuser_split=preuser_split,
+                                    serial=serial, ephemeral=ephemeral,
                                     on_progress=on_progress, images=images, comp_ctx=comp_ctx):
                 if fin:
                     finish = fin
@@ -1863,6 +2003,9 @@ class Handler(BaseHTTPRequestHandler):
                         if stream and piece:
                             field = "reasoning_content" if kind == "reasoning" else "content"
                             self.sse(dict(base, choices=[{"index": 0, "delta": {field: piece}, "finish_reason": None}]))
+            if finish is None:
+                sys.stderr.write("chat: preempted by a newer request\n")
+                return
             for kind, piece in ip.finalize():
                 if stream and piece:
                     field = "reasoning_content" if kind == "reasoning" else "content"
@@ -1900,7 +2043,8 @@ class Handler(BaseHTTPRequestHandler):
                 m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
             return
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
-                                query_split=query_split, ephemeral=ephemeral,
+                                query_split=query_split, preuser_split=preuser_split,
+                                serial=serial, ephemeral=ephemeral,
                                 on_progress=on_progress, images=images, comp_ctx=comp_ctx):
             text += delta
             if fin:
@@ -1931,6 +2075,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.sse(dict(base, choices=[{"index": 0, "delta": {"content": safe}, "finish_reason": None}]))
                     sent_content += safe
                     held = held[len(safe):]
+        if finish is None:
+            sys.stderr.write("chat: preempted by a newer request\n")
+            if stream:
+                try:
+                    self.end_stream()
+                except (ClientGone, OSError):
+                    pass
+            return
         reasoning, content = "", text
         if thinking:
             if "</think>" in text:
