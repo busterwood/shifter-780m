@@ -14,7 +14,7 @@ def chat_html():
 --fg:#e8ecf2;--dim:#8b95a5;--dim2:#5b6575;--green:#4ade80;--blue:#60a5fa;--amber:#fbbf24;
 --red:#f87171;--violet:#a78bfa;--cyan:#22d3ee}
 *{box-sizing:border-box}
-body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);
+body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);
 font:14px/1.55 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 header{flex:none;border-bottom:1px solid var(--border);background:rgba(10,12,15,.75);backdrop-filter:blur(10px);z-index:5}
 .bar{display:flex;align-items:center;gap:12px;padding:12px 20px;max-width:860px;margin:0 auto}
@@ -119,6 +119,17 @@ function setBusy(b){
 }
 function autosize(){input.style.height="auto";input.style.height=Math.min(180,input.scrollHeight)+"px";}
 input.addEventListener("input",autosize);
+// Mobile: the virtual keyboard shrinks the visual viewport; keep the composer visible.
+function keepComposerVisible(){
+  const vv=window.visualViewport;if(!vv)return;
+  const r=input.getBoundingClientRect();
+  if(r.bottom>vv.height)input.scrollIntoView({block:"end"});
+}
+if(window.visualViewport){
+  window.visualViewport.addEventListener("resize",keepComposerVisible);
+  window.visualViewport.addEventListener("scroll",keepComposerVisible);
+}
+input.addEventListener("focus",()=>setTimeout(keepComposerVisible,80));
 input.addEventListener("keydown",e=>{
   if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}
 });
