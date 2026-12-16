@@ -2,10 +2,10 @@
 // Router: softmax over E = 256 expert logits, top-K (ties -> lower index),
 // weights renormalized over the K; logits[E] is the shared-expert score, its
 // sigmoid goes to wts[K]. One 32-lane subgroup per token (gl_WorkGroupID.x),
-// eight logits per lane, no barriers. logits [t][E+1], sel [t][K], wts [t][K+1].
+// eight logits per lane, no barriers. K and KTrain are at most 16.
 #include "common.glsl"
 layout(local_size_x = 32) in;
-layout(push_constant, scalar) uniform P { uint64_t logits, sel, wts; uint E, K; } p;
+layout(push_constant, scalar) uniform P { uint64_t logits, sel, wts; uint E, K, KTrain; } p;
 void main() {
   uint lane = gl_SubgroupInvocationID, tok = gl_WorkGroupID.x;
   F32 L = F32(p.logits + uint64_t(tok) * (p.E + 1) * 4);
@@ -17,9 +17,11 @@ void main() {
   m = subgroupMax(m);
   // Softmax numerators; the common denominator cancels in the renormalization.
   for (uint i = 0; i < 8; ++i) v[i] = exp(v[i] - m);
-  float z = 0, picked[8];
-  uint ids[8];
-  for (uint k = 0; k < p.K; ++k) {
+  float z = 0, picked[16];
+  uint ids[16];
+  uint trainK = p.KTrain > 0u ? p.KTrain : p.K;
+  uint searchK = max(p.K, trainK);
+  for (uint k = 0; k < searchK; ++k) {
     float best = -1.0;
     uint bi = 0xFFFFFFFFu;
     for (uint i = 0; i < 8; ++i)
@@ -27,14 +29,13 @@ void main() {
     float g = subgroupMax(best);
     uint id = subgroupMin(best == g ? bi : 0xFFFFFFFFu);
     if (id % 32 == lane) v[id / 32] = -1.0;
-    picked[k] = g;
-    ids[k] = id;
-    z += g;
+    if (k < p.K) { picked[k] = g; ids[k] = id; }
+    if (k < trainK) z += g;
   }
   if (lane < p.K) {
     float w = 0;
     uint id = 0;
-    for (uint k = 0; k < 8; ++k) if (k == lane) { w = picked[k]; id = ids[k]; }
+    for (uint k = 0; k < 16; ++k) if (k == lane) { w = picked[k]; id = ids[k]; }
     SEL.v[lane] = id;
     WTS.v[lane] = w / z;
   }

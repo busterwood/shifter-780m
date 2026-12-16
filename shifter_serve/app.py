@@ -86,6 +86,10 @@ def main():
                          "at ~650 tok/s), while each extra feed call costs ~5-10%% prefill throughput "
                          "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
                          "common than cancels")
+    ap.add_argument("--moe-k", type=int, default=0,
+                    help="Routed experts per token (1..16; default uses checkpoint topK)")
+    ap.add_argument("--moe-topk-norm-calibration", choices=("none", "token_alpha"), default="none",
+                    help="Calibrate routed weights against checkpoint topK probability mass (reductions and increases)")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,

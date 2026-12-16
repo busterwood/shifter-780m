@@ -24,7 +24,7 @@ struct RecPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t 
 struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
-struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
 struct CombineNormPush { uint64_t x, add, w, y; uint32_t n, offset; float eps; };
@@ -44,7 +44,7 @@ struct RecSPush { uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out, normW, ga
 struct GroupSmallPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind; uint32_t T, K, E, gxGu, gxDn; };
 
 constexpr uint32_t A8Stride = 4608; // 512-byte header + up to 4096 codes
-constexpr uint32_t A8Slots = 16;
+constexpr uint32_t A8Slots = 18;
 constexpr uint32_t AttnChunk = 128; // positions per attn_dec workgroup (its CHUNK)
 
 std::string L(uint32_t i) { return "text/layers/" + std::to_string(i) + "/"; }
@@ -65,6 +65,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   const auto &c = ck_.config();
   isInkling_ = (c.modelType == "inkling2_loop_text");
   isQwen4_ = (c.modelType == "qwen4_moe_text");
+  if ((opt_.moeK && (opt_.moeK > 16 || opt_.moeK > c.experts)) ||
+      (opt_.moeTokenAlpha && (!opt_.moeK || c.topK > 16)) ||
+      ((opt_.moeK || opt_.moeTokenAlpha) && isInkling_))
+    throw sq::Error("MoE top-k override supports Qwen models with 1..16 routed experts; token_alpha requires --moe-k");
   if (isInkling_) {
     if (opt_.draft.empty() && (opt_.mtp || opt_.specK > 0)) {
       auto cand = gguf.parent_path() / "Inkling-2-Mini-DSpark.gguf";
@@ -163,7 +167,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["outlier_gather"] = mk("outlier_gather", 40);
 
   if (c.linKeyDim != 128 || c.linValueDim != 128 || c.headDim != 256 || c.experts != 256 ||
-      c.hidden % 512 || c.topK + 1 > A8Slots)
+      c.hidden % 512 || c.topK > 16 || c.topK + 1 > A8Slots)
     throw sq::Error("model geometry differs from the kernels' assumptions");
 
   mtpEnabled_ = (opt_.mtp || opt_.specK > 0) && ck_.has_mtp();
@@ -191,10 +195,11 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   region("tmp", H * 4);
   region("rlog", (c.experts + 1) * 4);
   region("sel", 16 * 4);
-  region("wts", 16 * 4);
-  region("gu", (c.topK + 1) * 2 * F * 4);
-  region("act", (c.topK + 1) * F * 4);
-  region("yd", (c.topK + 1) * H * 4);
+  region("wts", 17 * 4);
+  const uint32_t E = routed_top_k();
+  region("gu", (E + 1) * 2 * F * 4);
+  region("act", (E + 1) * F * 4);
+  region("yd", (E + 1) * H * 4);
   region("lp", 32 * 4);
   region("mtp_last_h", H * 4);
   region("mtp_chain_h", H * 4);
@@ -773,7 +778,8 @@ void Model::record_layer(uint32_t i, bool normDone, uint64_t nextNormW) {
   Bf16Push rt{addr(p + "moe.router"), R("xn"), R("rlog"), H, c.experts + 1};
   gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
   gpu_.barrier();
-  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, c.topK};
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, routed_top_k(),
+              opt_.moeTokenAlpha ? c.topK : routed_top_k()};
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
   stamp("router");
@@ -781,7 +787,7 @@ void Model::record_layer(uint32_t i, bool normDone, uint64_t nextNormW) {
   const sq::Weight &dw = ck_.weight(p + "moe.experts.0.down");
   const sq::Weight &sg = ck_.weight(p + "moe.shared.gate");
   const sq::Weight &sd = ck_.weight(p + "moe.shared.down");
-  const uint32_t F = c.expertFf, E = c.topK;
+  const uint32_t F = c.expertFf, E = routed_top_k();
   record_quant(R("xn"), addr(gw.signs), addr(gw.inputScale), R("sel"), H, 0, 0, 0, E,
                scale_map(gw));
   record_linear_quant(sg, R("xn"), E);
@@ -861,7 +867,7 @@ std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x
   lastMixer_.resize(H);
   std::memcpy(lastMixer_.data(), static_cast<const char *>(io_.map) + H * 4 + 256, H * 4);
   if (experts) {
-    experts->resize(ck_.config().topK);
+    experts->resize(routed_top_k());
     std::memcpy(experts->data(), static_cast<const char *>(io_.map) + H * 4, experts->size() * 4);
   }
   return out;
@@ -925,7 +931,7 @@ void Model::mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidd
   if (mtpPos >= opt_.capacity)
     throw sq::Error("mtp context capacity exhausted");
   const auto &c = ck_.config();
-  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK;
+  const uint32_t H = c.hidden, F = c.expertFf, E = routed_top_k();
   const uint64_t S = scratch_.address;
   auto R = [&](const char *n) { return S + off_[n]; };
 
@@ -986,7 +992,8 @@ void Model::mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidd
   Bf16Push rt{addr("mtp.layers.0.moe.router"), R("xn"), R("rlog"), H, c.experts + 1};
   gpu_.dispatch(pipe_["gemv_bf16"], rt, (c.experts + 1 + 3) / 4);
   gpu_.barrier();
-  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E,
+              opt_.moeTokenAlpha ? c.topK : E};
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
   stamp("mtp.router");

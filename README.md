@@ -1,3 +1,118 @@
+# shifter-780m — MikManenti fork (24 GB Radeon 780M)
+
+> [!IMPORTANT]
+> This is a fork of [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m). Everything below the line
+> **"Original README"** is the upstream README, unchanged. This section describes what the fork adds.
+
+The fork tunes shifter-780m for a **24 GB** Radeon 780M machine (Ryzen 7 H255, 24 GB LPDDR5X-6400, 512 MB UMA carve-out,
+Fedora, Mesa RADV 26.2) running **Qwen4-35B-A3B EXL3 3.17bpw** + engram as an always-on agent backend with tool calls and
+long contexts. Each change is a separate upstream pull request; the fork also integrates useful work from other forks.
+
+## Branches
+
+| Branch | Content |
+|---|---|
+| `master` | upstream `master` + this README section |
+| `alfred-combined` | **everything below merged together**: the branch that is built, tested and run here |
+| `fix-sparse-gtt-fallback`, `perf-gemv-i8-ilp`, `perf-dense-sq-decode`, `perf-kv-q8`, `fix-tool-string-args`, `perf-mtp-verify`, `serve-sessions`, `mtp-vocab-file` | one branch per upstream PR (each builds on upstream `master`; `serve-sessions` builds on #17) |
+| `TopK_cal` | opt-in routed-expert top-k reduction with token-alpha norm calibration |
+
+## What is in `alfred-combined`
+
+| Change | Where | Opt-in? |
+|---|---|---|
+| Sparse KV/QSA slabs fall back to GTT memory when the device-local heap is full (long prompts no longer fail with HTTP 500 on 24 GB) | [#10](https://github.com/busterwood/shifter-780m/pull/10) | always on |
+| `gemv_i8`: up to 8 loads in flight per lane (bit-identical, +16% decode) | [#12](https://github.com/busterwood/shifter-780m/pull/12) | always on |
+| H512-rotated SQ4/SQ5 dense projections for decode (+31% decode, ~3 GB less memory) | [#13](https://github.com/busterwood/shifter-780m/pull/13) | `ENGINE_DENSE_SQ=4` (or `5`) |
+| Q8 KV cache: 272 B instead of 512 B per row (−47% KV memory, same perplexity) | [#19](https://github.com/busterwood/shifter-780m/pull/19) | `ENGINE_KV_Q8=1` |
+| Tool calls: string parameters stay text (`"42"`, `"true"`, JSON file bodies) per the tool schema | [#20](https://github.com/busterwood/shifter-780m/pull/20) | always on |
+| Faster MTP verify (two-token MoE path) and BF16 router GEMV | [#22](https://github.com/busterwood/shifter-780m/pull/22) | always on |
+| Worker recovery after GPU context loss, bounded worker shutdown, streaming error reporting — by [@luispabon](https://github.com/luispabon) | [#17](https://github.com/busterwood/shifter-780m/pull/17) | always on |
+| Parked conversations (several chats keep their KV on the GPU), stall watchdog for silent GPU hangs, KV format in the disk-cache fingerprint | [#23](https://github.com/busterwood/shifter-780m/pull/23) | `--session-slots N`, `--worker-stall-timeout S` |
+| ViT encoder submitted one layer at a time (no GPU reset on large images) — by [@luispabon](https://github.com/luispabon) | [#25](https://github.com/busterwood/shifter-780m/pull/25) | always on |
+| MTP draft shortlist from a file + a ready Italian list (`vocab/qwen4_mtp_it.txt`) and the tool that builds lists for other languages | [#26](https://github.com/busterwood/shifter-780m/pull/26), [`docs/mtp-vocab.md`](docs/mtp-vocab.md) | `ENGINE_MTP_VOCAB_FILE=path` |
+| Abort recovery: a client that disconnects mid-answer no longer poisons the prefix cache (rewind to the end of the prompt), an edited resend of the last message reuses a checkpoint taken just before it, checkpoints survive background compaction; optional preemption of a stale request by a newer one — from [@crisco-13](https://github.com/crisco-13)'s [#27](https://github.com/busterwood/shifter-780m/pull/27), adapted (preemption opt-in, superseded requests get HTTP 409, no cache reset, slots moved past #23's) | [#27](https://github.com/busterwood/shifter-780m/pull/27) + fork | always on; `--preempt` |
+| `serve.py --temperature / --top-p / --top-k`: server-side sampling defaults for clients that send none | fork only | flags |
+| `--mtp-file`: load a standalone MTP head (e.g. `mtp4.safetensors`) — by [Richi-78](https://github.com/Richi-78/shifter-780m), ported | fork only | flag |
+| Loader compatibility check: a checkpoint the shaders cannot run (codebook other than `mul1`, experts or `lm_head` outside 3–5 integer bits, e.g. turboderp 3.65bpw) is refused at load with a clear error instead of producing garbage | fork only | always on |
+| Runtime MoE top-k reduction; optional token-alpha calibration preserves the checkpoint's trained routed probability mass across decode, prefill, speculative verify and MTP | `TopK_cal` | `--moe-k R`; optional `--moe-topk-norm-calibration token_alpha` |
+
+## Runtime MoE top-k reduction (`TopK_cal`)
+
+Qwen MoE checkpoints can be served with a configurable number of routed experts per token, from 1 to 16. For example,
+`--moe-k 4` selects four experts, while `--moe-k 16` selects sixteen even if the checkpoint was trained with a smaller
+top-k. By default, the selected weights are renormalized to sum to one. Add
+`--moe-topk-norm-calibration token_alpha` to scale the renormalized weights by the ratio of selected top-k probability
+mass to the checkpoint's trained top-k probability mass. This works for reductions and increases, and reduces the MoE
+residual-norm shift described in
+[SGLang issue #57122](https://github.com/sgl-project/sglang/issues/57122). The correction is computed in the GPU router
+kernel and leaves the shared-expert contribution unchanged.
+
+```sh
+# CLI
+build/engine --model models/qwen4/Qwen4-35B-A3B-SHI4.gguf --moe-k 4 \
+  --moe-topk-norm-calibration token_alpha --ids 1 --gen 32
+
+# OpenAI-compatible server
+.venv/bin/python serve.py --model models/qwen4/Qwen4-35B-A3B-SHI4.gguf \
+  --moe-k 4 --moe-topk-norm-calibration token_alpha
+```
+
+Increasing top-k and reductions are supported up to 16 routed experts on Qwen MoE models. `token_alpha` applies in
+both directions; with an increase, the routed weight sum can exceed one because it is calibrated to the original
+checkpoint top-k mass. Inkling's sigmoid/bias router is not supported. The default (`--moe-k 0`, calibration `none`) keeps
+checkpoint routing unchanged. Server cache fingerprints include the routing/calibration settings so snapshots from
+another configuration are not reused.
+
+## Results on this machine
+
+Qwen4-35B-A3B EXL3 3.17bpw + engram Q8, 24 GB LPDDR5X-6400:
+
+| Configuration | Decode |
+|---|---:|
+| upstream `master`, no MTP | 11.7 tok/s |
+| + #10 + #12 | 13.6 tok/s |
+| + `ENGINE_DENSE_SQ=4` (#13) | 17.8–18.0 tok/s |
+| + `ENGINE_KV_Q8=1`, server, no MTP | 18.3–18.8 tok/s |
+| + MTP `--spec-k 1` with the #22 verify, server | 19.3–22.1 tok/s |
+| Italian prose, CLI, `--spec-k 1`: default shortlist / full vocabulary / Italian list (32K) | 19.9 / 22.4 / **23.9** tok/s |
+
+Tool-call test suite: 12/12 with the configuration below. Prefill is unchanged (~500–550 tok/s at 2.5K–10K tokens).
+See each PR for the full measurements and test conditions.
+
+## Running the tested configuration
+
+```sh
+make -j$(nproc)
+export ENGINE_DENSE_SQ=4 ENGINE_KV_Q8=1
+export ENGINE_MTP_VOCAB_FILE=$PWD/vocab/qwen4_mtp_it.txt   # Italian; omit for English/code
+.venv/bin/python serve.py --model models/qwen4-exl3-3.17bpw \
+  --engram models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file --mmproj models/qwen4/mmproj-F16.gguf \
+  --capacity 131072 --spec-k 1 --mtp-vocab 32768 \
+  --session-slots 2 --worker-stall-timeout 180 \
+  --temperature 0.2 --top-p 0.8 --top-k 40 --no-thinking \
+  --host 127.0.0.1 --port 8080
+```
+
+Notes for 24 GB machines:
+
+- Keep the kernel GTT limit large (here `ttm.pages_limit=5242880`, 20 GiB) and set `amdgpu.lockup_timeout=20000`; the
+  512 MB UMA carve-out is fine, since #10 lets the KV slabs use GTT.
+- `--spec-k 1` is the best MTP setting here; `K=2` and higher are slower on 3.17bpw.
+- For languages other than English, the default MTP shortlist (the first 64K BPE ids) misses many common tokens: use a
+  language list (`ENGINE_MTP_VOCAB_FILE`) or `--mtp-vocab 0`. See [`docs/mtp-vocab.md`](docs/mtp-vocab.md).
+- Requests are served one at a time (no true parallel slots).
+
+## Credits
+
+Upstream work by [@busterwood](https://github.com/busterwood) and contributors. Worker recovery (#17) and the ViT split
+(#25) are by [@luispabon](https://github.com/luispabon); `--mtp-file` is by [Richi-78](https://github.com/Richi-78/shifter-780m).
+The Italian MTP list is built only from public datasets (sources and licences in [`docs/mtp-vocab.md`](docs/mtp-vocab.md)).
+
+---
+
+# Original README
+
 # shifter-780m
 
 A fast, self-contained **pure-Vulkan** LLM + vision engine and OpenAI-compatible server built for **Linux on AMD Zen 4 APUs (Radeon 780M / `gfx1103`, Mesa RADV)** — with automatic non-WMMA Wave32 fallback support for **RDNA2 APUs (Radeon 680M / `gfx1033`)** — zero ROCm, HIP, or CUDA dependencies to build or run.

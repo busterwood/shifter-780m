@@ -60,7 +60,7 @@ struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacit
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; uint64_t part = 0; uint32_t kbPer = 0, pad = 0; };
 struct FaMergePush { uint64_t part, gate, out; uint32_t splits, T, nh, gateStride; };
-struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct QuantMoePush { uint64_t x, signs, scaleIn, sel, scaleMap, pos, out_; uint32_t K, E, outStride; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
@@ -104,7 +104,6 @@ constexpr uint32_t Rec4k = 4608;
 constexpr uint32_t Rec8k = 8704; // 512 header + 8192 codes
 constexpr uint32_t Exl3Rec2k = 2304;  // 16 header + 2048 codes (half of Rec4k: fits gate+up in rece!)
 constexpr uint32_t Exl3Rec512 = 768;  // 16 header + 512 codes (compact prefill SwiGLU down record)
-constexpr uint32_t A8Slots = 18;      // holds 2*E + 1 slots (gate + up + shared_gate)
 constexpr uint32_t AttnChunk = 128;
 constexpr uint32_t AttnGroup = 32; // tokens per batched split-K attention dispatch (prefill)
 constexpr uint32_t QsaBatch = 128; // baseline score buffer capacity at max context
@@ -173,8 +172,11 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   auto tInit = std::chrono::steady_clock::now();
   const auto &c = ck_.config();
   if (c.hidden != 2048 || c.hcCount != 4 || c.hcLowrank != 256 || c.headDim != 256 ||
-      c.linKeyDim != 128 || c.linValueDim != 128 || c.experts != 256 || c.topK + 1 > A8Slots)
+      c.linKeyDim != 128 || c.linValueDim != 128 || c.experts != 256 || c.topK > 16)
     throw sq::Error("Qwen4 model geometry differs from kernels' assumptions");
+  if ((opt_.moeK && (opt_.moeK > c.experts || opt_.moeK > 16)) ||
+      (opt_.moeTokenAlpha && !opt_.moeK))
+    throw sq::Error("Qwen4 MoE top-k supports 1..16; token_alpha requires --moe-k");
 
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
@@ -482,7 +484,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   region("ple_val", H * 4);
   region("ple_gated", HCD * 4);
   region("ple_norm", HCD * 4);
-  region("a8", std::max<uint64_t>(uint64_t(A8Slots) * Rec4k, uint64_t(4) * Rec8k));
+  region("a8", std::max<uint64_t>(uint64_t(2 * routed_top_k() + 1) * Rec4k, uint64_t(4) * Rec8k));
   region("big", 12288 * 4);
   region("conv", 8192 * 4);
   region("ab", 64 * 4);
@@ -497,9 +499,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   region("tmp", H * 4);
   region("rlog", (c.experts + 1) * 4);
   region("sel", 16 * 4);
-  region("wts", 16 * 4);
-  region("gu", (c.topK + 1) * 2 * F * 4);
-  region("yd", (c.topK + 1) * H * 4);
+  region("wts", 17 * 4);
+  const uint32_t E = routed_top_k();
+  region("gu", (E + 1) * 2 * F * 4);
+  region("yd", (E + 1) * H * 4);
   region("lp", 32 * 4);
   region("mtp_last_h", HCD * 4);
   region("mtp_chain_h", HCD * 4);
@@ -858,7 +861,7 @@ void Model::qwen4_upload_weights() {
 void Model::qwen4_alloc_batch() {
   const auto &c = ck_.config();
   const uint64_t B = opt_.chunk, H = c.hidden, HC = c.hcCount, HCD = HC * H;
-  const uint64_t E = c.topK, F = c.expertFf;
+  const uint64_t E = routed_top_k(), F = c.expertFf;
   const uint32_t maxChunks = (opt_.capacity + AttnChunk - 1) / AttnChunk;
   const uint32_t maxPools = (opt_.capacity + 3u) / 4u;
   uint64_t at = 0;
@@ -1404,7 +1407,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
 void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx,
                                bool normDone, uint64_t nextNormW) {
   const auto &c = ck_.config();
-  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK, HC = c.hcCount, HCD = HC * H;
+  const uint32_t H = c.hidden, F = c.expertFf, E = routed_top_k(), HC = c.hcCount, HCD = HC * H;
   const uint64_t S = scratch_.address;
   auto R = [&](const char *n) { return S + off_[n]; };
   const std::string p = T4(i);
@@ -1494,7 +1497,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
                 unitInScale_.count(sg.name) ? 0ull : addr(sg.inputScale), 0, 0, 0, sgA8, H, 0, 0, 0, Rec4k};
   gpu_.dispatch(pipe_["quant_2048"], q1s, 1);
   gpu_.barrier();
-  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
   stamp("router");
@@ -1632,7 +1635,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
 void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx,
                               bool normDone, uint64_t nextNormW) {
   const auto &c = ck_.config();
-  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK, HC = c.hcCount, HCD = HC * H;
+  const uint32_t H = c.hidden, F = c.expertFf, E = routed_top_k(), HC = c.hcCount, HCD = HC * H;
   const uint64_t BA = batch_.address;
   auto R = [&](const char *n) { return BA + boff_[n]; };
   const std::string p = T4(i);
@@ -1731,7 +1734,7 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
   gpu_.dispatch(pipe_["quant_h_2048"], qsg, Tn);
   gpu_.barrier();
 
-  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   struct { uint64_t a8, ucols; uint32_t T, K; } unSg{R("recd"), R("ucols"), Tn, H};
   gpu_.dispatch(pipe_["outlier_union"], unSg, 1);
@@ -1919,7 +1922,7 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
 void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx, uint32_t attnIdx,
                                bool normDone, uint64_t nextNormW) {
   const auto &c = ck_.config();
-  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK, HC = c.hcCount, HCD = HC * H;
+  const uint32_t H = c.hidden, F = c.expertFf, E = routed_top_k(), HC = c.hcCount, HCD = HC * H;
   const uint64_t BA = batch_.address;
   auto R = [&](const char *n) { return BA + boff_[n]; };
   const std::string p = T4(i);
@@ -2018,7 +2021,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   QuantPush qsg{R("cur"), sgw.rotated ? addr(sgw.signs) : 0ull, sgSi, 0, 0, 0, R("recd"), H, H, 0, 0, Rec4k};
   gpu_.dispatch(pipe_["quant_2048"], qsg, Tn);
   gpu_.barrier();
-  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   gpu_.barrier();
   const uint32_t gxGu = isGgMoe ? (F / 4u / iqRep_) : isExl3Moe ? (F / 128u) : ((2 * F) / 4);
@@ -2290,7 +2293,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
   if (!mtpEnabled_) throw sq::Error("mtp_draft called with MTP disabled");
   if (mtpPos >= opt_.capacity) throw sq::Error("mtp context capacity exhausted");
   const auto &c = ck_.config();
-  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK, HC = c.hcCount, HCD = HC * H;
+  const uint32_t H = c.hidden, F = c.expertFf, E = routed_top_k(), HC = c.hcCount, HCD = HC * H;
   const uint64_t S = scratch_.address;
   auto R = [&](const char *n) { return S + off_[n]; };
 
@@ -2358,7 +2361,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
                 sgA8, H, 0, 0, 0, Rec4k};
   gpu_.dispatch(pipe_["quant_2048"], q1s, 1);
   gpu_.barrier();
-  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
 

@@ -3,6 +3,7 @@
 //   build/bench_router CANDIDATE_SPV_DIR
 #include "../src/vk.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,11 +14,11 @@
 
 #include <cstdlib>
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
-struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain; };
 
 int main(int argc, char **argv) {
   std::string cand = argc > 1 ? argv[1] : "build/spv";
-  const uint32_t L = 40, R = std::getenv("NR") ? uint32_t(std::atoi(std::getenv("NR"))) : 257u, K = 2048, E = 256, KE = 8;
+  const uint32_t L = 40, R = std::getenv("NR") ? uint32_t(std::atoi(std::getenv("NR"))) : 257u, K = 2048, E = 256, KE = 8, MaxK = 16;
   vk::Gpu gpu;
   std::mt19937 rng(3);
   std::normal_distribution<float> nd(0.f, 0.02f);
@@ -26,7 +27,7 @@ int main(int argc, char **argv) {
   std::vector<float> x(K);
   for (auto &v : x) v = nd(rng) * 50.f;
   vk::Buffer W = gpu.alloc(w.size() * 2, "w"), X = gpu.alloc(K * 4, "x");
-  vk::Buffer Y = gpu.alloc(size_t(L) * R * 4, "y"), S = gpu.alloc(L * KE * 4, "sel"), T = gpu.alloc(L * (KE + 1) * 4, "wts");
+  vk::Buffer Y = gpu.alloc(size_t(L) * R * 4, "y"), S = gpu.alloc(L * MaxK * 4, "sel"), T = gpu.alloc(L * (MaxK + 1) * 4, "wts");
   gpu.upload(W, 0, w.data(), w.size() * 2);
   gpu.upload(X, 0, x.data(), K * 4);
   auto pBase = gpu.pipeline("build/spv/gemv_bf16.spv", sizeof(Bf16Push), {0u});
@@ -49,7 +50,7 @@ int main(int argc, char **argv) {
           gpu.barrier();
         }
         if (topk) {
-          TopkPush t{Y.address + uint64_t(l) * R * 4, S.address + l * KE * 4, T.address + l * (KE + 1) * 4, E, KE};
+          TopkPush t{Y.address + uint64_t(l) * R * 4, S.address + l * MaxK * 4, T.address + l * (MaxK + 1) * 4, E, KE, KE};
           gpu.dispatch(pTopk, t, 1);
           gpu.barrier();
         }
@@ -69,6 +70,53 @@ int main(int argc, char **argv) {
     gc = std::min(gc, run(&pCand, false, 50));
     tk = std::min(tk, run(nullptr, true, 50));
   }
+  // Validate reduced routing with token_alpha: top-4 weights must be divided
+  // by the top-8 probability mass, while selecting the same first four experts.
+  TopkPush calibrated{Y.address, S.address, T.address, E, 4, KE};
+  gpu.begin();
+  gpu.dispatch(pTopk, calibrated, 1);
+  gpu.submit_wait();
+  uint32_t selected[4]{};
+  float weights[5]{};
+  gpu.download(S, 0, selected, sizeof(selected));
+  gpu.download(T, 0, weights, sizeof(weights));
+  std::vector<uint32_t> order(E);
+  for (uint32_t i = 0; i < E; ++i) order[i] = i;
+  const float mx = *std::max_element(yb.begin(), yb.begin() + E);
+  std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+    return yb[a] == yb[b] ? a < b : yb[a] > yb[b];
+  });
+  float mass8 = 0;
+  for (uint32_t i = 0; i < KE; ++i) mass8 += std::exp(yb[order[i]] - mx);
+  double calibrationErr = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
+    calibrationErr = std::max(calibrationErr, double(selected[i] != order[i]));
+    calibrationErr = std::max(calibrationErr, double(std::fabs(weights[i] - std::exp(yb[order[i]] - mx) / mass8)));
+  }
+  TopkPush expanded{Y.address, S.address, T.address, E, MaxK, MaxK};
+  gpu.begin();
+  gpu.dispatch(pTopk, expanded, 1);
+  gpu.submit_wait();
+  uint32_t selected16[MaxK]{};
+  float weights16[MaxK + 1]{};
+  gpu.download(S, 0, selected16, sizeof(selected16));
+  gpu.download(T, 0, weights16, sizeof(weights16));
+  float mass16 = 0;
+  for (uint32_t i = 0; i < MaxK; ++i) mass16 += std::exp(yb[order[i]] - mx);
+  double expandedErr = 0;
+  for (uint32_t i = 0; i < MaxK; ++i) {
+    expandedErr = std::max(expandedErr, double(selected16[i] != order[i]));
+    expandedErr = std::max(expandedErr, double(std::fabs(weights16[i] - std::exp(yb[order[i]] - mx) / mass16)));
+  }
+  TopkPush expandedCal{Y.address, S.address, T.address, E, MaxK, KE};
+  gpu.begin();
+  gpu.dispatch(pTopk, expandedCal, 1);
+  gpu.submit_wait();
+  gpu.download(T, 0, weights16, sizeof(weights16));
+  double expandedCalErr = 0;
+  for (uint32_t i = 0; i < MaxK; ++i)
+    expandedCalErr = std::max(expandedCalErr,
+                              double(std::fabs(weights16[i] - std::exp(yb[order[i]] - mx) / mass8)));
   double md = 0;
   for (size_t i = 0; i < yb.size(); ++i) md = std::max(md, double(std::fabs(yb[i] - yc[i])));
   double mb = double(w.size()) * 2 / 1e6;
@@ -76,5 +124,8 @@ int main(int argc, char **argv) {
   std::printf("  gemv base %7.1f us (%5.1f GB/s)   candidate %7.1f us (%5.1f GB/s)\n", gb, mb / gb * 1e3, gc, mb / gc * 1e3);
   std::printf("  topk only %7.1f us\n", tk);
   std::printf("  gemv+topk base %7.1f us   candidate %7.1f us   max |diff| %.2e\n", base, candT, md);
-  return md < 1e-3 ? 0 : 1;
+  std::printf("  top-4 / trained top-8 mass max error %.2e\n", calibrationErr);
+  std::printf("  expanded top-16 routing max error %.2e\n", expandedErr);
+  std::printf("  top-16 / trained top-8 token_alpha max error %.2e\n", expandedCalErr);
+  return md < 1e-3 && calibrationErr < 1e-5 && expandedErr < 1e-5 && expandedCalErr < 1e-5 ? 0 : 1;
 }
