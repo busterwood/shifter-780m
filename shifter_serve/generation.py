@@ -919,13 +919,14 @@ class Model:
                                 preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
                 t1 = time.time()
                 if self.live_stats:
-                    self.live_stats.live_prefill_done(t1 - t0)
+                    self.live_stats.live_prefill_done(t1 - t0, fed)
                 gen = e.generate(limit, self.sampling(body),
                                  reasoning_budget=force_token if budget is not None else None,
                                  budget_active=(lambda: budget["active"]) if budget is not None else None,
                                  budget_left=(lambda: budget["left"]) if budget is not None else None,
                                  grammar=self.tool_grammar(body, prompt_ids))
             out, text, finish = [], "", "length"
+            decode_t0 = None  # first decode token timestamp, for live tok/s
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
             clean = False  # False => the consumer vanished mid-decode (client gone)
@@ -935,10 +936,10 @@ class Model:
                         finish = None  # superseded by a newer request; handler stops quietly
                         break
                     tok, consumed = item if budget is not None else (item, True)
-                    if t1 is None:
-                        t1 = time.time()
+                    if decode_t0 is None:
+                        decode_t0 = time.time()
                         if self.live_stats:
-                            self.live_stats.live_decode_start(t1)
+                            self.live_stats.live_decode_start(decode_t0)
                     if tok in self.eos:
                         finish = "stop"
                         clean = True
