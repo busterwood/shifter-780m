@@ -9,6 +9,7 @@ prepare() must leave the worker holding exactly the prompt."""
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -18,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import serve  # noqa: E402
+import shifter_serve.engine as serve_engine  # noqa: E402
 
 REAL_SLEEP = time.sleep
 
@@ -108,9 +109,9 @@ class SimWorker:
 
 def make_engine(workers, **kw):
     it = iter(workers)
-    with mock.patch.object(serve.subprocess, "Popen", side_effect=lambda *a, **k: next(it)), \
-         mock.patch.object(serve, "model_fingerprint", return_value="fp"):
-        return serve.Engine("m", 200000, "engine", cache_dir="", spec_k=0, **kw)
+    with mock.patch.object(serve_engine.subprocess, "Popen", side_effect=lambda *a, **k: next(it)), \
+         mock.patch.object(serve_engine, "model_fingerprint", return_value="fp"):
+        return serve_engine.Engine("m", 200000, "engine", cache_dir="", spec_k=0, **kw)
 
 
 SYS = list(range(1, 1001))  # shared system+tools prefix (pinned at sys_split)
@@ -180,14 +181,14 @@ class SessionTest(unittest.TestCase):
         short = SYS + [42] * 100
         self.prepare(e, w, short + [9], split=len(short))
         self.prepare(e, w, a + [9, 1, 2])
-        self.assertTrue(all(len(r["tokens"]) >= serve.SESSION_MIN_TOKENS for r in e.sessions.values()))
+        self.assertTrue(all(len(r["tokens"]) >= serve_engine.SESSION_MIN_TOKENS for r in e.sessions.values()))
 
     def test_low_memory_skips_parking(self):
         w = SimWorker()
         e = make_engine([w], session_slots=1)
         a, b = convo(1, 3000), convo(2, 3000)
         self.prepare(e, w, a + [9], split=len(a))
-        with mock.patch.object(serve, "_mem_available_mib", return_value=200.0):
+        with mock.patch.object(serve_engine, "_mem_available_mib", return_value=200.0):
             self.prepare(e, w, b + [9], split=len(b))
         self.assertEqual(e.sessions, {})
 
@@ -198,7 +199,7 @@ class SessionTest(unittest.TestCase):
         self.prepare(e, w1, a + [9], split=len(a))
         self.prepare(e, w1, b + [9], split=len(b))
         self.assertEqual(len(e.sessions), 1)
-        with mock.patch.object(serve.subprocess, "Popen", return_value=w2):
+        with mock.patch.object(serve_engine.subprocess, "Popen", return_value=w2):
             e._recover("test")
         self.assertEqual(e.sessions, {})
         self.assertGreater(self.prepare(e, w2, a + [9, 1]), 3000)
@@ -212,15 +213,39 @@ class KvFormatTest(unittest.TestCase):
         self.assertEqual(fp16, old)   # FP16 caches written before this change stay valid
         self.assertNotEqual(q8, fp16)
 
+    def test_model_fingerprint_ignores_path_and_mtime_and_detects_file_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a.gguf")
+            b = os.path.join(tmp, "b.gguf")
+            with open(a, "wb") as f:
+                f.write(b"weights-1")
+            fp = serve_engine.model_fingerprint(a)
+            os.utime(a, (1000000000, 1000000000))
+            self.assertEqual(serve_engine.model_fingerprint(a), fp)
+            with open(b, "wb") as f:
+                f.write(b"weights-1")
+            self.assertEqual(serve_engine.model_fingerprint(b), fp)
+            with open(a, "wb") as f:
+                f.write(b"weights-2")
+            self.assertNotEqual(serve_engine.model_fingerprint(a), fp)
+
+    def test_prefix_key_identifies_model_and_token_sequence(self):
+        key = serve_engine.prefix_key("fp", [1, 2, 3])
+        self.assertEqual(serve_engine.prefix_key("fp", [1, 2, 3]), key)
+        self.assertNotEqual(serve_engine.prefix_key("other", [1, 2, 3]), key)
+        self.assertNotEqual(serve_engine.prefix_key("fp", [1, 2, 4]), key)
+        self.assertNotEqual(serve_engine.prefix_key("fp", [12, 3]), key)
+        self.assertNotEqual(serve_engine.prefix_key("fp", [1, 23]), serve_engine.prefix_key("fp", [12, 3]))
+
 
 class WatchdogTest(unittest.TestCase):
     def test_stalled_worker_is_killed_and_replaced(self):
         hung, fresh = SimWorker(hang_on=True), SimWorker()
-        with mock.patch.object(serve.time, "sleep", lambda s: REAL_SLEEP(0.01)):
+        with mock.patch.object(serve_engine.time, "sleep", lambda s: REAL_SLEEP(0.01)):
             e = make_engine([hung, fresh], stall_timeout=0.2)
             t0 = time.monotonic()
-            with mock.patch.object(serve.subprocess, "Popen", return_value=fresh):
-                with self.assertRaises(serve.WorkerFailure):
+            with mock.patch.object(serve_engine.subprocess, "Popen", return_value=fresh):
+                with self.assertRaises(serve_engine.WorkerFailure):
                     e.call(op="feed", ids=[1, 2])
         self.assertTrue(hung.killed.is_set())
         self.assertLess(time.monotonic() - t0, 5)
@@ -235,9 +260,9 @@ class WatchdogTest(unittest.TestCase):
         # An input error (e.g. a prompt longer than the context) is a reply: the idle worker that sent
         # it must not be killed by the watchdog once the stall timeout has passed.
         w = SimWorker()
-        with mock.patch.object(serve.time, "sleep", lambda s: REAL_SLEEP(0.01)):
+        with mock.patch.object(serve_engine.time, "sleep", lambda s: REAL_SLEEP(0.01)):
             e = make_engine([w], stall_timeout=0.2)
-            with self.assertRaises(serve.WorkerInputError):
+            with self.assertRaises(serve_engine.WorkerInputError):
                 e.call(op="too_long")
             REAL_SLEEP(0.6)
         self.assertFalse(w.killed.is_set())
