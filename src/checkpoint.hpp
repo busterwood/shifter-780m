@@ -131,6 +131,7 @@ private:
   std::vector<std::vector<uint8_t>> owned_;
   // EXL3 on-the-fly token embedding table (mmap'd, zero extra RAM)
   const uint16_t *exl3EmbedTrellis_ = nullptr;
+  const uint16_t *exl3EmbedBf16_ = nullptr;
   uint32_t exl3EmbedRowWords_ = 0;
   uint32_t exl3EmbedGroups_ = 0;
   uint32_t exl3EmbedK_ = 0;
