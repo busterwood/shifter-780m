@@ -1,0 +1,57 @@
+#version 460
+#include "common.glsl"
+// One workgroup histograms the routing decisions for the entire prompt tile.
+// Pack equal-expert jobs in 8/4/2/1 batches. Preserve original output indices.
+layout(local_size_x=256) in;
+layout(push_constant,scalar) uniform Params {
+    uint64_t ids, count, desc, gate, up, down, gateSize, upSize, downSize, x, act, outputData;
+} p;
+struct Job {uint64_t w,x,y;};
+layout(buffer_reference,scalar,buffer_reference_align=8) buffer Jobs {Job job[];};
+shared uint hist[512], sizes[512], start[512], dest[512], counters[4];
+void main() {
+    uint t=gl_LocalInvocationIndex;
+    uint count=uint(p.count);
+    uint jobs=count&65535u;
+    if(t<4) counters[t]=0;
+    for(uint i=t;i<512;i+=256) hist[i]=0;
+    barrier();
+    for(uint i=t;i<jobs;i+=256)
+        atomicAdd(hist[U32(p.ids).v[i]],1);
+    barrier();
+    for(uint i=t;i<512;i+=256) {
+        uint n=hist[i]; sizes[i]=n;
+        uint g=atomicAdd(counters[0],n/8);
+        uint h=atomicAdd(counters[1],(n/4)%2);
+        uint q=atomicAdd(counters[2],(n/2)%2);
+        uint s=atomicAdd(counters[3],n%2);
+        start[i]=g|(h<<16); dest[i]=s|(q<<16);
+    }
+    barrier();
+    if(t<12) {
+        uint proj=t/4, group=t%4;
+        uint n=counters[group];
+        // Some formats only have scalar job kernels.
+        uint width=(count&(65536u<<proj))!=0 ? 8u>>group : 1u;
+        U32(p.desc).v[3*t]=proj==2?640:160;
+        U32(p.desc).v[3*t+1]=n*(8u>>group)/width;
+        U32(p.desc).v[3*t+2]=1;
+    }
+    for(uint i=t;i<jobs;i+=256) {
+        uint id=U32(p.ids).v[i];
+        uint j=atomicAdd(hist[id],0xffffffffu)-1;
+        uint n=start[id];
+        // The first slots of each expert are leftovers, followed by full groups.
+        uint size=sizes[id];
+        uint k;
+        if(j<size%2) k=3*jobs+(dest[id]&65535u);
+        else if(j<size%4) k=2*jobs+2*(dest[id]>>16)+j-size%2;
+        else if(j<size%8) k=jobs+4*(n>>16)+j-size%4;
+        else k=8*(n&65535u)+j-size%8;
+        uint64_t inputAddr=p.x+(i/10)*10240u, act=p.act+i*2560u;
+        Jobs buf=Jobs(p.desc+144u);
+        buf.job[k]=Job(p.gate+id*p.gateSize,inputAddr,act);
+        buf.job[4*jobs+k]=Job(p.up+id*p.upSize,inputAddr,act+jobs*2560u);
+        buf.job[8*jobs+k]=Job(p.down+id*p.downSize,act,p.outputData+i*10240u);
+    }
+}

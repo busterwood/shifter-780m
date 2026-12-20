@@ -103,3 +103,8 @@ $(BUILD)/bench_moe: hip/bench_moe.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/a4.hsaco $(
 	$(CXX) $(CXXFLAGS) hip/bench_moe.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
 hip: $(BUILD)/bench_gemm $(BUILD)/test_fit $(BUILD)/make_shi4 $(BUILD)/test_a4 $(BUILD)/bench_moe
+
+# Standalone Flash-Next GGUF runner (uses libggml-base for block decoding).
+.PHONY: flash-next
+flash-next:
+	tools/build_flash_next.sh "$(BUILD)/flash-next" "$(GGML_INCLUDE)" "$(GGML_LIB)"

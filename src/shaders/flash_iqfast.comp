@@ -1,0 +1,55 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// RDNA3 wave32. A workgroup always produces four output rows, so callers
+// keep the flash_next_expert dispatch and job layout. Each wave shares the
+// same two FP32 activation loads across multiple independently decoded rows.
+const uint IQ_ROWS=4;
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint format = 16;
+layout(constant_id = 1) const uint width = 1;
+#define IQ_GRID
+#include "flash_next_jobs.glsl"
+
+#include "flash_iqfast.glsl"
+
+void main() {
+    uint first = gl_WorkGroupID.x*4u + gl_SubgroupID*IQ_ROWS;
+    if (first >= p.rows) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint blocks = p.columns >> 8;
+    uint stride = blocks * blockBytes;
+    uint64_t base[IQ_ROWS];
+    float accum[IQ_ROWS][width];
+    [[unroll]] for (uint r=0; r<IQ_ROWS; r++) {
+        base[r] = WEIGHTS + uint64_t(min(first+r,p.rows-1u))*stride;
+        [[unroll]] for (uint t=0; t<width; t++) accum[r][t] = 0.0;
+    }
+#ifdef FLASH_SINGLE_JOB
+    // Runner::can_group admits exactly 2560 columns for these IQ formats.
+    // A single row of activations leaves room to pipeline all ten blocks.
+    [[unroll]] for (uint b=0; b<10u; b++) {
+#else
+    for (uint b=0; b<blocks; b++) {
+#endif
+        vec4 lo[IQ_ROWS], hi[IQ_ROWS];
+        float scale[IQ_ROWS];
+        [[unroll]] for (uint r=0; r<IQ_ROWS; r++)
+            decode8(base[r]+b*blockBytes,lane,lo[r],hi[r],scale[r]);
+        uint j = b*64u + lane*2u;
+        [[unroll]] for (uint t=0; t<width; t++) {
+            vec4 x0 = X4_AT(t).v[j], x1 = X4_AT(t).v[j+1];
+            [[unroll]] for (uint r=0; r<IQ_ROWS; r++) {
+                float dot8 = dot(lo[r],x0) + dot(hi[r],x1);
+                accum[r][t] += dot8 * scale[r];
+            }
+        }
+    }
+    [[unroll]] for (uint t=0; t<width; t++) {
+        [[unroll]] for (uint r=0; r<IQ_ROWS; r++) {
+            float sum = subgroupAdd(accum[r][t]);
+            if (subgroupElect() && first+r<p.rows) Y_AT(t).v[first+r] = sum;
+        }
+    }
+}
