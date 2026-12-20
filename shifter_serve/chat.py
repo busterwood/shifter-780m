@@ -62,6 +62,13 @@ textarea:focus{border-color:var(--green)}
 .status{max-width:860px;margin:0 auto 8px;color:var(--dim);font-size:12px;min-height:16px;
 font-variant-numeric:tabular-nums}
 .status b{color:var(--fg);font-weight:600}
+.attach{max-width:860px;margin:0 auto 8px;display:flex;gap:8px;flex-wrap:wrap}
+.attach .item{display:flex;align-items:center;gap:7px;background:var(--panel);
+border:1px solid var(--border2);border-radius:9px;padding:4px 9px;font-size:12px;color:var(--dim)}
+.attach .item img{width:44px;height:44px;object-fit:cover;border-radius:6px}
+.attach .x{cursor:pointer;color:var(--dim2);padding:0 2px;font-size:13px}
+.attach .x:hover{color:var(--red)}
+.msg img.att{max-width:220px;max-height:220px;border-radius:9px;display:block;margin-bottom:6px}
 </style>
 </head>
 <body>
@@ -83,7 +90,10 @@ font-variant-numeric:tabular-nums}
 </main>
 <footer>
   <div class="status" id="status"></div>
+  <div class="attach" id="attach"></div>
   <div class="composer">
+    <button id="attach-btn" title="attach image or text file">\ud83d\udcce</button>
+    <input type="file" id="file" multiple hidden>
     <textarea id="input" rows="1" placeholder="Message\u2026"></textarea>
     <button id="send" class="primary">send</button>
     <button id="stop" style="display:none">stop</button>
@@ -140,6 +150,44 @@ fitApp();
 input.addEventListener("keydown",e=>{
   if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}
 });
+// Attachments: images go as image_url data URLs, text files are inlined into the message.
+const attachEl=$("attach"),fileInput=$("file");
+const pending=[];
+const TEXT_RE=/\\.(txt|md|py|js|ts|json|ya?ml|csv|c|h|cpp|rs|go|sh|sql|html|css|xml|log|ini|toml)$/i;
+function renderAttach(){
+  attachEl.innerHTML="";
+  pending.forEach((a,i)=>{
+    const d=document.createElement("div");d.className="item";
+    if(a.kind==="image"){
+      const im=document.createElement("img");im.src=a.dataUrl;d.appendChild(im);
+    }
+    const s=document.createElement("span");s.textContent=a.name;d.appendChild(s);
+    const x=document.createElement("span");x.className="x";x.textContent="\u2715";
+    x.onclick=()=>{pending.splice(i,1);renderAttach();};
+    d.appendChild(x);attachEl.appendChild(d);
+  });
+}
+function addFiles(files){
+  for(const f of files){
+    if(f.type.startsWith("image/")){
+      const r=new FileReader();
+      r.onload=()=>{pending.push({kind:"image",name:f.name,dataUrl:r.result});renderAttach();};
+      r.readAsDataURL(f);
+    }else if(f.type.startsWith("text/")||TEXT_RE.test(f.name)){
+      const r=new FileReader();
+      r.onload=()=>{pending.push({kind:"text",name:f.name,text:String(r.result)});renderAttach();};
+      r.readAsText(f);
+    }else{
+      alert("unsupported file: "+f.name);
+    }
+  }
+}
+$("attach-btn").onclick=()=>fileInput.click();
+fileInput.onchange=()=>{addFiles(fileInput.files);fileInput.value="";};
+input.addEventListener("paste",e=>{
+  const fs=[...(e.clipboardData&&e.clipboardData.files)||[]];
+  if(fs.length){e.preventDefault();addFiles(fs);}
+});
 $("clear").onclick=()=>{
   if(busy)return;
   msgs.length=0;
@@ -149,11 +197,22 @@ $("clear").onclick=()=>{
 stopBtn.onclick=()=>{if(ctrl)ctrl.abort();};
 async function send(){
   const text=input.value.trim();
-  if(!text||busy)return;
+  if((!text&&!pending.length)||busy)return;
   input.value="";autosize();input.focus();
   $("empty").style.display="none";
-  addMsg("user").textContent=text;
-  msgs.push({role:"user",content:text});
+  const atts=pending.splice(0);renderAttach();
+  const textParts=atts.filter(a=>a.kind==="text").map(a=>`--- ${a.name} ---\\n${a.text}`);
+  const fullText=[...textParts,text].filter(Boolean).join("\\n\\n");
+  const imgs=atts.filter(a=>a.kind==="image");
+  const ub=addMsg("user");
+  for(const a of imgs){
+    const im=document.createElement("img");im.className="att";im.src=a.dataUrl;
+    ub.appendChild(im);
+  }
+  ub.textContent=fullText;
+  msgs.push({role:"user",content:imgs.length
+    ?[{type:"text",text:fullText},...imgs.map(a=>({type:"image_url",image_url:{url:a.dataUrl}}))]
+    :fullText});
   const body=addMsg("assistant");
   setBusy(true);setState(true,"waiting\u2026");
   ctrl=new AbortController();
@@ -215,7 +274,8 @@ async function send(){
       body.innerHTML=`<span class="err">error: ${esc(e.message)}</span>`;
     }
   }finally{
-    ctrl=null;setBusy(false);input.focus();
+    ctrl=null;setBusy(false);
+    if(!matchMedia("(pointer:coarse)").matches)input.focus();
   }
 }
 sendBtn.onclick=send;
