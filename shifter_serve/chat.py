@@ -92,7 +92,7 @@ border:1px solid var(--border2);border-radius:9px;padding:4px 9px;font-size:12px
   <div class="status" id="status"></div>
   <div class="attach" id="attach"></div>
   <div class="composer">
-    <button id="attach-btn" title="attach image or text file">\ud83d\udcce</button>
+    <button id="attach-btn" title="attach image or text file">📎</button>
     <input type="file" id="file" multiple hidden>
     <textarea id="input" rows="1" placeholder="Message\u2026"></textarea>
     <button id="send" class="primary">send</button>
