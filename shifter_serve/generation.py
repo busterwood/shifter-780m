@@ -402,8 +402,10 @@ class Model:
         cap = body.get("reasoning_budget_tokens", -1 if ephemeral else self.reasoning_budget)
         if type(cap) is not int or cap < -1:
             raise ValueError("reasoning_budget_tokens must be an integer >= -1")
-        if cap >= 0 and (ephemeral or not self.is_qwen4):
-            raise ValueError("reasoning_budget_tokens requires a non-ephemeral Qwen4 chat request")
+        if cap >= 0 and not self.is_qwen4 and not self.is_inkling and ephemeral:
+            return -1  # proxy adds the chat budget to background tasks too
+        if cap >= 0 and (ephemeral or self.is_inkling):
+            raise ValueError("reasoning_budget_tokens requires a non-ephemeral Qwen chat request")
         return cap
 
     def reasoning_close_token(self, prompt, ids, tkw):
@@ -414,7 +416,7 @@ class Model:
             return None
         opener = "<|im_start|>assistant\n<think>"
         if not prompt.endswith((opener, opener + "\n")):
-            raise ValueError("reasoning_budget_tokens requires a Qwen4 assistant thinking prefix")
+            raise ValueError("reasoning_budget_tokens requires a Qwen assistant thinking prefix")
         encode = lambda text: self.tok.encode(text, add_special_tokens=False).ids
         open_ids, close_ids = encode("<think>"), encode("</think>")
         if (len(open_ids) != 1 or len(close_ids) != 1 or open_ids == close_ids
@@ -422,10 +424,10 @@ class Model:
                 or close_ids[0] in self.eos
                 or self.tok.decode(open_ids, skip_special_tokens=False) != "<think>"
                 or self.tok.decode(close_ids, skip_special_tokens=False) != "</think>"):
-            raise ValueError("reasoning_budget_tokens requires single-token Qwen4 thinking markers")
+            raise ValueError("reasoning_budget_tokens requires single-token Qwen thinking markers")
         tail = open_ids + (encode("\n") if prompt.endswith("\n") else [])
         if ids[-len(tail):] != tail:
-            raise ValueError("Qwen4 assistant thinking prefix does not end in the expected tokens")
+            raise ValueError("Qwen assistant thinking prefix does not end in the expected tokens")
         return close_ids[0]
 
     def prepare_chat(self, body, ephemeral=False, *, tkw=None):
@@ -856,12 +858,16 @@ class Model:
                                  reasoning_budget=force_token if budget is not None else None,
                                  budget_active=(lambda: budget["active"]) if budget is not None else None,
                                  budget_left=(lambda: budget["left"]) if budget is not None else None)
+            next_log = time.monotonic() + 5
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
             clean = False  # False => the consumer vanished mid-decode (client gone)
             try:
                 for item in gen:
+                    if t1 and time.monotonic() >= next_log:
+                        print(f"decode: {len(out)} tokens, {max(0,len(out)-1)/max(time.time()-t1,1e-6):.2f} tok/s", file=sys.stderr)
+                        next_log = time.monotonic() + 5
                     if serial is not None and e.fg_serial != serial:
                         finish = None  # superseded by a newer request; handler stops quietly
                         break
@@ -946,8 +952,8 @@ class Model:
                      "cache": e.last_cache,
                      "completion_tokens": len(out), "prefill_s": t1 - t0,
                      "decode_s": decode_s,
-                     "tok_s": len(out) / decode_s if len(out) else 0.0,
-                     "spec_str": spec_str,
+                     "tok_s": max(0, len(out) - 1) / decode_s,
+                     "spec_str": spec_str, "draft_n": dr, "draft_n_accepted": acc,
                      "compaction": comp_meta}
             if stats_out is not None and finish is not None:
                 stats_out.update(stats)

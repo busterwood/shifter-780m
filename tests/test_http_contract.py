@@ -202,6 +202,16 @@ class TestPrefillSSE(unittest.TestCase):
 
 
 class TestUsageContract(unittest.TestCase):
+    def test_timing_contract(self):
+        final = sse_events(post_chat(dict(CHAT_BODY, stream=True)))[-1]
+        normal = json.loads(split_response(post_chat(dict(CHAT_BODY)))[1])
+        self.assertEqual(normal["timings"], final["timings"])
+        self.assertEqual(final["timings"]["prompt_per_second"], 200)
+        self.assertEqual(final["timings"]["predicted_n"], 1)
+        self.assertEqual(final["timings"]["predicted_per_second"], 0)
+        self.assertEqual(final["timings"]["predicted_per_token_ms"], 0)
+        self.assertEqual(final["timings"]["predicted_ms"], 20)
+
     def test_stream_final_chunk_includes_usage(self):
         events = sse_events(post_chat(dict(CHAT_BODY, stream=True)))
         final = events[-1]
@@ -310,6 +320,10 @@ class TestUsageContract(unittest.TestCase):
         payload = json.loads(body)
         self.assertEqual(payload["choices"][0]["text"], "hi")
         self.assertEqual(payload["usage"], {"prompt_tokens": 3, "completion_tokens": 5})
+        self.assertEqual(payload["timings"]["cache_n"], 3)
+        self.assertEqual(payload["timings"]["prompt_n"], 11)
+        self.assertEqual(payload["timings"]["predicted_n"], 5)
+        self.assertEqual(payload["timings"]["predicted_per_second"], 0)
 
 
 if __name__ == "__main__":

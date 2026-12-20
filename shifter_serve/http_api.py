@@ -4,6 +4,7 @@ import json
 import sys
 import time
 import uuid
+from .metrics import exposition, failed, in_flight, record
 from http.server import BaseHTTPRequestHandler
 
 from shifter_serve.engine import ClientGone, Preempted
@@ -64,6 +65,8 @@ class Handler(BaseHTTPRequestHandler):
     def _send_error(self, code, message, type_):
         """Answer a failed request: JSON, or an SSE error event plus the
         terminating chunk when a chunked stream is already in progress."""
+        failed()
+        print(f"request failed: status={code} type={type_}", file=sys.stderr)
         obj = {"error": {"message": message, "type": type_}}
         if self._stream_open:
             # A second status line would corrupt the chunked body already sent.
@@ -85,6 +88,14 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("chat: error after the response was already sent\n")
 
     def do_GET(self):
+        if self.path.rstrip("/") == "/metrics":
+            payload = exposition()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if self.path.rstrip("/") == "/v1/models":
             # max_model_len (as vLLM gives it): the longest conversation the
             # server takes, its --capacity, so a client can size its own limit.
@@ -97,6 +108,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
+        in_flight(1)
         self._stream_started = False
         self._stream_done = False
         self._stream_open = False
@@ -118,13 +130,16 @@ class Handler(BaseHTTPRequestHandler):
         except ClientGone:
             # Client switched sessions/reloaded mid-stream; generation stops and the
             # engine is rolled back to the prompt state, so nothing to report.
+            failed(disconnected=True)
             sys.stderr.write("chat: client disconnected mid-stream\n")
         except (BrokenPipeError, ConnectionError):
-            pass  # client hung up; the connection is gone, nothing left to report
+            failed(disconnected=True)  # client hung up; the connection is gone, nothing left to report
         except (ValueError, KeyError, TypeError) as e:
             self._send_error(400, str(e), "invalid_request_error")
         except Exception as e:  # engine failure or any other server fault
             self._send_error(500, str(e), "server_error")
+        finally:
+            in_flight(-1)
 
     def sse(self, obj):
         data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
@@ -198,6 +213,7 @@ class Handler(BaseHTTPRequestHandler):
         stats = {}
         thinking = prompt.endswith(("<think>\n", "<think>"))
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
+        print(f"request {cid} model={m.name} prompt={len(ids)} stream={bool(body.get('stream'))}", file=sys.stderr)
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": m.name}
         stream = bool(body.get("stream"))
         stream_opts = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
@@ -251,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
                 if calls:
                     self.sse(dict(base, choices=[{"index": 0, "delta": {"tool_calls": [
                         dict(c, index=i) for i, c in enumerate(calls)]}, "finish_reason": None}]))
-                self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}], usage=usage))
+                self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}], usage=usage, timings=record(stats)))
                 self.end_stream()
                 if not ephemeral:
                     msg = {"role": "assistant", "content": content}
@@ -267,7 +283,7 @@ class Handler(BaseHTTPRequestHandler):
             if calls:
                 msg["tool_calls"] = calls
             self.send_json(200, {"id": cid, "object": "chat.completion", "created": created, "model": m.name,
-                                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage})
+                                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "timings": record(stats), "usage": usage})
             if not ephemeral:
                 m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
             return
@@ -346,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.sse(dict(base, choices=[{"index": 0, "delta": {"content": rem}, "finish_reason": None}]))
                 self.sse(dict(base, choices=[{"index": 0, "delta": {"tool_calls": [
                     dict(c, index=i) for i, c in enumerate(calls)]}, "finish_reason": None}]))
-            self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}], usage=usage))
+            self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}], usage=usage, timings=record(stats)))
             self.end_stream()
             if not ephemeral:
                 msg = {"role": "assistant", "content": content}
@@ -362,7 +378,7 @@ class Handler(BaseHTTPRequestHandler):
         if calls:
             msg["tool_calls"] = calls
         self.send_json(200, {"id": cid, "object": "chat.completion", "created": created, "model": m.name,
-                             "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage})
+                             "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "timings": record(stats), "usage": usage})
         if not ephemeral:
             m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
 
@@ -378,4 +394,4 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",
                              "created": int(time.time()), "model": m.name,
                              "choices": [{"index": 0, "text": text, "finish_reason": finish}],
-                             "usage": {"prompt_tokens": len(ids), "completion_tokens": stats["completion_tokens"]}})
+                             "timings": record(stats), "usage": {"prompt_tokens": len(ids), "completion_tokens": stats["completion_tokens"]}})

@@ -136,6 +136,7 @@ _GGUF_PRE_TOKENIZERS = {
     ),
 }
 _GGUF_PRE_TOKENIZERS["qwen4"] = _GGUF_PRE_TOKENIZERS["qwen2"]
+_GGUF_PRE_TOKENIZERS["qwen35"] = _GGUF_PRE_TOKENIZERS["qwen2"]
 
 
 def _load_tokenizer(g, model_path):
@@ -155,6 +156,8 @@ def _load_tokenizer(g, model_path):
     for idx, tok in enumerate(tokens):
         tt = ttypes[idx] if idx < len(ttypes) else 1
         if tt in (3, 4):
+            if g.meta.get("general.architecture") == "qwen4exp":
+                vocab[tok] = idx  # special IDs precede padding entries
             specials.append(AddedToken(tok, special=(tt == 3), normalized=False))
         else:
             vocab[tok] = idx
