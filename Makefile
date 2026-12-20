@@ -5,6 +5,7 @@ BUILD := build
 SRC := src
 OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/exl3_loader.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/qwen4.o $(BUILD)/vision.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/serve.o $(BUILD)/main.o
 SHADERS := $(wildcard $(SRC)/shaders/*.comp $(SRC)/shaders/*.glsl)
+SHADERS := $(filter-out $(SRC)/shaders/flash_% $(SRC)/shaders/gguf_q8_0.comp,$(SHADERS))
 
 # ---- Optional native gfx1103 kernels (HIP via clang) on ROCr / ROCm ----
 ROCR_PREFIX ?= $(if $(wildcard probes/rocr-local/root/opt/rocm/include),$(abspath probes/rocr-local/root)/opt/rocm,/opt/rocm)
@@ -60,8 +61,8 @@ $(BUILD)/bench_gemm_vk: bench/bench_gemm_vk.cpp $(BUILD)/vk.o
 $(BUILD)/bench_moe_vk: bench/bench_moe_vk.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
-$(BUILD)/spv/.stamp: $(SHADERS)
-	sh $(SRC)/shaders/build.sh $(BUILD)/spv
+$(BUILD)/spv/.stamp: $(SHADERS) $(SRC)/shaders/build.sh
+	sh $(SRC)/shaders/build.sh $(BUILD)/spv engine
 	@touch $@
 
 clean:

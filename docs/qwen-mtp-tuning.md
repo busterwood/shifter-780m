@@ -18,8 +18,9 @@ python tools/build_qwen36_cyrillic_vocab.py --model "$SQ4_MODEL" \
 
 For Qwen4 EXL3 set `ENGINE_MTP_VOCAB_FILE` to the absolute path of
 `q4.txt` and pass `--mtp-vocab 83768` to serve.py. Qwen3.6 reads the
-embedded proposal table from its Shifter SQ4 GGUF. Use the generated
-`q36.txt` and pass the reported aligned size as `--mtp-vocab`. The two
+embedded proposal table from its Shifter SQ4 GGUF. Set
+`ENGINE_MTP_VOCAB_FILE` to the absolute path of `q36.txt` and pass the
+reported aligned size as `--mtp-vocab`. The two
 engines prioritize different control IDs. Do not mix their lists.
 
 Start with `--spec-k 3`. Compare with the default at the same context

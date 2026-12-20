@@ -14,8 +14,10 @@ tokenizer.json. Passing token IDs bypasses tokenization.
 Build with a C++20 compiler, Vulkan headers, glslc, and matching ggml headers
 and libggml-base with support for every quantization type in the checkpoint.
 Use the Python dependencies from the upstream lock file. The optional target
-requires a Vulkan 1.3 toolchain with Wave32 support. Build against a matching
-installed libggml-base and headers. For a relocatable build, put libggml-base
+requires Vulkan 1.3, Wave32, and glslc with GL_KHR_cooperative_matrix
+support. The resident selector dispatches 1024 invocations per workgroup
+along X. Both the installed libggml-base and its headers must support
+GGML_TYPE_Q2_0. For a relocatable build, put libggml-base
 beside fn.so or make it available on the loader's search path. To enable
 host CPU instruction sets for a local benchmark only, set
 `FLASH_ARCH_FLAGS=-march=native` before invoking make.
