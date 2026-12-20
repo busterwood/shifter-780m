@@ -171,6 +171,10 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 ## Documentation
 
+- [Experimental Flash Next text runner](docs/flash-next.md) with a separate build target for split GGUF weights.
+- [Qwen4 and Qwen3.6 MTP vocabulary and kernel settings](docs/qwen-mtp-tuning.md).
+
+
 - **Per-model technical details:**
   - **[`docs/qwen4.md`](docs/qwen4.md)** — Qwen4-35B-A3B (`qwen4exp`) architecture, SSD engram, F16 ViT + 3D MRoPE, benchmarks, and tools ([HF](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)).
   - **[`docs/inkling2.md`](docs/inkling2.md)** — Inkling-2-Mini + DSpark (`inkling2_loop`) architecture, drafter breakdowns, benchmarks, and tools ([HF](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)).

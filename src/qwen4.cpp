@@ -110,6 +110,21 @@ bool exl3_moe_res() {
   return v;
 }
 
+bool q4_opt(const char *name) {
+  const char *v = std::getenv(name);
+  return v && v[0] == '1' && v[1] == '\0';
+}
+
+bool q4_hc_split() {
+  static const bool enabled = q4_opt("QWEN4_HC_SPLIT");
+  return enabled;
+}
+
+bool q4_gdn_split() {
+  static const bool enabled = q4_opt("QWEN4_GDN_SPLIT");
+  return enabled;
+}
+
 std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
   std::vector<std::filesystem::path> dirs;
   if (std::filesystem::is_directory(modelPath)) {
@@ -179,8 +194,11 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // Decode & verify linear/MoE GEMVs
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push), {32u});
   pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
+  const char *batched = q4_opt("QWEN4_I8_ILP") ? "qwen4_gemv_i8_b_opt" : "gemv_i8_b";
   for (uint32_t bt = 2; bt <= 5; ++bt) {
-    pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
+    pipe_["gemv_i8_b" + std::to_string(bt)] = mk(batched, sizeof(GemvI8BPush), {bt});
+    if (q4_hc_split())
+      pipe_["q4_gemv_i8_b_s4_" + std::to_string(bt)] = mk("qwen4_gemv_i8_b_opt", sizeof(GemvI8BPush), {bt, 4u});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
     if (hasCoop) {
@@ -282,6 +300,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
   pipe_["gdn_rec_q4"] = mk("gdn_rec", sizeof(RecPush), {1u});
   pipe_["gdn_rec_s_q4"] = mk("gdn_rec_s", sizeof(RecSPush), {1u});
+  if (q4_gdn_split()) {
+    pipe_["q4_gdn_rec_s4"] = mk("qwen4_gdn_rec_s4", sizeof(RecSPush), {1u, 4u, 128u});
+    pipe_["q4_gdn_norm_gate"] = mk("qwen4_gdn_norm_gate", sizeof(RecSPush), {1u});
+  }
   if (hasCoop)
     pipe_["gdn_rec_b_q4"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u, 1u});
 
@@ -1088,7 +1110,10 @@ void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn,
     gpu_.dispatch(pipe_["gemv_i8"], g, (diRows + 3u) / 4u, T);
   } else {
     GemvI8BPush g{addr(wd.core), recs, addr(wd.outputScale), di, HCD, diRows, Rec8k, diRows};
-    gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T)), g, (diRows + 3u) / 4u);
+    if (q4_hc_split())
+      gpu_.dispatch(pipe_.at("q4_gemv_i8_b_s4_" + std::to_string(T)), g, diRows);
+    else
+      gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T)), g, (diRows + 3u) / 4u);
   }
   gpu_.barrier();
 
@@ -1374,7 +1399,15 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     RecPush rc{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"),
                st, R("gated"), addr(p + "gdn.norm"), R("big") + uint64_t(C) * 4,
                c.linKeyHeads, c.linValueHeads, c.eps};
-    gpu_.dispatch(pipe_["gdn_rec_q4"], rc, c.linValueHeads);
+    if (q4_gdn_split()) {
+      RecSPush rs{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, st, R("gated"),
+                  addr(p + "gdn.norm"), R("big") + uint64_t(C) * 4, c.linKeyHeads, c.linValueHeads, 1u, C, 0u, c.eps};
+      gpu_.dispatch(pipe_["q4_gdn_rec_s4"], rs, c.linValueHeads * 4u);
+      gpu_.barrier();
+      gpu_.dispatch(pipe_["q4_gdn_norm_gate"], rs, c.linValueHeads, 1u);
+    } else {
+      gpu_.dispatch(pipe_["gdn_rec_q4"], rc, c.linValueHeads);
+    }
     gpu_.barrier();
     stamp("gdn.core");
     qwen4_linear(p + "gdn.output", R("gated"), 1, R("tmp"), H, 0, 0, 0, false, false);
@@ -1807,7 +1840,13 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     RecSPush rc{R("conv"), abDst, addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"),
                 stIn, stOut, R("gated"), addr(p + "gdn.norm"), R("z"),
                 c.linKeyHeads, c.linValueHeads, Tn, C, c.linValueHeads * 128, c.eps};
-    gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
+    if (q4_gdn_split()) {
+      gpu_.dispatch(pipe_["q4_gdn_rec_s4"], rc, c.linValueHeads * 4u);
+      gpu_.barrier();
+      gpu_.dispatch(pipe_["q4_gdn_norm_gate"], rc, c.linValueHeads, Tn);
+    } else {
+      gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
+    }
     gpu_.barrier();
     stamp("gdn.core");
 
@@ -2778,7 +2817,10 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
       uint64_t convSlot = convBase + uint64_t(gdnIdx) * MaxVerify * C * 4;
       RecSPush rc{convSlot, abSrc, addr(T4(i) + "gdn.a_log"), addr(T4(i) + "gdn.dt_bias"),
                   st, st, 0ull, 0ull, 0ull, c.linKeyHeads, c.linValueHeads, keep, C, 0u, c.eps};
-      gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
+      if (q4_gdn_split())
+        gpu_.dispatch(pipe_["q4_gdn_rec_s4"], rc, c.linValueHeads * 4u);
+      else
+        gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
       ++gdnIdx;
     }
     // Exact PLE conv ring rollback: shift old ring[keep..8] -> ring[0..8-keep] via temp, append specPleNorm_[0..keep-1]
