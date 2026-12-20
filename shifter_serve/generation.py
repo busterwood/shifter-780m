@@ -104,6 +104,13 @@ class Model:
             else:
                 tmpl_src = g.meta["tokenizer.chat_template"]
             default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
+        custom_tmpl = (getattr(args, "chat_template", "") or "").strip()
+        if custom_tmpl:
+            if not os.path.isfile(custom_tmpl):
+                raise ValueError(f"chat template not found: {custom_tmpl}")
+            with open(custom_tmpl, "r", encoding="utf-8") as f:
+                tmpl_src = f.read()
+            sys.stderr.write(f"chat: using custom template {custom_tmpl}\n")
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
         def raise_exception(msg):
@@ -900,6 +907,15 @@ class Model:
 
             def force_token():
                 return close_id if budget["active"] and budget["left"] <= 0 else None
+
+        def live_progress(msg):
+            """Mirror engine prefill progress into live stats for the dashboard."""
+            if self.live_stats:
+                self.live_stats.live_prefill_progress(msg.get("done", 0), msg.get("total", 0),
+                                                      msg.get("elapsed_s", 0.0))
+            if on_progress is not None:
+                on_progress(msg)
+
         with e.lock:
             t0 = time.time()
             if self.live_stats:
@@ -910,12 +926,12 @@ class Model:
                 # Spec stays on even with stop sequences: the engine breaks
                 # drafting/verification on stop tokens inside the spec loop.
                 gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
-                                      progress_cb=on_progress, images=images)
+                                      progress_cb=live_progress, images=images)
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
                                 query_split=query_split, preuser_split=preuser_split,
-                                progress_cb=on_progress, images=images,
+                                progress_cb=live_progress, images=images,
                                 preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
                 t1 = time.time()
                 if self.live_stats:

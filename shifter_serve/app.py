@@ -120,6 +120,8 @@ def main():
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
     ap.add_argument("--stats-log", default=os.path.join(DEFAULT_CACHE_DIR, "stats.jsonl"),
                     help="Append per-request stats here for cross-restart history (empty to disable)")
+    ap.add_argument("--chat-template", default="",
+                    help="Path to a chat_template.jinja overriding the model's built-in chat template")
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")

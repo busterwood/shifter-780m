@@ -7,14 +7,15 @@ def chat_html():
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>shifter-780m \u00b7 chat</title>
 <style>
 :root{--bg:#0a0c0f;--panel:#12151b;--panel2:#181d25;--border:#222937;--border2:#2d3646;
 --fg:#e8ecf2;--dim:#8b95a5;--dim2:#5b6575;--green:#4ade80;--blue:#60a5fa;--amber:#fbbf24;
 --red:#f87171;--violet:#a78bfa;--cyan:#22d3ee}
 *{box-sizing:border-box}
-body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);
+body{margin:0;height:var(--app-h,100vh);height:var(--app-h,100dvh);display:flex;flex-direction:column;
+background:var(--bg);color:var(--fg);
 font:14px/1.55 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 header{flex:none;border-bottom:1px solid var(--border);background:rgba(10,12,15,.75);backdrop-filter:blur(10px);z-index:5}
 .bar{display:flex;align-items:center;gap:12px;padding:12px 20px;max-width:860px;margin:0 auto}
@@ -33,8 +34,12 @@ background:var(--panel2);color:var(--fg);padding:7px 14px}
 button:hover{border-color:var(--dim2)}
 button:disabled{opacity:.45;cursor:default}
 button.primary{background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4);color:var(--green);font-weight:600}
-main{flex:1;overflow-y:auto;padding:18px 20px 8px}
-.thread{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+main{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:18px 20px 8px;
+display:flex;flex-direction:column}
+/* margin-top:auto pins the thread to the bottom: the conversation grows upwards,
+   right over the composer; auto margins collapse to 0 once it overflows, so
+   scrolling up through history still works. */
+.thread{max-width:860px;width:100%;margin:auto auto 0;display:flex;flex-direction:column;gap:14px}
 .empty{color:var(--dim2);text-align:center;margin-top:18vh;font-size:14px}
 .empty b{color:var(--dim)}
 .msg{max-width:85%;padding:10px 14px;border-radius:14px}
@@ -48,10 +53,11 @@ font-size:13px;color:var(--dim)}
 details.think summary{cursor:pointer;padding:5px 10px;user-select:none;color:var(--dim2)}
 details.think div{padding:2px 10px 8px;white-space:pre-wrap;max-height:220px;overflow-y:auto}
 .err{color:var(--red)}
-footer{flex:none;border-top:1px solid var(--border);background:rgba(10,12,15,.75);backdrop-filter:blur(10px);padding:10px 20px 16px}
+footer{flex:none;border-top:1px solid var(--border);background:rgba(10,12,15,.75);backdrop-filter:blur(10px);
+padding:10px 20px calc(16px + env(safe-area-inset-bottom))}
 .composer{max-width:860px;margin:0 auto;display:flex;gap:10px;align-items:flex-end}
 textarea{flex:1;resize:none;background:var(--panel);border:1px solid var(--border2);border-radius:12px;
-color:var(--fg);font:inherit;padding:10px 14px;max-height:180px;min-height:42px;outline:none}
+color:var(--fg);font:inherit;font-size:16px;padding:10px 14px;max-height:180px;min-height:42px;outline:none}
 textarea:focus{border-color:var(--green)}
 .status{max-width:860px;margin:0 auto 8px;color:var(--dim);font-size:12px;min-height:16px;
 font-variant-numeric:tabular-nums}
@@ -119,17 +125,18 @@ function setBusy(b){
 }
 function autosize(){input.style.height="auto";input.style.height=Math.min(180,input.scrollHeight)+"px";}
 input.addEventListener("input",autosize);
-// Mobile: the virtual keyboard shrinks the visual viewport; keep the composer visible.
-function keepComposerVisible(){
-  const vv=window.visualViewport;if(!vv)return;
-  const r=input.getBoundingClientRect();
-  if(r.bottom>vv.height)input.scrollIntoView({block:"end"});
+// Mobile: the virtual keyboard overlays or resizes the visual viewport. Match the
+// app height to the visible area (--app-h) so the composer rides just above the
+// keyboard and slides back down when it closes, instead of being pushed off-screen.
+const vv=window.visualViewport;
+function fitApp(){
+  const h=vv?Math.round(vv.height):window.innerHeight;
+  document.documentElement.style.setProperty("--app-h",h+"px");
+  scrollBottom();
 }
-if(window.visualViewport){
-  window.visualViewport.addEventListener("resize",keepComposerVisible);
-  window.visualViewport.addEventListener("scroll",keepComposerVisible);
-}
-input.addEventListener("focus",()=>setTimeout(keepComposerVisible,80));
+if(vv){vv.addEventListener("resize",fitApp);vv.addEventListener("scroll",fitApp);}
+window.addEventListener("resize",fitApp);
+fitApp();
 input.addEventListener("keydown",e=>{
   if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}
 });
@@ -212,8 +219,10 @@ async function send(){
   }
 }
 sendBtn.onclick=send;
-input.focus();
+// Don't pop the onscreen keyboard the instant the page loads on phones.
+if(!matchMedia("(pointer:coarse)").matches)input.focus();
 </script>
 </body>
 </html>"""
+
 

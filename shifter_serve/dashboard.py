@@ -48,7 +48,8 @@ class Stats:
         self.finishes = {}     # stop/length/tool_calls -> count
         self.busy = 0          # in-flight requests (dashboard "generating" state)
         self.live = {"active": False, "out_tokens": 0, "decode_start": 0.0,
-                     "prefill_s": 0.0, "prefill_tokens": 0, "t0": 0.0}
+                     "prefill_s": 0.0, "prefill_tokens": 0, "t0": 0.0,
+                     "prefill_done": 0, "prefill_total": 0, "prefill_elapsed": 0.0}
 
     def begin(self):
         with self.lock:
@@ -61,7 +62,16 @@ class Stats:
     def live_start(self):
         with self.lock:
             self.live.update(active=True, out_tokens=0, decode_start=0.0,
-                             prefill_s=0.0, prefill_tokens=0, t0=time.time())
+                             prefill_s=0.0, prefill_tokens=0, t0=time.time(),
+                             prefill_done=0, prefill_total=0, prefill_elapsed=0.0)
+
+    def live_prefill_progress(self, done, total, elapsed_s):
+        """Mid-prefill progress (same ticks the terminal progress lines use), so the
+        dashboard can show prefill speed and percent while the prompt is still feeding."""
+        with self.lock:
+            self.live["prefill_done"] = done
+            self.live["prefill_total"] = total
+            self.live["prefill_elapsed"] = elapsed_s
 
     def live_prefill_done(self, prefill_s, tokens=0):
         with self.lock:
@@ -129,6 +139,9 @@ class Stats:
                 live["tok_s"] = round(live["out_tokens"] / max(1e-6, now - live["decode_start"]), 1)
             if live["prefill_s"] > 0 and live["prefill_tokens"]:
                 live["prefill_tok_s"] = round(live["prefill_tokens"] / live["prefill_s"], 1)
+            elif not live["decode_start"] and live["prefill_elapsed"] > 0 and live["prefill_done"] > 0:
+                # still feeding: report the running prefill rate from progress ticks
+                live["prefill_tok_s"] = round(live["prefill_done"] / live["prefill_elapsed"], 1)
             live["elapsed_s"] = round(now - live["t0"], 1)
         return {"model": self.name, "capacity": self.capacity,
                 "uptime_s": round(time.time() - self.started, 1),
@@ -152,16 +165,30 @@ def dashboard_html():
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
 font:14px/1.5 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
-header{border-bottom:1px solid var(--border);background:rgba(10,12,15,.75);position:sticky;top:0;
-backdrop-filter:blur(10px);z-index:5}
-header .bar{display:flex;align-items:center;gap:14px;padding:13px 24px;max-width:1280px;margin:0 auto}
-.brand{font-size:15px;font-weight:700;letter-spacing:.02em;white-space:nowrap}
+header{border-bottom:1px solid var(--border);position:sticky;top:0;z-index:5;
+background:linear-gradient(180deg,rgba(20,24,32,.92),rgba(10,12,15,.88));backdrop-filter:blur(10px)}
+header .bar{display:flex;align-items:center;gap:10px;padding:11px 24px;max-width:1280px;margin:0 auto}
+header .accent{height:2px;background:linear-gradient(90deg,transparent 5%,rgba(74,222,128,.55) 35%,
+rgba(34,211,238,.55) 65%,transparent 95%)}
+.brand{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:700;letter-spacing:.02em;
+white-space:nowrap;margin-right:6px}
+.brand .bolt{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;
+border-radius:8px;background:linear-gradient(135deg,rgba(74,222,128,.18),rgba(34,211,238,.14));
+border:1px solid rgba(74,222,128,.3);font-size:13px}
 .brand b{color:var(--green)}
+.grow{flex:1}
 .pill{display:inline-flex;align-items:center;gap:7px;padding:5px 13px;border-radius:999px;
 border:1px solid var(--border2);background:var(--panel);font-size:12.5px;color:var(--dim);white-space:nowrap}
+.pill b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+.pill svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:1.8;
+stroke-linecap:round;stroke-linejoin:round;flex:none}
 .pill .dot{width:7px;height:7px;border-radius:50%;background:var(--dim2)}
 .pill.on{color:var(--green);border-color:rgba(74,222,128,.35);background:rgba(74,222,128,.08)}
 .pill.on .dot{background:var(--green);box-shadow:0 0 8px rgba(74,222,128,.8);animation:pulse 1.6s infinite}
+.pill .meter{width:46px;height:4px;border-radius:2px;background:var(--panel2);overflow:hidden}
+.pill .meter i{display:block;height:100%;width:0;border-radius:2px;
+background:linear-gradient(90deg,var(--blue),var(--cyan));transition:width .5s}
+a.pill:hover{border-color:var(--dim2);color:var(--fg)}
 @keyframes pulse{50%{opacity:.45}}
 main{padding:20px 24px 8px;max-width:1280px;margin:0 auto}
 section.panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;
@@ -217,13 +244,14 @@ footer{color:var(--dim2);font-size:12px;text-align:center;padding:10px 0 18px}
 <body>
 <header>
   <div class="bar">
-    <div class="brand">\u26a1 shifter<b>-780m</b></div>
-    <span style="margin-left:auto;display:flex;gap:10px;align-items:center">
-      <span class="pill" id="status"><span class="dot"></span><span id="status-text">idle</span></span>
-      <span class="pill">GPU&nbsp;<b id="gpu" style="color:var(--fg)">\u2013</b></span>
-      <a class="pill" href="/chat" style="text-decoration:none">chat</a>
-    </span>
+    <div class="brand"><span class="bolt">\u26a1</span>shifter<b>-780m</b></div>
+    <span class="pill" id="status"><span class="dot"></span><span id="status-text">idle</span></span>
+    <span class="grow"></span>
+    <span class="pill" title="GPU busy"><svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="2"/><circle cx="9" cy="12" r="2.2"/><path d="M15 10v4M18 10v4"/></svg>GPU&nbsp;<b id="gpu">\u2013</b><span class="meter"><i id="gpu-meter"></i></span></span>
+    <span class="pill" title="uptime"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg><b id="uptime">\u2013</b></span>
+    <a class="pill" href="/chat">chat \u2192</a>
   </div>
+  <div class="accent"></div>
 </header>
 <main>
 <section class="panel">
@@ -251,6 +279,8 @@ footer{color:var(--dim2);font-size:12px;text-align:center;padding:10px 0 18px}
 const $=id=>document.getElementById(id);
 const fmt=n=>n>=1e6?(n/1e6).toFixed(2)+"M":n>=1e3?(n/1e3).toFixed(1)+"k":String(n);
 const hhmmss=t=>new Date(t).toTimeString().slice(0,8);
+const upfmt=s=>{s=Math.round(s||0);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);
+return h?`${h}h ${m}m`:m?`${m}m ${s%60}s`:`${s}s`};
 const ICONS={
  chip:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
  gauge:'<path d="M12 15l4-6"/><path d="M4 18a9 9 0 1 1 16 0"/>',
@@ -284,14 +314,20 @@ function render(d){
   const liveTokS=liveActive&&live.tok_s!=null?live.tok_s:null;
   const livePreTokS=liveActive&&live.prefill_tok_s!=null?live.prefill_tok_s:null;
   const liveOut=liveActive?(live.out_tokens||0):0;
+  const preTotal=liveActive?(live.prefill_total||0):0,preDone=liveActive?(live.prefill_done||0):0;
+  const prefilling=busy&&preTotal>0&&!live.decode_start;
   $("status").className="pill"+(busy?" on":"");
-  $("status-text").textContent=busy?"generating":"idle";
-  const t=d.totals,h=d.cache_hits||{};
+  $("status-text").textContent=busy?(prefilling?"prefilling":"generating"):"idle";
+  const gp=d.gpu_busy_percent;
+  $("gpu-meter").style.width=(gp==null?0:Math.min(100,gp))+"%";
+  $("uptime").textContent=upfmt(d.uptime_s);
+  const t=d.totals;
   const fresh=Math.max(0,t.prompt_tokens-t.cached_tokens);
   const cachedPct=t.prompt_tokens?Math.round(100*t.cached_tokens/t.prompt_tokens):0;
   const last=(d.recent||[]).slice(-1)[0]||{};
-  $("activity").textContent=busy?"Generating":"Idle";
-  $("state-meta").innerHTML=`${d.model} \u00b7 capacity <b>${fmt(d.capacity)}</b> \u00b7 requests <b>${fmt(d.requests)}</b>`;
+  $("activity").textContent=busy?(prefilling?"Prefilling":"Generating"):"Idle";
+  $("state-meta").innerHTML=`${d.model} \u00b7 capacity <b>${fmt(d.capacity)}</b> \u00b7 requests <b>${fmt(d.requests)}</b>`+
+    (prefilling?` \u00b7 prefill <b>${fmt(preDone)}/${fmt(preTotal)}</b> (${Math.round(100*preDone/preTotal)}%)`:"");
   $("state-right").textContent=busy?(liveTokS!=null?liveTokS+" tok/s":(last.tok_s||0)+" tok/s"):"";
   const cl=d.context_len||0,pct=d.capacity?Math.min(100,100*cl/d.capacity):0;
   $("ctxfill").style.width=pct+"%";
@@ -300,7 +336,7 @@ function render(d){
   if(d.gpu_busy_percent!=null){gpuHist.push(d.gpu_busy_percent);if(gpuHist.length>80)gpuHist.shift();}
   $("cards").innerHTML=[
     card("chip","Prefill speed",livePreTokS!=null?livePreTokS:(last.prefill_tok_s||"\u2013"),"tok/s",
-      `session avg <b>${t.prefill_tok_s}</b> tok/s`),
+      (prefilling?`now <b>${Math.round(100*preDone/preTotal)}%</b> \u00b7 `:"")+`session avg <b>${t.prefill_tok_s}</b> tok/s`),
     card("gauge","Decode speed",liveTokS!=null?liveTokS:(last.tok_s||"\u2013"),"tok/s",
       `session avg <b>${t.tok_s}</b> tok/s`),
     card("gpu","GPU load",d.gpu_busy_percent==null?"\u2013":d.gpu_busy_percent,"%",
@@ -309,8 +345,6 @@ function render(d){
       `cache reads <b>${fmt(t.cached_tokens)}</b> (${cachedPct}% hit)`),
     card("outbox","Output tokens",fmt(t.completion_tokens+liveOut),"",
       `per request <b>${d.requests?fmt(Math.round(t.completion_tokens/d.requests)):"\u2013"}</b>`),
-    card("db","Cache",cachedPct,"%",
-      Object.entries(h).map(([k,v])=>`${k} ${v}`).join(" \u00b7 ")||"\u2013"),
     card("bolt","Speculative",t.spec_drafted?(100*t.spec_accept).toFixed(0)+"%":"\u2013","",
       t.spec_drafted?`accepted <b>${fmt(t.spec_accepted)}</b> / drafted ${fmt(t.spec_drafted)}`:"drafting disabled"),
     card("clock","Session",fmt(d.requests),"req",
