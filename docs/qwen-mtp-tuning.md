@@ -42,3 +42,20 @@ to the native Qwen4 path. They do not require a separate GGUF loader.
 
 The [Flash Next](flash-next.md) executor uses a separate draft graph.
 Inkling uses DSpark. Neither consumes these Qwen vocabulary files.
+
+## Server measurements
+
+A JSON response and the end of a streaming response both carry
+`timings`. Add `cache_n` and `prompt_n` for the whole prompt. Only
+`prompt_n` contributes to prompt speed. Decode speed counts
+`max(predicted_n - 1, 0)` timed steps. Token usage still includes the
+first token produced by the prefill logits.
+
+With speculative decoding, `draft_n` counts proposals, `draft_n_accepted`
+counts accepted proposals and `draft_rounds` counts rounds with at least
+one proposal. A call that falls back to a target-only step adds no round.
+The worker's `/metrics` endpoint exposes cumulative counters and the latest
+prompt and decode rates. For instance, divide the change in
+`shifter_draft_n_accepted_total` by the change in
+`shifter_draft_rounds_total` over the same interval for accepted tokens
+per round. Ignore intervals with zero rounds or a worker restart.

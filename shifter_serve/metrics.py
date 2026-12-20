@@ -40,6 +40,8 @@ def record(stats):
     if drafted:
         accepted = stats.get("draft_n_accepted", stats.get("spec_accepted", 0))
         t.update(draft_n=drafted, draft_n_accepted=accepted)
+        if stats.get("draft_rounds", 0) > 0:
+            t["draft_rounds"] = stats["draft_rounds"]
     if "mtp_verify_ms" in stats:
         # Wall times cover whole tiles. Unverified suffixes contribute to
         # draft_n but never count as observed mismatches in mtp_tested_n.

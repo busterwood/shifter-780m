@@ -151,6 +151,7 @@ class Engine:
         self.last_cache = "miss"
         self.last_cached_tokens = 0
         self.last_spec = (0, 0, 0)  # (rounds, accepted, drafted)
+        self.last_draft_rounds = 0
         self._progress_ctx = None
         self.lock = threading.Lock()
         self.live_owner = "active"  # "active" | "candidate"
@@ -893,6 +894,7 @@ class Engine:
         saved_active = self.active
         gen = self.generation
         self.last_spec = (0, 0, 0)
+        self.last_draft_rounds = 0
         self.last_cached_tokens = 0
         if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
             self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True)
@@ -914,6 +916,9 @@ class Engine:
                     msg = self.call(op="next_spec", max=max_tokens - emitted)
                     toks, cons = msg["toks"], msg["consumed"]
                     rounds += 1
+                    # A next_spec call may fall back to a plain target step.
+                    if msg.get("drafted", 0) > 0:
+                        self.last_draft_rounds += 1
                     accepted += msg.get("accepted", 0)
                     drafted += msg.get("drafted", 0)
                     self.last_spec = (rounds, accepted, drafted)
@@ -954,6 +959,7 @@ class Engine:
         the close is forced. Once the budget is inactive, decoding falls through to
         uncapped speculative rounds for the rest of the reply."""
         self.last_spec = (0, 0, 0)
+        self.last_draft_rounds = 0
         self.call(op="begin", stop=list(self.eos), **sampling)
         emitted = rounds = accepted = drafted = 0
         use_spec = self.spec_k > 0 and allow_spec
@@ -966,6 +972,9 @@ class Engine:
                 if c:
                     self.tokens.append(tok)
             rounds += 1
+            # A next_spec call may fall back to a plain target step.
+            if msg.get("drafted", 0) > 0:
+                self.last_draft_rounds += 1
             accepted += msg.get("accepted", 0)
             drafted += msg.get("drafted", 0)
             self.last_spec = (rounds, accepted, drafted)

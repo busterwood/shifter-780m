@@ -954,6 +954,7 @@ class Model:
                      "decode_s": decode_s,
                      "tok_s": max(0, len(out) - 1) / decode_s,
                      "spec_str": spec_str, "draft_n": dr, "draft_n_accepted": acc,
+                     "draft_rounds": getattr(e, "last_draft_rounds", 0),
                      "compaction": comp_meta}
             if stats_out is not None and finish is not None:
                 stats_out.update(stats)
