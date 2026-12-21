@@ -127,6 +127,181 @@ def convo(tag, n):
     return SYS + [tag * 100000 + i for i in range(n)]
 
 
+class RamWorker(SimWorker):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        hello = json.loads(self.out[0])
+        hello["caps"]["ram_checkpoints"] = True
+        self.out[0] = json.dumps(hello) + "\n"
+
+    def handle(self, r):
+        if r["op"] == "ram_drop":
+            self.snaps.clear()
+            return {"ok": True}
+        if r["op"] == "ram_point":
+            slot = "full" if r["full"] else "state"
+            if r["restore"]:
+                return super().handle({"op": "restore", "slot": slot})
+            if r["expected"] != len(self.seq) or min(r["available"], r["budget"]) < 2**20:
+                return {"ok": False}
+            return super().handle({"op": "snapshot", "slot": slot, "kv": r["full"]})
+        if r["op"] in ("snapshot", "restore"):
+            raise AssertionError("unexpected GPU snapshot")
+        if r["op"] == "next":
+            return {"tok": 7, "consumed": False}
+        return super().handle(r)
+
+
+class RamTest(unittest.TestCase):
+    def setUp(self):
+        from shifter_serve.ram import RamCheckpoints
+        free = mock.patch.object(serve_engine, "_mem_available_mib", return_value=4096)
+        self.free = free.start()
+        self.addCleanup(free.stop)
+        self.w = RamWorker()
+        self.e = make_engine([self.w], ram=RamCheckpoints(1024, 2048, 512))
+        self.a = [1] * 513
+        self.b = [2] * 513
+
+    def check(self, prompt, fed):
+        self.assertEqual(self.e.prepare(prompt), fed)
+        self.assertEqual(self.w.seq, prompt)
+        self.assertEqual(self.w.kv[:len(prompt)], prompt)
+        self.assertFalse(self.w.corrupt)
+
+    def decode(self):
+        self.w.handle({"op": "feed", "ids": [8, 9]})
+        self.e.tokens.extend([8, 9])
+
+    def test_live_and_edited_suffix(self):
+        self.check(self.a, 513)
+        self.decode()
+        self.check(self.a + [8, 9, 3], 1)
+        self.decode()
+        self.check(self.a + [8, 9, 3, 5], 1)
+        self.assertEqual(self.e.last_cache, "ram-state@516")
+
+    def test_full_after_switch(self):
+        self.check(self.a, 513)
+        self.decode()
+        self.check(self.b, 513)
+        self.check(self.a + [8, 9, 4], 1)
+        self.assertEqual(self.e.last_cache, "ram-full@515")
+
+    def test_modified_history_and_exact_replay(self):
+        self.check(self.a, 513)
+        self.check(self.a, 513)
+        self.check([3] + self.a[1:] + [4], 514)
+
+    def test_abort(self):
+        self.check(self.a, 513)
+        self.decode()
+        self.e.rollback_to_prompt()
+        self.assertEqual(self.w.seq, self.a)
+        self.check(self.a + [4], 1)
+
+    def test_ephemeral(self):
+        self.check(self.a, 513)
+        self.assertEqual(list(self.e.run_ephemeral([3], 1, {})), [7])
+        self.check(self.a + [4], 1)
+
+    def test_preempt(self):
+        self.check(self.a, 513)
+        with self.assertRaises(serve_engine.Preempted):
+            self.e.prepare(self.b, preempted=lambda: True)
+        self.check(self.a + [4], 1)
+
+    def test_low_or_unknown_memory(self):
+        for free in (2047, None):
+            self.free.return_value = free
+            self.check(self.a, 513)
+            self.check(self.b, 513)
+            self.assertFalse(self.w.snaps)
+
+    def test_worker_refuses_budget(self):
+        self.e.ram.budget = 1
+        self.check(self.a, 513)
+        self.check(self.b, 513)
+        self.check(self.a + [4], 514)
+
+    def test_lost_full_snapshot(self):
+        self.check(self.a, 513)
+        self.check(self.b, 513)
+        self.w.snaps.clear()
+        self.check(self.a + [4], 514)
+
+    def test_restart(self):
+        self.check(self.a, 513)
+        self.check(self.b, 513)
+        self.w = RamWorker()
+        with mock.patch.object(serve_engine.subprocess, "Popen", return_value=self.w):
+            self.e._recover("test")
+        self.assertIsNone(self.e.ram.full)
+        self.check(self.a + [4], 514)
+
+    def test_short_prompts(self):
+        self.check([1], 1)
+        self.check([2], 1)
+        self.assertFalse(self.w.snaps)
+
+    def test_old_worker(self):
+        with self.assertRaisesRegex(serve_engine.WorkerFailure, "RAM checkpoint support"):
+            make_engine([SimWorker()], ram=self.e.ram)
+
+    def use_sparse_worker(self):
+        self.w = RamWorker(kv_pos_bytes=16384)
+        self.e = make_engine([self.w], ram=self.e.ram, kv_budget=8192)
+
+    def test_trim_then_restore_full(self):
+        self.use_sparse_worker()
+        long_prompt = self.a * 12
+        self.check(long_prompt, len(long_prompt))
+        self.check(self.b, len(self.b))
+        self.assertEqual(self.e._kv_committed, len(self.b))
+        self.assertEqual(self.e._kv_held(), 0)  # host copy uses its own MiB budget
+        self.assertEqual(self.e.kv_budget, 8192)
+        with mock.patch.object(self.e, "_make_room", wraps=self.e._make_room) as room:
+            self.check(long_prompt + [3], 1)
+            room.assert_called_once_with(len(long_prompt) + 1, keep=None)
+        self.assertEqual(self.w.trims, [len(long_prompt), len(self.b), len(long_prompt) + 1])
+        self.assertEqual(self.e._kv_committed, len(long_prompt) + 1)
+
+    def test_pressure_before_rebinding_drops_full_point(self):
+        self.use_sparse_worker()
+        self.check(self.a * 12, 6156)
+        self.check(self.b, 513)
+        self.assertIsNotNone(self.e.ram.full)
+        self.free.return_value = 2148  # reserve + 100 MiB, but two slabs need 128 MiB
+        self.check(self.a * 12 + [4], 6157)
+        self.assertIsNone(self.e.ram.full)
+        self.assertNotIn("full", self.w.snaps)
+
+    def test_parking_reserves_upcoming_slab(self):
+        self.use_sparse_worker()
+        self.check(self.a, 513)
+        self.free.return_value = 2100
+        self.check(self.b + [4], 514)
+        self.assertIsNone(self.e.ram.full)
+        self.check(self.a + [5], 514)
+
+    def test_ephemeral_growth_under_pressure(self):
+        self.use_sparse_worker()
+        self.check(self.a, 513)
+        self.free.return_value = 2100
+        self.assertEqual(list(self.e.run_ephemeral(self.b * 2, 1, {})), [7])
+        self.check(self.a + [5], 514)
+
+    def test_restart_clears_sparse_commitment(self):
+        self.use_sparse_worker()
+        self.check(self.a, 513)
+        self.assertEqual(self.e._kv_committed, 513)
+        self.w = RamWorker(kv_pos_bytes=16384)
+        with mock.patch.object(serve_engine.subprocess, "Popen", return_value=self.w):
+            self.e._recover("test")
+        self.assertEqual(self.e._kv_committed, 0)
+        self.check(self.a + [4], 514)
+
+
 class SessionTest(unittest.TestCase):
     def prepare(self, e, w, prompt, split=None):
         w.fed = 0

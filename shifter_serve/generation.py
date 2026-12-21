@@ -150,7 +150,14 @@ class Model:
         )
         self.compactor = CompactionManager(self.compaction_config, text_tok_fn=self._count_text_tokens)
         self._compaction_lock = threading.Lock()
-        self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
+        ram = None
+        if getattr(args, "ram_checkpoints", False):
+            if not self.is_qwen4 or mmproj:
+                raise ValueError("--ram-checkpoints requires text-only Qwen4 (use --mmproj none)")
+            from .ram import RamCheckpoints
+            ram = RamCheckpoints(args.ram_checkpoint_budget_mib, args.ram_checkpoint_reserve_mib,
+                                 args.ram_checkpoint_min_tokens)
+        self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir, ram=ram,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,

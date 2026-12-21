@@ -126,7 +126,7 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0):
+                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, ram=None):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
@@ -156,7 +156,8 @@ class Engine:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(engram)).encode()).hexdigest()[:32]
         if mmproj:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(mmproj)).encode()).hexdigest()[:32]
-        self.cache_dir = cache_dir or ""
+        self.ram = ram
+        self.cache_dir = "" if ram else (cache_dir or "")
         self.tokens = []      # sequence the engine state has consumed
         self.active = {}      # slot -> tokens strictly along the current valid KV prefix
         self.pinned = {}      # slot -> {"tokens": [...], "key": str, "last_used": float} (GPU KV+state)
@@ -213,6 +214,8 @@ class Engine:
             self.kv_budget = self.kv_budget_arg if self.kv_budget_arg > 0 else self.capacity
             # Optional protocol features: a stale binary only loses what needs them.
             self.caps = dict(hello.get("caps") or {})
+            if self.ram and not self.caps.get("ram_checkpoints"):
+                raise WorkerFailure("--ram-checkpoints requires a worker built with RAM checkpoint support")
             if self.token_table is not None and self.caps.get("tool_grammar"):
                 self._send_token_table(self._request)
         except WorkerInputError as e:
@@ -272,6 +275,8 @@ class Engine:
         fails, and the failed request is not replayed.
         """
         self.generation += 1
+        if self.ram:
+            self.ram.full = None
         self.tokens = []
         self.active = {}
         self.prompt_snapshot = None
@@ -340,6 +345,8 @@ class Engine:
             # the server never recorded, so live bookkeeping is dropped and the
             # next request resets and refeeds instead of reusing a stale prefix.
             self.tokens = []
+            if self.ram:
+                self.ram.full = None
             self.active = {}
             self.prompt_snapshot = None
             self.live_owner = "active"
@@ -650,6 +657,10 @@ class Engine:
             self._drop_session(old)
         return True
 
+    def _kv_growth_mib(self, extra_positions):
+        slabs = -(-max(0, extra_positions) // KV_SLAB_POSITIONS)
+        return slabs * KV_SLAB_POSITIONS * self.kv_pos_bytes / 1048576.0
+
     def _mem_room(self, extra_positions, keep=None, pins=False):
         """Before KV memory grows by `extra_positions` positions, check the system can hold them: the
         KV lives in pinned GTT memory, so running out kills the engine (OOM) instead of swapping.
@@ -660,9 +671,7 @@ class Engine:
         free = _mem_available_mib()
         if free is None:
             return True
-        slabs = -(-extra_positions // KV_SLAB_POSITIONS)  # memory is bound a whole slab at a time
-        need = (slabs * KV_SLAB_POSITIONS * self.kv_pos_bytes / 1048576.0
-                + KV_GROW_MARGIN_MIB + SESSION_MIN_FREE_MIB)
+        need = self._kv_growth_mib(extra_positions) + KV_GROW_MARGIN_MIB + SESSION_MIN_FREE_MIB
         deficit = need - free
         while deficit > 0:
             olds = [k for k in self.sessions if k != keep]
@@ -796,6 +805,38 @@ class Engine:
             if preempted is not None and preempted():
                 raise Preempted
 
+    def _prepare_live_kv(self, length):
+        self._make_room(length, keep=None)
+        grow = max(0, length - self._kv_committed)
+        if self.ram and grow and self.ram.full is not None:
+            free = _mem_available_mib()
+            if free is None or free < self.ram.reserve + self._kv_growth_mib(grow):
+                self.ram.drop(self)
+        if grow and not self._mem_room(grow, pins=True):
+            if self.ram:
+                self.ram.drop(self)
+                if self._mem_room(grow, pins=True):
+                    return
+            sys.stderr.write(f"kv: warning: {length}-token prompt may not fit in memory "
+                             f"({_mem_available_mib():.0f} MiB available)\n")
+
+    def _prepare_ram(self, prompt, progress_cb, preempted):
+        done = self.ram.select(self, prompt)
+        self.prompt_snapshot = None
+        self.tokens = []
+        self._start_progress(len(prompt), done, self.last_cache, progress_cb=progress_cb)
+        completed = False
+        try:
+            self._feed_range(prompt, done, len(prompt), preempted=preempted)
+            completed = True
+        finally:
+            self._finish_progress(completed=completed)
+        self.tokens = list(prompt)
+        self._trim_live_kv(len(prompt))
+        self.prompt_snapshot = self.ram.save(self, False)
+        self.last_cached_tokens = done
+        return len(prompt) - done
+
     def prepare(self, prompt, split=None, sys_split=None, query_split=None, preuser_split=None,
                 progress_cb=None, images=None, preempted=None):
         """Bring the engine to the state after `prompt`; return tokens prefilled.
@@ -811,6 +852,8 @@ class Engine:
         self.fg_saved_tokens = None
         if len(prompt) >= self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
+        if self.ram:
+            return self._prepare_ram(prompt, progress_cb, preempted)
         if split is None or not 0 < split <= len(prompt):
             split = len(prompt)
 
@@ -916,11 +959,7 @@ class Engine:
             checkpoints[split] = "active_split"
 
         # The live prompt grows into memory that parked copies may hold: keep the total in budget.
-        self._make_room(len(prompt), keep=None)
-        grow = max(0, len(prompt) - self._kv_committed)
-        if grow and not self._mem_room(grow, pins=True):
-            sys.stderr.write(f"kv: warning: {len(prompt)}-token prompt may not fit in memory "
-                             f"({_mem_available_mib():.0f} MiB available)\n")
+        self._prepare_live_kv(len(prompt))
         fed = 0
         completed = False
         last_ck = None  # (slot, tokens) of the most recent checkpoint taken in this prepare
@@ -1003,15 +1042,18 @@ class Engine:
         if not self.call(op="snapshot", slot=PROMPT_SAVE_SLOT, kv=False).get("ok"):
             self.prompt_snapshot = None
         self.last_cached_tokens = max(0, len(prompt) - fed)
+        self._trim_live_kv(len(prompt))
+        return fed
+
+    def _trim_live_kv(self, length):
         if self.can_trim:
             # A shorter conversation after a longer one: give the unused KV pages back to the system.
-            res = self.call(op="trim_kv", keep=len(prompt))
+            res = self.call(op="trim_kv", keep=length)
             committed = int(res.get("committed", 0) or 0)
             if committed < self._kv_committed:
                 sys.stderr.write(f"kv: released {(self._kv_committed - committed) * self.kv_pos_bytes / 1048576:.0f} MiB "
                                  f"({self._kv_committed} -> {committed} positions)\n")
-            self._kv_committed = max(committed, len(prompt))
-        return fed
+            self._kv_committed = max(committed, length)
 
     def rollback_to_prompt(self):
         """Rewind the engine to the end-of-prompt state after an aborted decode.
@@ -1023,7 +1065,9 @@ class Engine:
         """
         if self.prompt_snapshot is None:
             return
-        if self.call(op="restore", slot=PROMPT_SAVE_SLOT).get("ok"):
+        restored = (self.ram.restore(self, self.prompt_snapshot, False) if self.ram else
+                    self.call(op="restore", slot=PROMPT_SAVE_SLOT).get("ok"))
+        if restored:
             self.tokens = list(self.prompt_snapshot)
         else:
             self.call(op="reset")
@@ -1044,7 +1088,10 @@ class Engine:
         gen = self.generation
         self.last_spec = (0, 0, 0)
         self.last_cached_tokens = 0
-        if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
+        if self.ram:
+            self.ram.park(self, len(prompt))
+            self._prepare_live_kv(len(prompt))
+        elif 0 < len(self.tokens) <= PIN_MAX_TOKENS:
             saved_live = bool(self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True).get("ok"))
         try:
             self.call(op="reset")

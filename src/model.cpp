@@ -1092,6 +1092,74 @@ uint32_t Model::mtp_draft_greedy(uint32_t token, uint32_t mtpPos, bool useChainH
   return doShort ? mtpVocabIds_[res.idx] : res.idx;
 }
 
+// Text-only Qwen4. The caller verifies the exact prefix and always feeds
+// at least one more token before sampling, so logits need not be stored.
+bool Model::ram_point(bool restore, bool full, uint32_t expected, uint64_t budget,
+                      uint64_t available) {
+  auto &point = ram_[full];
+  if (!isQwen4_ || dspark_ || mropeActive_ || !expected || expected >= opt_.capacity ||
+      expected != (restore ? point.pos : pos_) || (restore && !full && expected > pos_))
+    return false;
+  const uint64_t n = expected, pool = n / 4;
+  const uint64_t hidden = mtpEnabled_ ? uint64_t(ck_.config().hcCount) * ck_.config().hidden * 4 : 0;
+  const uint64_t need = state_.size + hidden + (full ?
+      kv_slice_count() * n * kvElemBytes_ + qsaLayers_ * (n + pool) * 256 : 0);
+  if (restore) {
+    if (need != point.bytes.size()) return false;
+    if (full) ensure_kv(expected);
+  } else {
+    point.pos = 0;
+    if (need + ram_[!full].bytes.capacity() > budget || need > available) {
+      point = {};
+      return false;
+    }
+    try {
+      // Avoid geometric growth and holding two full buffers during resize.
+      if (point.bytes.capacity() < need) point = {};
+      point.bytes.resize(need);
+    } catch (const std::bad_alloc &) {
+      point = {};
+      return false;
+    }
+  }
+  auto *cursor = point.bytes.data();
+  auto transfer = [&](const vk::Buffer &buf, uint64_t offset, uint64_t bytes) {
+    if (!bytes) return;
+    if (restore) {
+      gpu_.upload(buf, offset, cursor, bytes);
+    } else {
+      // Use host-cached staging instead of reading write-combined mappings.
+      auto source = buf;
+      source.map = nullptr;
+      gpu_.download(source, offset, cursor, bytes);
+    }
+    cursor += bytes;
+  };
+  transfer(state_, 0, state_.size);
+  if (hidden) transfer(scratch_, off_.at("mtp_last_h"), hidden);
+  if (full) {
+    const uint64_t cap = opt_.capacity;
+    for (uint32_t i = 0; i < kv_slice_count(); ++i)
+      transfer(kv_, i * cap * kvElemBytes_, n * kvElemBytes_);
+    for (uint32_t i = 0; i < qsaLayers_; ++i) {
+      transfer(qsaRawK_, i * cap * 256, n * 256);
+      transfer(qsaPooledK_, i * (cap / 4) * 256, pool * 256);
+    }
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (restore) pleTokenRing_[i] = point.ring[i];
+    else point.ring[i] = pleTokenRing_[i];
+  }
+  if (restore) {
+    pos_ = expected;
+    lastLogits_.clear();
+    if (full) point = {};
+  } else {
+    point.pos = expected;
+  }
+  return true;
+}
+
 void Model::snapshot(uint32_t slot, bool saveKv) {
   if (slot >= snapshots_.size())
     snapshots_.resize(slot + 1);
