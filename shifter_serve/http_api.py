@@ -3,6 +3,7 @@
 import json
 import sys
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler
 
@@ -112,6 +113,17 @@ class Handler(BaseHTTPRequestHandler):
                  "max_model_len": self.model.engine.capacity}]})
         elif self.path.rstrip("/") in ("/health", ""):
             self.send_json(200, {"status": "ok"})
+        elif self.path.split("?", 1)[0].rstrip("/") == "/slots":
+            # llama.cpp-compatible slots endpoint. shifter runs one sequence at
+            # a time, so this is always a single slot.
+            # ?fail_on_no_slot=1 answers 503 while the slot is busy (a load gate).
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            if (urllib.parse.parse_qs(qs).get("fail_on_no_slot", ["0"])[0] == "1"
+                    and self.model.engine.fg_waiting > 0):
+                self.send_json(503, {"error": {"message": "no slot available",
+                                               "type": "unavailable"}})
+            else:
+                self.send_json(200, self.model.slots_payload())
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 

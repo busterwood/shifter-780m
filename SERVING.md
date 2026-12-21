@@ -153,6 +153,21 @@ Client notes:
 
 ---
 
+## llama.cpp-compatible slot status (`GET /slots`)
+
+`GET /slots` answers in llama.cpp's slot format, so llama.cpp-aware clients and load gates can poll shifter-780m like a llama-server. shifter runs a single sequence at a time, so the array always holds exactly one slot:
+
+```json
+[{"id": 0, "n_ctx": 204800, "speculative": true, "is_processing": false}]
+```
+
+- `is_processing` is live: it reflects the foreground-request counter that `/v1/chat/completions` and `/v1/responses` bracket around generation (raw `/v1/completions` requests are not counted).
+- After the first completed request, the slot also carries llama.cpp's busy-slot token fields — `n_prompt_tokens`, `n_prompt_tokens_processed`, `n_prompt_tokens_cache`, `next_token[0].n_decoded` — describing the most recently *completed* request. While a request is in flight they lag one request behind, since shifter keeps no live in-flight counters.
+- `timings` (`prompt_ms`, `decoded_ms`, `per_token_ms`) is a shifter extension: llama.cpp reports throughput via `/metrics`, not `/slots`.
+- `GET /slots?fail_on_no_slot=1` answers `503` while the slot is busy, so it can be used as a load gate.
+
+---
+
 ## OpenCode configuration
 
 For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` / `reasoning_effort` under `"body"` (not `"settings"`, which `@ai-sdk/openai-compatible` drops from the HTTP payload) and set `"compatibility": {"reasoningField": "reasoning_content"}` so prior thinking blocks are sent back on follow-up turns and hit the live KV cache. Example `~/.config/opencode/opencode.json` covering all three served models:

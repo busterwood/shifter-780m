@@ -148,6 +148,9 @@ class Model:
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+        # Counters of the most recently completed run (written at the end of
+        # run(), read by GET /slots); None until the first request completes.
+        self.last_stats = None
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -957,6 +960,48 @@ class Model:
                      "tok_s": len(out) / decode_s if len(out) else 0.0,
                      "spec_str": spec_str,
                      "compaction": comp_meta}
-            if stats_out is not None and finish is not None:
-                stats_out.update(stats)
+            if finish is not None:
+                self.last_stats = stats
+                if stats_out is not None:
+                    stats_out.update(stats)
             yield "", finish
+
+    def slots_payload(self):
+        """Build the GET /slots response body: a one-element array.
+
+        llama.cpp returns one slot object per parallel sampling slot; shifter
+        runs a single sequence at a time, so there is exactly one. The idle
+        fields are always present. The token fields follow llama.cpp's busy-slot
+        shape and describe the most recently *completed* request (self.last_stats,
+        written at the end of run()) -- while a request is in flight they lag one
+        request behind, because shifter keeps no live in-flight counters. Only
+        is_processing is live: it reads engine.fg_waiting, the foreground-request
+        counter that the chat and Responses endpoints bracket with begin/end_fg_wait
+        (so /v1/completions, which does not increment it, is not reflected).
+        `timings` is a shifter extension: llama.cpp reports throughput via
+        /metrics, not /slots.
+        """
+        e = self.engine
+        slot = {
+            "id": 0,
+            "n_ctx": e.capacity,
+            "speculative": e.spec_k > 0,
+            "is_processing": e.fg_waiting > 0,
+        }
+        stats = self.last_stats
+        if stats is not None:
+            decoded = stats["completion_tokens"]
+            decode_s = stats["decode_s"]
+            slot.update({
+                "n_prompt_tokens": stats["prompt_tokens"],
+                "n_prompt_tokens_processed": stats["prefilled"],
+                "n_prompt_tokens_cache": stats["cached_tokens"],
+                # llama.cpp nests the decoded count in a one-element array.
+                "next_token": [{"n_decoded": decoded}],
+                "timings": {
+                    "prompt_ms": round(stats["prefill_s"] * 1e3, 2),
+                    "decoded_ms": round(decode_s * 1e3, 2),
+                    "per_token_ms": round(decode_s * 1e3 / decoded, 2) if decoded else None,
+                },
+            })
+        return [slot]
