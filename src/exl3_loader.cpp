@@ -839,6 +839,13 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
         const auto &su = st.at(ep + ".suh");
         const auto &sv = st.at(ep + ".svh");
         if (e == 0) bits = uint32_t(tr.shape[2] / 16u);
+        // Ported from Keoian/shifter-windows-radeon-5500m@52dbf9c (2026-12-13):
+        // the expert kernels decode 3, 4 or 5 bits a weight, one width per
+        // tensor. A fractional rate (3.5 bpw is 56 trellis bits a tile of 16)
+        // or a mixed tensor would be read as something else: refuse it.
+        if (tr.shape[2] % 16u != 0 || uint32_t(tr.shape[2] / 16u) != bits || bits < 3u || bits > 5u)
+          throw Error("EXL3 expert " + ep + " is " + std::to_string(double(tr.shape[2]) / 16.0) +
+                      " bits a weight; this engine reads 3, 4 or 5 (one width per projection)");
         trVec.push_back({tr.data, tr.size});
         suhVec.push_back({su.data, su.size});
         svhVec.push_back({sv.data, sv.size});
