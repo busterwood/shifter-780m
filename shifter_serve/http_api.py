@@ -139,8 +139,9 @@ class Handler(BaseHTTPRequestHandler):
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             if (urllib.parse.parse_qs(qs).get("fail_on_no_slot", ["0"])[0] == "1"
                     and self.model.engine.fg_waiting > 0):
-                self.send_json(503, {"error": {"message": "no slot available",
-                                               "type": "unavailable"}})
+                self.send_json(503, {"error": {"code": 503,
+                                               "message": "no slot available",
+                                               "type": "unavailable_error"}})
             else:
                 self.send_json(200, self.model.slots_payload())
         else:

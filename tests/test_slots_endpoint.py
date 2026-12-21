@@ -178,8 +178,10 @@ class TestSlotsEndpoint(unittest.TestCase):
         busy = make_model(fg_waiting=1)
         head, payload = get("/slots?fail_on_no_slot=1", busy)
         self.assertTrue(head.startswith(b"HTTP/1.1 503"))
-        self.assertEqual(payload, {"error": {"message": "no slot available",
-                                             "type": "unavailable"}})
+        # llama.cpp's error shape: numeric code plus an *_error type.
+        self.assertEqual(payload, {"error": {"code": 503,
+                                             "message": "no slot available",
+                                             "type": "unavailable_error"}})
         # The gate only applies with the query parameter: a busy slot still answers 200.
         head, _ = get("/slots", busy)
         self.assertTrue(head.startswith(b"HTTP/1.1 200"))
