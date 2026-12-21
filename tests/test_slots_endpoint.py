@@ -178,7 +178,6 @@ class TestSlotsEndpoint(unittest.TestCase):
         busy = make_model(fg_waiting=1)
         head, payload = get("/slots?fail_on_no_slot=1", busy)
         self.assertTrue(head.startswith(b"HTTP/1.1 503"))
-        # llama.cpp's error shape: numeric code plus an *_error type.
         self.assertEqual(payload, {"error": {"code": 503,
                                              "message": "no slot available",
                                              "type": "unavailable_error"}})
@@ -188,6 +187,18 @@ class TestSlotsEndpoint(unittest.TestCase):
         # An idle slot passes the gate.
         head, _ = get("/slots?fail_on_no_slot=1", make_model())
         self.assertTrue(head.startswith(b"HTTP/1.1 200"))
+
+    def test_fail_on_no_slot_accepts_any_non_empty_value(self):
+        # llama.cpp gates on any non-empty value ("0" included) and stays open
+        # for absent or empty parameters.
+        busy = make_model(fg_waiting=1)
+        for qs in ("fail_on_no_slot=0", "fail_on_no_slot=true",
+                   "fail_on_no_slot=x"):
+            head, _ = get("/slots?" + qs, busy)
+            self.assertTrue(head.startswith(b"HTTP/1.1 503"), qs)
+        for qs in ("fail_on_no_slot=", "fail_on_no_slot"):
+            head, _ = get("/slots?" + qs, busy)
+            self.assertTrue(head.startswith(b"HTTP/1.1 200"), qs)
 
     def test_api_v1_slots_not_served(self):
         head, payload = get("/api/v1/slots", make_model())
