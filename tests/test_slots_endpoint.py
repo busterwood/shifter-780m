@@ -112,15 +112,8 @@ class TestSlotsEndpoint(unittest.TestCase):
         self.assertEqual(slot["n_prompt_tokens_cache"], 3)
         # llama.cpp nests the decoded count in a one-element array.
         self.assertEqual(slot["next_token"], [{"n_decoded": 5}])
-        self.assertEqual(slot["timings"], {"prompt_ms": 500.0, "decoded_ms": 2000.0,
-                                           "per_token_ms": 400.0})
-
-    def test_zero_completion_tokens_gives_null_per_token_ms(self):
-        model = make_model()
-        model.last_stats = {"prompt_tokens": 4, "prefilled": 4, "cached_tokens": 0,
-                            "completion_tokens": 0, "prefill_s": 0.1, "decode_s": 0.0}
-        _, payload = get("/slots", model)
-        self.assertIsNone(payload[0]["timings"]["per_token_ms"])
+        # Only llama.cpp slot fields: no timings extension.
+        self.assertNotIn("timings", slot)
 
     def test_fail_on_no_slot_gate(self):
         busy = make_model(fg_waiting=1)

@@ -1031,8 +1031,6 @@ class Model:
         is_processing is live: it reads engine.fg_waiting, the foreground-request
         counter that the chat and Responses endpoints bracket with begin/end_fg_wait
         (so /v1/completions, which does not increment it, is not reflected).
-        `timings` is a shifter extension: llama.cpp reports throughput via
-        /metrics, not /slots.
         """
         e = self.engine
         slot = {
@@ -1043,18 +1041,11 @@ class Model:
         }
         stats = self.last_stats
         if stats is not None:
-            decoded = stats["completion_tokens"]
-            decode_s = stats["decode_s"]
             slot.update({
                 "n_prompt_tokens": stats["prompt_tokens"],
                 "n_prompt_tokens_processed": stats["prefilled"],
                 "n_prompt_tokens_cache": stats["cached_tokens"],
                 # llama.cpp nests the decoded count in a one-element array.
-                "next_token": [{"n_decoded": decoded}],
-                "timings": {
-                    "prompt_ms": round(stats["prefill_s"] * 1e3, 2),
-                    "decoded_ms": round(decode_s * 1e3, 2),
-                    "per_token_ms": round(decode_s * 1e3 / decoded, 2) if decoded else None,
-                },
+                "next_token": [{"n_decoded": stats["completion_tokens"]}],
             })
         return [slot]
