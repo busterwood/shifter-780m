@@ -44,6 +44,7 @@ def make_model(fg_waiting=0, spec_k=3):
     model.engine = types.SimpleNamespace(capacity=4096, spec_k=spec_k,
                                          fg_waiting=fg_waiting)
     model.last_stats = None
+    model.live_stats = None
     return model
 
 
@@ -67,8 +68,26 @@ class ScriptedEngine:
     def generate(self, limit, sampling, **kwargs):
         yield from self.tokens
 
+    def run_ephemeral(self, prompt, max_tokens, sampling, **kwargs):
+        cb = kwargs.get("progress_cb")
+        if cb is not None:
+            cb({"done": len(prompt), "total": len(prompt), "cached_tokens": 0})
+        yield from self.tokens
+
     def rollback_to_prompt(self):
         pass
+
+
+class ProgressEngine(ScriptedEngine):
+    """prepare() fires one prefill progress event, then snapshots the live slot
+    counters at that moment (before run()'s post-prepare definitive update)."""
+
+    def prepare(self, prompt_ids, **kwargs):
+        cb = kwargs.get("progress_cb")
+        if cb is not None:
+            cb({"done": 5, "total": 10, "cached_tokens": 3})
+        self.live_seen = dict(self.model.live_stats)
+        return len(prompt_ids)
 
 
 def make_run_model(tokens, fg_serial=0):
@@ -81,6 +100,7 @@ def make_run_model(tokens, fg_serial=0):
         decode=lambda ids, **kw: "".join(chr(65 + i) for i in ids))
     model.sampling = lambda body: {}
     model.last_stats = None
+    model.live_stats = None
     return model
 
 
@@ -114,6 +134,45 @@ class TestSlotsEndpoint(unittest.TestCase):
         self.assertEqual(slot["next_token"], [{"n_decoded": 5}])
         # Only llama.cpp slot fields: no timings extension.
         self.assertNotIn("timings", slot)
+
+    def test_live_prefill_counters_while_running(self):
+        model = make_model(fg_waiting=1)
+        model.live_stats = {"prompt_tokens": 10, "prefilled": 7,
+                            "cached_tokens": 3, "decoded": 0}
+        _, payload = get("/slots", model)
+        slot = payload[0]
+        self.assertTrue(slot["is_processing"])
+        self.assertEqual(slot["n_prompt_tokens"], 10)
+        self.assertEqual(slot["n_prompt_tokens_processed"], 7)
+        self.assertEqual(slot["n_prompt_tokens_cache"], 3)
+        self.assertEqual(slot["next_token"], [{"n_decoded": 0}])
+        self.assertNotIn("timings", slot)
+
+    def test_live_decode_counters_while_running(self):
+        model = make_model(fg_waiting=1)
+        model.live_stats = {"prompt_tokens": 10, "prefilled": 10,
+                            "cached_tokens": 0, "decoded": 5}
+        _, payload = get("/slots", model)
+        slot = payload[0]
+        self.assertEqual(slot["n_prompt_tokens_processed"], 10)
+        self.assertEqual(slot["next_token"], [{"n_decoded": 5}])
+
+    def test_live_counters_win_over_last_completed(self):
+        model = make_model()
+        model.last_stats = {"prompt_tokens": 4, "prefilled": 4, "cached_tokens": 0,
+                            "completion_tokens": 2}
+        model.live_stats = {"prompt_tokens": 9, "prefilled": 9,
+                            "cached_tokens": 1, "decoded": 0}
+        _, payload = get("/slots", model)
+        self.assertEqual(payload[0]["n_prompt_tokens"], 9)
+        self.assertEqual(payload[0]["next_token"], [{"n_decoded": 0}])
+
+    def test_live_cache_unknown_omits_field(self):
+        model = make_model()
+        model.live_stats = {"prompt_tokens": 10, "prefilled": 4,
+                            "cached_tokens": None, "decoded": 0}
+        _, payload = get("/slots", model)
+        self.assertNotIn("n_prompt_tokens_cache", payload[0])
 
     def test_fail_on_no_slot_gate(self):
         busy = make_model(fg_waiting=1)
@@ -154,6 +213,7 @@ class TestLastStatsRecording(unittest.TestCase):
         self.assertEqual(stats["prompt_tokens"], 2)
         self.assertEqual(stats["prefilled"], 2)
         self.assertEqual(stats["completion_tokens"], 2)
+        self.assertIsNone(model.live_stats)
         _, payload = get("/slots", model)
         self.assertEqual(payload[0]["n_prompt_tokens"], 2)
         self.assertEqual(payload[0]["next_token"], [{"n_decoded": 2}])
@@ -167,6 +227,58 @@ class TestLastStatsRecording(unittest.TestCase):
         pieces = list(model.run([1, 2], {"max_tokens": 8}, serial=0))
         self.assertEqual(pieces, [("", None)])
         self.assertIs(model.last_stats, completed)
+        self.assertIsNone(model.live_stats)
+
+
+class TestLiveStats(unittest.TestCase):
+    def test_run_publishes_live_counters_during_decode(self):
+        model = make_run_model([1, 2, 3, 9])
+        gen = model.run([1, 2], {"max_tokens": 8})
+        next(gen)
+        self.assertEqual(model.live_stats["decoded"], 1)
+        next(gen)
+        self.assertEqual(model.live_stats["decoded"], 2)
+        _, payload = get("/slots", model)
+        self.assertEqual(payload[0]["next_token"], [{"n_decoded": 2}])
+        pieces = list(gen)
+        self.assertEqual(pieces[-1], ("", "stop"))
+        self.assertIsNone(model.live_stats)
+
+    def test_ephemeral_run_publishes_live_counters(self):
+        model = make_run_model([1, 9])
+        gen = model.run([1, 2], {"max_tokens": 8}, ephemeral=True)
+        next(gen)
+        self.assertEqual(model.live_stats["cached_tokens"], 0)
+        self.assertEqual(model.live_stats["prefilled"], 2)
+        self.assertEqual(model.live_stats["decoded"], 1)
+        list(gen)
+        self.assertIsNone(model.live_stats)
+
+    def test_prefill_progress_updates_live_counters(self):
+        model = make_run_model([1, 9])
+        engine = ProgressEngine([1, 9])
+        engine.model = model
+        model.engine = engine
+        seen = []
+        list(model.run([1, 2], {"max_tokens": 8}, on_progress=seen.append))
+        self.assertEqual(engine.live_seen["prefilled"], 5)
+        self.assertEqual(engine.live_seen["cached_tokens"], 3)
+        # the wrapper still forwards progress events to the caller (SSE heartbeats)
+        self.assertEqual(seen, [{"done": 5, "total": 10, "cached_tokens": 3}])
+        # after prepare, the definitive counts take over
+        self.assertEqual(model.last_stats["prefilled"], 2)
+        self.assertEqual(model.last_stats["cached_tokens"], 0)
+
+    def test_prepare_failure_clears_live_stats(self):
+        model = make_run_model([1, 9])
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("engine died")
+
+        model.engine.prepare = boom
+        with self.assertRaises(RuntimeError):
+            list(model.run([1, 2], {"max_tokens": 8}))
+        self.assertIsNone(model.live_stats)
 
 
 if __name__ == "__main__":
