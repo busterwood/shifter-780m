@@ -31,6 +31,11 @@ def _think_close_index(held):
     return None
 
 
+def _is_slots_request(path):
+    """True for the /slots endpoint, with or without a query string."""
+    return path.split("?", 1)[0].rstrip("/") == "/slots"
+
+
 def is_ephemeral_request(body):
     """Detect one-shot background utility prompts (e.g. OpenCode session titling)
     that should never be cached and don't need long chain-of-thought thinking."""
@@ -71,6 +76,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
+
+    def log_request(self, code='-', size='-'):
+        if _is_slots_request(self.path):
+            return  # /slots is polled often; its access log would drown real traffic
+        super().log_request(code, size)
 
     def send_json(self, code, obj):
         data = json.dumps(obj).encode()
@@ -113,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
                  "max_model_len": self.model.engine.capacity}]})
         elif self.path.rstrip("/") in ("/health", ""):
             self.send_json(200, {"status": "ok"})
-        elif self.path.split("?", 1)[0].rstrip("/") == "/slots":
+        elif _is_slots_request(self.path):
             # llama.cpp-compatible slots endpoint. shifter runs one sequence at
             # a time, so this is always a single slot.
             # ?fail_on_no_slot=1 answers 503 while the slot is busy (a load gate).

@@ -17,15 +17,18 @@ from shifter_serve.generation import Model  # noqa: E402
 from shifter_serve.http_api import Handler  # noqa: E402
 
 
-def get(path, model):
-    """Issue a GET against Handler; return (status head, parsed JSON body)."""
+def get(path, model, log=None):
+    """Issue a GET against Handler; return (status head, parsed JSON body).
+
+    log, when given, collects the (fmt, args) of every log_message call.
+    """
     handler = Handler.__new__(Handler)
     handler.path = path
     handler.requestline = "GET %s HTTP/1.1" % path
     handler.request_version = "HTTP/1.1"
     handler.command = "GET"
     handler.client_address = ("127.0.0.1", 51000)
-    handler.log_message = lambda *a: None
+    handler.log_message = (lambda *a: log.append(a)) if log is not None else (lambda *a: None)
     handler.headers = {}
     handler.rfile = io.BytesIO(b"")
     handler.wfile = io.BytesIO()
@@ -136,6 +139,16 @@ class TestSlotsEndpoint(unittest.TestCase):
         head, payload = get("/api/v1/slots", make_model())
         self.assertTrue(head.startswith(b"HTTP/1.1 404"))
         self.assertEqual(payload, {"error": {"message": "not found"}})
+
+    def test_slots_requests_are_not_logged(self):
+        log = []
+        get("/slots", make_model(), log=log)
+        get("/slots?fail_on_no_slot=1", make_model(fg_waiting=1), log=log)
+        self.assertEqual(log, [])
+        # Other endpoints keep their access log.
+        get("/health", make_model(), log=log)
+        self.assertEqual(len(log), 1)
+        self.assertIn("/health", log[0][1])
 
 
 class TestLastStatsRecording(unittest.TestCase):
