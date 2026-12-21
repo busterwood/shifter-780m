@@ -9,7 +9,6 @@ Modeled on llama.cpp's ``server_chat_convert_responses_to_chatcmpl`` and
 ``to_json_oaicompat_resp`` / ``to_json_oaicompat_resp_stream``.
 """
 
-import json
 import time
 import uuid
 

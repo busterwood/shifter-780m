@@ -515,8 +515,44 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
     vkCmdFillBuffer(cmd_, b.buffer, uint64_t(s) * sliceStride + oldOff, perSlice, 0);
   submit_wait();
   b.sparseSlabs.push_back(slab);
+  b.sparseRanges.emplace_back(oldOff, newOff);
   b.sparseCommitted += slabBytes;
   allocated_ += slabBytes;
+}
+
+uint64_t Gpu::unbind_sparse_tail(Buffer &b, uint32_t nSlices, uint64_t sliceStride, uint64_t keepOff) {
+  if (!b.sparse)
+    return 0;
+  while (!b.sparseRanges.empty() && b.sparseRanges.back().first >= keepOff) {
+    const auto [oldOff, newOff] = b.sparseRanges.back();
+    const uint64_t perSlice = newOff - oldOff;
+    std::vector<VkSparseMemoryBind> binds(nSlices);
+    for (uint32_t s = 0; s < nSlices; ++s) {
+      binds[s].resourceOffset = uint64_t(s) * sliceStride + oldOff;
+      binds[s].size = perSlice;
+      binds[s].memory = VK_NULL_HANDLE;  // unbind: the range becomes non-resident
+      binds[s].memoryOffset = 0;
+      binds[s].flags = 0;
+    }
+    VkSparseBufferMemoryBindInfo bbi{};
+    bbi.buffer = b.buffer;
+    bbi.bindCount = nSlices;
+    bbi.pBinds = binds.data();
+    VkBindSparseInfo bsi{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    bsi.bufferBindCount = 1;
+    bsi.pBufferBinds = &bbi;
+    check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle");  // no work may still use the pages
+    check(vkResetFences(device_, 1, &fence_), "vkResetFences");
+    check(vkQueueBindSparse(queue_, 1, &bsi, fence_), "vkQueueBindSparse");
+    check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    vkFreeMemory(device_, b.sparseSlabs.back(), nullptr);
+    const uint64_t slabBytes = uint64_t(nSlices) * perSlice;
+    b.sparseCommitted -= slabBytes;
+    allocated_ -= slabBytes;
+    b.sparseSlabs.pop_back();
+    b.sparseRanges.pop_back();
+  }
+  return b.sparseRanges.empty() ? 0 : b.sparseRanges.back().second;
 }
 
 void Gpu::free(Buffer &b) {

@@ -43,6 +43,7 @@ from .prompt import (
     normalize_messages,
     smart_resize_image,
 )
+from .tool_grammar import TOOL_XML_RE, token_byte_table, tool_grammar_tools
 
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
@@ -59,7 +60,15 @@ THINK_CLOSE_TAG = "</think" + ">"
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
 
 
+# Sampling defaults for requests that omit them (--temperature / --top-p / --top-k).
+DEFAULT_SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+# Completion tokens when a request gives no max_tokens (--max-tokens); 0 = to the end of the context.
+DEFAULT_MAX_TOKENS = 0
+
+
 class Model:
+    tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+
     def __init__(self, args):
         g = None
         if os.path.isdir(args.model):
@@ -143,11 +152,13 @@ class Model:
         self._compaction_lock = threading.Lock()
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
-                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
+                             kv_budget=getattr(args, "kv_budget", 0),
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+        self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
         # Counters of the most recently completed run (written at the end of
         # run(), read by GET /slots); None until the first request completes.
         self.last_stats = None
@@ -164,6 +175,42 @@ class Model:
             self._bg_thread.start()
         if g is not None:
             del g
+
+    def _init_tool_grammar(self, template_src, enabled):
+        """Token ids of the tool-call grammar for this model, or None (then calls are parsed as written).
+
+        Needs a template that writes Qwen XML calls, a single-token `<tool_call>`, a byte-level BPE
+        tokenizer and an engine with caps.tool_grammar; sends the engine the token table."""
+        if not enabled or not TOOL_XML_RE.search(template_src) or not self.engine.caps.get("tool_grammar"):
+            return None
+
+        def one(text):
+            ids = self.tok.encode(text, add_special_tokens=False).ids
+            return ids[0] if len(ids) == 1 and self.tok.decode(ids, skip_special_tokens=False) == text else None
+        base = {"trigger": one("<tool_call>"), "think_open": one("<think>"), "think_close": one("</think>")}
+        table = token_byte_table(json.loads(self.tok.to_str()), self.engine.vocab)
+        if base["trigger"] is None or table is None:
+            return None
+        token_bytes, added = table
+        # No control token may appear inside a call: the added tokens, whatever their `special` flag
+        # (GGUF vocabularies may mark them user-defined), and the stop and grammar tokens themselves.
+        special = set(added) | {t for t in base.values() if t is not None}
+        special |= {t for t in self.eos if 0 <= t < len(token_bytes)}
+        self.engine.set_token_table(token_bytes, sorted(special))
+        return base
+
+    def tool_grammar(self, body, prompt_ids):
+        """The worker grammar for a request: its tools and whether the prompt leaves a thinking block open."""
+        base = self.tool_grammar_base
+        if base is None or not body.get("tools") or body.get("tool_choice") == "none" or not self.engine.grammar_ok():
+            return None
+        tools = tool_grammar_tools(body.get("tools"))
+        if tools is None:
+            return None
+        # The prompt leaves a thinking block open when its last think tag is an opening one.
+        marks = (base["think_open"], base["think_close"])
+        last = next((t for t in reversed(prompt_ids) if t in marks), None)
+        return dict(base, in_think=last is not None and last == base["think_open"], tools=tools)
 
     def template_kwargs(self, body, ephemeral=False):
         def as_bool(v, name):
@@ -629,7 +676,9 @@ class Model:
                         self._drop_stale_bg_candidate("worker generation changed")
                         continue
                     if e.live_owner == "active" and e.fg_saved_tokens != e.tokens and len(e.tokens) > 0:
-                        e.call(op="snapshot", slot=FG_SAVE_SLOT, kv=True)
+                        if not e.call(op="snapshot", slot=FG_SAVE_SLOT, kv=True).get("ok"):
+                            self._drop_stale_bg_candidate("out of GPU memory")
+                            break
                         e.fg_saved_tokens = list(e.tokens)
 
                     toks = cand["tokens"]
@@ -700,8 +749,10 @@ class Model:
                             f"bg_compact: promoted candidate@{len(toks)} "
                             f"(turns={len(cand['target_turn_hashes'])}, bg_fed={cand['bg_tokens_fed']})\n"
                         )
+                    elif not e.call(op="snapshot", slot=CAND_SLOT, kv=True).get("ok"):
+                        e.ensure_active_live()
+                        self._drop_stale_bg_candidate("out of GPU memory")
                     else:
-                        e.call(op="snapshot", slot=CAND_SLOT, kv=True)
                         sys.stderr.write(
                             f"bg_compact: paused candidate@{cand['pos']}/{len(toks)} "
                             f"(fg_wait={fg_wait}, rev={cur_rev}/{cand['revision']})\n"
@@ -729,15 +780,15 @@ class Model:
             v = body.get(key)
             return default if v is None else cast(v)
 
-        top_k = num("top_k", 20, int)
+        top_k = num("top_k", DEFAULT_SAMPLING["top_k"], int)
         if top_k < 0:
             raise ValueError("top_k must be >= 0")
         rep = num("repetition_penalty", 1.0)
         if not (rep > 0.0):
             raise ValueError("repetition_penalty must be > 0")
         s = {
-            "temperature": num("temperature", 0.6),
-            "top_p": num("top_p", 0.95),
+            "temperature": num("temperature", DEFAULT_SAMPLING["temperature"]),
+            "top_p": num("top_p", DEFAULT_SAMPLING["top_p"]),
             "top_k": top_k,
             "min_p": num("min_p", 0.0),
             "presence_penalty": num("presence_penalty", 0.0),
@@ -836,7 +887,7 @@ class Model:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
         # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
-        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.engine.capacity)
+        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS or self.engine.capacity)
         stops = body.get("stop") or []
         if isinstance(stops, str):
             stops = [stops]
@@ -866,7 +917,8 @@ class Model:
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
                                  reasoning_budget=force_token if budget is not None else None,
                                  budget_active=(lambda: budget["active"]) if budget is not None else None,
-                                 budget_left=(lambda: budget["left"]) if budget is not None else None)
+                                 budget_left=(lambda: budget["left"]) if budget is not None else None,
+                                 grammar=self.tool_grammar(body, prompt_ids))
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
@@ -959,6 +1011,7 @@ class Model:
                      "decode_s": decode_s,
                      "tok_s": len(out) / decode_s if len(out) else 0.0,
                      "spec_str": spec_str,
+                     "spec_rounds": rounds, "spec_accepted": acc, "spec_drafted": dr,
                      "compaction": comp_meta}
             if finish is not None:
                 self.last_stats = stats

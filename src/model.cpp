@@ -55,6 +55,13 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     : ck_(gguf), modelPath_(gguf), opt_(o), gpu_(o.verbose) {
   if (opt_.chunk > opt_.capacity)
     opt_.chunk = opt_.capacity;
+  // Standalone MTP override file (e.g. mtp4.safetensors): load/replace the MTP
+  // weights before anything reads ck_.has_mtp() / uploads weights.
+  if (!opt_.mtpFile.empty())
+    ck_.load_mtp_file(opt_.mtpFile);
+  // Routed experts from a llama.cpp GGUF (prototype): ENGINE_GGUF_EXPERTS=/path/model-00001-of-0000N.gguf
+  if (const char *gx = std::getenv("ENGINE_GGUF_EXPERTS"); gx && *gx && !ck_.gguf_only())
+    ck_.load_gguf_experts(gx);
   const auto &c = ck_.config();
   isInkling_ = (c.modelType == "inkling2_loop_text");
   isQwen4_ = (c.modelType == "qwen4_moe_text");
@@ -518,6 +525,33 @@ void Model::ensure_kv(uint32_t needPositions) {
   gpu_.bind_sparse_slices(kv_, kv_slice_count(), sliceStride,
                           uint64_t(kvCommitted_) * kvElemBytes_, uint64_t(target) * kvElemBytes_, "kv slab");
   kvCommitted_ = target;
+}
+
+uint32_t Model::trim_kv(uint32_t keepPositions) {
+  if (dspark_ || !kv_.sparse)
+    return kvCommitted_;
+  const uint32_t keep = std::max(keepPositions, pos_);
+  {
+    const uint32_t S = kvSlabTokens_;
+    const uint64_t keepOff = uint64_t((keep + S - 1) / S) * S * kvElemBytes_;
+    const uint64_t left = gpu_.unbind_sparse_tail(kv_, kv_slice_count(), uint64_t(opt_.capacity) * kvElemBytes_, keepOff);
+    kvCommitted_ = uint32_t(left / kvElemBytes_);
+  }
+  if (isQwen4_ && qsaRawK_.sparse) {
+    constexpr uint32_t S = 1024;
+    const uint32_t keepQ = ((keep + S - 1) / S) * S;
+    const uint64_t leftRaw = gpu_.unbind_sparse_tail(qsaRawK_, qsaLayers_, uint64_t(opt_.capacity) * 256u, uint64_t(keepQ) * 256u);
+    gpu_.unbind_sparse_tail(qsaPooledK_, qsaLayers_, uint64_t(opt_.capacity / 4u) * 256u, uint64_t(keepQ / 4u) * 256u);
+    qsaCommitted_ = uint32_t(leftRaw / 256u);
+  }
+  return kvCommitted_;
+}
+
+uint64_t Model::kv_bytes_per_position() const {
+  uint64_t b = uint64_t(kv_slice_count()) * kvElemBytes_;
+  if (isQwen4_)
+    b += uint64_t(qsaLayers_) * (256u + 64u);
+  return b;
 }
 
 void Model::reset() {

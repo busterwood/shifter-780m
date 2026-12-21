@@ -11,6 +11,7 @@ Reference guide for `serve.py` (OpenAI-compatible HTTP server) and `build/engine
 | Model checkpoint | Default `--name` | Drafter defaults | Companion files auto-detected next to `--model` |
 |---|---|---|---|
 | **Qwen4-35B-A3B (`EXL3`)** ([`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3)) | directory basename *(e.g. `qwen4-exl3-4.17bpw`)* | `--spec-k 3 --mtp-vocab 65536` | `tokenizer.json` + `chat_template.jinja` inside dir; engram & `mmproj-F16.gguf` in dir or `../qwen4/` |
+| **Qwen4-35B-A3B (llama.cpp GGUF)** ([`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), see [`docs/gguf.md`](docs/gguf.md)) | `qwen4-35b-a3b-shi4` | `--spec-k 3 --mtp-vocab 65536` | second shard as `--engram`; `mmproj-F16.gguf` (`--mmproj`) |
 | **Qwen4-35B-A3B (`SHI4`)** ([`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)) | `qwen4-35b-a3b-shi4` | `--spec-k 3 --mtp-vocab 65536` | `Qwen4-35B-A3B-engram-Q8_0.gguf_file` (`--engram`), `mmproj-F16.gguf` (`--mmproj`, disable with `--mmproj none`) |
 | **Inkling-2-Mini** ([`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)) | `inkling-2-mini` | `--spec-k 7 --mtp-vocab 0` (when `--draft` is passed) | Pass `--draft models/inkling2/Inkling-2-Mini-DSpark.gguf` |
 | **Qwen3.6-35B-A3B** ([`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)) | `qwen3.6-35b-a3b-sq4` | `--spec-k 3 --mtp-vocab 65536` | — |
@@ -35,8 +36,14 @@ Key `serve.py` flags:
 - `--no-thinking` (default thinking off when requests omit `enable_thinking` / `reasoning_effort`)
 - `--reasoning-budget N` (Qwen4 reasoning token budget, default `-1` for unlimited)
 - `--no-preserve-thinking` (strip `<think>` blocks from earlier assistant turns instead of keeping them for KV prefix cache reuse)
+- `--no-tool-grammar` (do not constrain tool calls to the chat template's form; see [Tool calls](#tool-calls))
 - `--preempt` (a newer chat request stops the one in flight instead of queueing behind it; for a single interactive user whose client does not close abandoned streams)
 - `--preempt-chunk N` (tokens per feed call while `--preempt` is on, default 4096. Trade-off: cancel wait ≈ N ÷ prefill speed (4096 ≈ 7 s at ~650 tok/s), while each extra feed call costs ~5–10% prefill throughput on iGPUs; prefer a larger N like 8192 when long prefills are much more common than cancels)
+- `--session-slots N`, `--session-max-tokens N` (park up to N conversations on the GPU so clients alternating between chats do not prefill them again)
+- `--kv-budget N` (context positions whose KV may be held at once: the live conversation plus parked conversations and pinned prefixes; parked ones are dropped oldest first to stay within it; default `0` = `--capacity`). The KV lives in pinned GTT memory, so running out of RAM kills the engine instead of swapping: before the KV grows the server also checks `MemAvailable` and drops parked conversations, then pinned prefixes, and after a shorter conversation it gives unused KV pages back (`trim_kv`). Useful on 24 GB machines.
+- `--temperature`, `--top-p`, `--top-k` (defaults for requests that omit them: `0.6`, `0.95`, `20`), `--max-tokens N` (reply limit for requests without `max_tokens`, like llama-server `-n`; default `0` = to the end of the context)
+- `--mtp-file PATH` (standalone MTP safetensors that replaces the checkpoint's MTP module)
+- `/chat/completions`, `/completions` and `/models` are also served without the `/v1` prefix, for clients that call the base URL the way llama-server allows.
 
 Only one request runs at a time; ephemeral background utility prompts (such as title generation) run without clobbering the live KV cache. If a client disconnects mid-stream, the engine rewinds to the end of the prompt, so the abandoned partial answer never poisons the prefix cache; an edited resend of the last message reuses a checkpoint taken just before it. With `--preempt`, a newer chat request also **preempts** the one in flight: the stale generation stops within one decode round (or one 4096-token prefill chunk), the engine rewinds to the longest consistent snapshot, and the stopped request gets a `request_superseded` error (HTTP 409, or an SSE error event once streaming). Use it for a single interactive user whose client does not close abandoned streams; leave it off when several clients share the server, since without it requests queue as before.
 
@@ -69,6 +76,51 @@ Finite budgets only support the first Qwen4 prompt-opened block and the canonica
 Speculative decoding stays on under a budget when stops do not disable it. While the thinking block is open, each speculative round is capped at the remaining budget minus one token, because a round can leave one sampled token pending and a token can't be forced while one is; the last budget token is decoded plain (`next`) and the close is then forced. Once the close token is committed, rounds are uncapped for the answer. The close consumes a completion token, so leave enough `max_completion_tokens` for the close and an answer. EOS, a user stop, or capacity can end generation first, and an answer is not guaranteed.
 
 `serve.py` checks a `caps` handshake with the engine at startup, so rebuild `build/engine` with `make -j$(nproc)` after pulling; a stale binary makes the server refuse to start.
+
+## Tool calls
+
+Tool calls are written in the chat template's Qwen XML form and parsed back into OpenAI `tool_calls`:
+
+```text
+<tool_call>
+<function=read_file>
+<parameter=path>
+src/serve.cpp
+</parameter>
+</function>
+</tool_call>
+```
+
+A call the parser cannot read reaches the client as plain text and an agent loop usually stops there. Qwen4-35B-A3B
+does write such calls now and then, nearly always right after `<tool_call>` (`<tool_call>read_file>`,
+`<tool_call>read_file path="...">`). So when a request has `tools` and the template writes this form, the engine
+**constrains every tool call**, as llama.cpp's lazy grammars do. Outside a call and inside a thinking block decoding
+is untouched. Once `<tool_call>` is sampled, only the canonical form is allowed:
+
+- the function name is one of the request's `tools`;
+- parameter names come from that tool's schema `properties`, each at most once (any name when the schema has no
+  `properties` or sets `additionalProperties: true`; none with `additionalProperties: false` and no `properties`);
+- `</function>` comes only after every `required` parameter (`required` counts only with declared `properties`);
+- values are free text up to `</parameter>`;
+- no special token, so neither a stop token nor a second `<tool_call>` cuts a call short.
+
+The mask applies to drafted and verified tokens too, so speculative decoding stays lossless with respect to the
+constrained distribution. `tool_choice: "none"` turns it off for a request, `--no-tool-grammar` for the server.
+
+Measured on Qwen4-35B-A3B EXL3 4.17bpw and a Radeon 780M (only this model has been tested; the same template form
+on another model gets the grammar too):
+
+- 100 streamed agent turns of ~8K tokens at temperature 0.6: calls the parser could not read went from 3/100 to
+  0/100 (4/100 to 0/100 in an earlier run); the median turn took 12.3 s with and without the grammar.
+- Where the model writes valid calls anyway nothing changes: with a fixed `seed`, replies in four tool scenarios
+  (thinking on, two calls in one reply, a tool without parameters, an integer argument; 5 seeds each) were
+  byte-identical with and without the grammar. Prefill (~780 tok/s at 4K and 8K) and decode (~33 tok/s) speeds
+  without `tools` are the same.
+
+The engine matches calls on token bytes: `serve.py` sends the tokenizer's byte-level BPE table once per worker
+(`caps.tool_grammar`). Tokenizers of another kind, templates with another call form, tools with names the form cannot
+carry, a table the worker refuses, or an older engine binary fall back to unconstrained decoding. `make test-grammar`
+runs the grammar's and the masked sampler's unit tests on the CPU.
 
 ---
 
@@ -133,6 +185,83 @@ Client notes:
 - **Backwards-compatible:** Standard OpenAI clients ignore `prefill` and treat `delta: {}` + `finish_reason: null` as a no-op heartbeat (which also prevents client TTFT timeouts on large prompts).
 - **Completion signal:** If a request's prefill lasts long enough (`>= 0.5 s`) to emit progress chunks, one final chunk with `done == total`, `percent == 100.0`, and `eta_s == 0.0` is emitted before token generation begins. Short/fully-cached prompts under `0.5 s` emit no extra chunks.
 - **Opt-out:** Set `"prefill_progress": false` or `"stream_options": {"include_prefill": false}` in the request JSON to suppress `prefill` chunks.
+
+---
+
+## Responses API (OpenAI `/v1/responses`)
+
+`POST /v1/responses` (and the un-prefixed `POST /responses`) speaks the OpenAI **Responses API**. `serve.py` converts the request into the same chat-completions body handled by `/v1/chat/completions`, runs the shared generation pipeline, and formats the result as a Responses object or its SSE event stream.
+
+### Request
+
+- `input` (required): a string (→ a user message) or an array of **input items**.
+- `instructions`: a string → a leading `system` message.
+- `tools`: array of `{"type": "function", "function": {...}}`. Non-function tools are skipped; each function tool gets `"strict": true` added.
+- `max_output_tokens`: mapped to chat `max_tokens`.
+- `reasoning.effort`: mapped to `reasoning_effort`.
+- `text.format`: `json_schema` → `response_format` (`json_schema` with the schema's `type` removed), `json_object`/`text` → `response_format` as-is.
+- `extra_params`: merged into the chat body (e.g. `seed`, `min_p`).
+- `previous_response_id`: **not supported** — rejected with `400`.
+
+Input items:
+
+| Item | Fields | Becomes |
+|---|---|---|
+| `input_message` | `role` (`user`/`system`/`developer`), `content`: `[{"type": "input_text", "text": ...}, {"type": "input_image", "image_url": ...}]` | a `user`/`system`/`developer` message |
+| `message` | `role: "assistant"`, `type: "message"`, `content` (string, or an array of `{"type": "output_text"/"input_text", "text": ...}` / `{"type": "refusal", "refusal": ...}`) | an assistant message (merged into the preceding assistant turn when one is present) |
+| `function_call` | `type: "function_call"`, `name`, `arguments`, `call_id` | an assistant tool call |
+| `function_call_output` | `type: "function_call_output"`, `call_id`, `output` (`string`, or `input_text`/`input_image` parts) | a `tool`-role message |
+| `reasoning` | `type: "reasoning"`, `summary`, `content: [{"text": ...}]` | `reasoning_content` on the preceding assistant turn |
+
+`input_file` items are rejected.
+
+### Non-streaming response
+
+`200` with a `response` object:
+
+```json
+{
+  "id": "resp_0123456789abcdef0123456789abcdef",
+  "object": "response",
+  "status": "completed",
+  "created_at": 1733338000,
+  "completed_at": 1733338001,
+  "model": "qwen4-35b-a3b-shi4",
+  "incomplete_details": null,
+  "output": [
+    {"id": "rs_…", "type": "reasoning", "summary": [],
+     "content": [{"type": "reasoning_text", "text": "..."}], "encrypted_content": "", "status": "completed"},
+    {"id": "msg_…", "type": "message", "role": "assistant", "status": "completed",
+     "content": [{"type": "output_text", "annotations": [], "logprobs": [], "text": "..."}]}
+  ],
+  "usage": {"input_tokens": 42, "output_tokens": 17, "total_tokens": 59,
+            "input_tokens_details": {"cached_tokens": 0}}
+}
+```
+
+- Item ids: reasoning `rs_`, message `msg_`, function call `fc_`; a function call's `call_id` is `call_…`.
+- `status`: `completed`, or `incomplete` with `incomplete_details: {"reason": "max_output_tokens"}` when `max_output_tokens` cut the reply short.
+- `usage`: `input_tokens`, `output_tokens`, `total_tokens`, `input_tokens_details.cached_tokens`, and `output_tokens_details.reasoning_tokens` when reasoning was produced.
+
+### Streaming
+
+`"stream": true` emits an SSE stream of named events (`event: <type>` + `data: <json>`), one frame per event, with no `[DONE]` sentinel — the stream ends with a terminating zero-length chunk, like the chat stream:
+
+```
+event: response.created
+data: {"type": "response.created", "response": {"id": "resp_…", "object": "response", "status": "in_progress"}}
+
+event: response.output_item.added
+data: {"type": "response.output_item.added", "output_index": 0, "item": {…}}
+```
+
+Event order (skipped events omitted): `response.created` → `response.in_progress`; per reasoning block `response.output_item.added` → `response.reasoning_text.delta` ×N → `response.output_item.done`; per message `response.output_item.added` → `response.content_part.added` → `response.output_text.delta` ×N → `response.output_text.done` → `response.content_part.done` → `response.output_item.done`; per tool call `response.output_item.added` → `response.function_call_arguments.done` (unless the call is itself incomplete) → `response.output_item.done`. The terminal event is `response.completed` (or `response.incomplete` when truncated), carrying the full `output` and `usage`.
+
+### Behavior notes
+
+- **Shared pipeline:** thinking (`enable_thinking`/`reasoning_effort`), tool calls, image input, speculative decoding, and background compaction behave exactly as on `/v1/chat/completions`. (Responses streaming does not emit the chat `prefill` progress heartbeats.)
+- **Validation before streaming:** a missing `input`, an unrecognized input item, or a `previous_response_id` returns a clean JSON `400` before any stream bytes are written.
+- **Truncation:** `max_output_tokens` that ends generation first yields `status: incomplete` / `incomplete_details.reason: max_output_tokens`, matching the Responses contract.
 
 ---
 

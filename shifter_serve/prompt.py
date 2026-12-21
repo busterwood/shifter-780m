@@ -154,10 +154,13 @@ def _load_tokenizer(g, model_path):
     specials = []
     for idx, tok in enumerate(tokens):
         tt = ttypes[idx] if idx < len(ttypes) else 1
+        if tt == 5:  # UNUSED padding rows ([PADnnn]) are not part of the tokenizer
+            continue
+        # Control / user-defined tokens keep their own ids: they must be in the BPE vocab, or
+        # add_special_tokens would append them under new ids after the vocabulary.
+        vocab[tok] = idx
         if tt in (3, 4):
             specials.append(AddedToken(tok, special=(tt == 3), normalized=False))
-        else:
-            vocab[tok] = idx
     pair_merges = [tuple(m.split(" ", 1)) for m in merges if " " in m]
     pre = g.meta.get("tokenizer.ggml.pre")
     if isinstance(pre, bytes):

@@ -66,6 +66,15 @@ def is_ephemeral_request(body):
     )
 
 
+def api_path(path):
+    """Request path without trailing slash; also accepts /chat/completions etc. without /v1
+    (some agent clients call the base URL without /v1, as llama-server allows)."""
+    p = path.split("?", 1)[0].rstrip("/")
+    if p in ("/models", "/chat/completions", "/completions"):
+        p = "/v1" + p
+    return p
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     model: Model = None
@@ -115,13 +124,13 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("chat: error after the response was already sent\n")
 
     def do_GET(self):
-        if self.path.rstrip("/") == "/v1/models":
+        if api_path(self.path) == "/v1/models":
             # max_model_len (as vLLM gives it): the longest conversation the
             # server takes, its --capacity, so a client can size its own limit.
             self.send_json(200, {"object": "list", "data": [
                 {"id": self.model.name, "object": "model", "owned_by": "local",
                  "max_model_len": self.model.engine.capacity}]})
-        elif self.path.rstrip("/") in ("/health", ""):
+        elif api_path(self.path) in ("/health", ""):
             self.send_json(200, {"status": "ok"})
         elif _is_slots_request(self.path):
             # llama.cpp-compatible slots endpoint. shifter runs one sequence at
@@ -145,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
-            path = self.path.rstrip("/")
+            path = api_path(self.path)
             if path == "/v1/chat/completions":
                 self.chat(body)
             elif path == "/v1/completions":
@@ -241,6 +250,35 @@ class Handler(BaseHTTPRequestHandler):
         if stats.get("compaction") is not None:
             usage["shifter_compaction"] = stats["compaction"]
         return usage
+
+    def _build_timings(self, stats):
+        """llama.cpp-compatible timings object (tools/server/server-common.cpp,
+        server_slot_stats::to_json), attached top-level as "timings" in streaming
+        and non-streaming responses. prompt_n/prompt_ms cover only the tokens that
+        were not served from cache (the cached count goes in cache_n); rates use
+        predicted_n - 1 decode steps because the first token is free: the engine
+        samples it from the logits left over by prefill, exactly like llama.cpp."""
+        prompt_n = stats.get("prefilled", 0)
+        prompt_ms = (stats.get("prefill_s") or 0.0) * 1e3
+        pred_n = stats.get("completion_tokens", 0)
+        pred_ms = (stats.get("decode_s") or 0.0) * 1e3
+        steps = pred_n - 1 if pred_n > 0 else 0
+        t = {
+            "cache_n": stats.get("cached_tokens", 0),
+            "prompt_n": prompt_n,
+            "prompt_ms": round(prompt_ms, 3),
+            "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else 0.0,
+            "prompt_per_second": round(1e3 / prompt_ms * prompt_n, 2) if prompt_ms > 0 else 0.0,
+            "predicted_n": pred_n,
+            "predicted_ms": round(pred_ms, 3),
+            "predicted_per_token_ms": round(pred_ms / steps, 3) if steps > 0 else 0.0,
+            "predicted_per_second": round(1e3 / pred_ms * steps, 2) if pred_ms > 0 and steps > 0 else 0.0,
+        }
+        drafted = stats.get("spec_drafted", 0)
+        if drafted > 0:
+            t["draft_n"] = drafted
+            t["draft_n_accepted"] = stats.get("spec_accepted", 0)
+        return t
 
     def chat(self, body):
         m = self.model
@@ -441,12 +479,14 @@ class Handler(BaseHTTPRequestHandler):
                                 on_progress=on_progress)
         reasoning, content, calls = result["reasoning"], result["content"], result["calls"]
         finish, usage = result["finish"], result["usage"]
+        timings = self._build_timings(result["stats"])
 
         if stream:
             if calls:
                 self.sse(dict(base, choices=[{"index": 0, "delta": {"tool_calls": [
                     dict(c, index=i) for i, c in enumerate(calls)]}, "finish_reason": None}]))
-            self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}], usage=usage))
+            self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}],
+                          usage=usage, timings=timings))
             self.end_stream()
             if not ephemeral:
                 msg = {"role": "assistant", "content": content}
@@ -462,7 +502,8 @@ class Handler(BaseHTTPRequestHandler):
         if calls:
             msg["tool_calls"] = calls
         self.send_json(200, {"id": cid, "object": "chat.completion", "created": created, "model": m.name,
-                             "choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": usage})
+                             "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                             "usage": usage, "timings": timings})
         if not ephemeral:
             m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
 
@@ -532,4 +573,5 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",
                              "created": int(time.time()), "model": m.name,
                              "choices": [{"index": 0, "text": text, "finish_reason": finish}],
-                             "usage": {"prompt_tokens": len(ids), "completion_tokens": stats["completion_tokens"]}})
+                             "usage": {"prompt_tokens": len(ids), "completion_tokens": stats["completion_tokens"]},
+                             "timings": self._build_timings(stats)})

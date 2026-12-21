@@ -1,5 +1,6 @@
 """Worker-process engine, its cache identity and the worker protocol."""
 
+import base64
 import hashlib
 import json
 import os
@@ -29,7 +30,10 @@ PROMPT_SAVE_SLOT = PIN_SLOTS + 6  # state-only rewind point at end-of-prompt (ab
 # +6/+7 here can never collide for any --session-slots N.
 SESSION_BASE_SLOT = PIN_SLOTS + 8  # --session-slots: (KV, split-state) slot pairs of parked conversations
 SESSION_MIN_TOKENS = 2048  # shorter conversations are cheap to prefill again
-SESSION_MIN_FREE_MIB = 1024  # do not park a conversation when host memory is this low
+SESSION_MIN_FREE_MIB = 256  # emergency floor only: the KV budget (--kv-budget) is what limits parking
+KV_GROW_MARGIN_MIB = 256  # headroom kept free when KV grows, on top of SESSION_MIN_FREE_MIB
+KV_SLAB_POSITIONS = 4096  # KV memory is bound in slabs: growth is rounded up to one more slab
+_mem_available = None  # test hook: replaces _mem_available_mib when set
 FEED_CHUNK = 4096          # max tokens per engine feed call, so long prefills stay preemptible
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
 
@@ -43,6 +47,8 @@ class Preempted(Exception):
 
 
 def _mem_available_mib():
+    if _mem_available is not None:
+        return _mem_available()
     try:
         with open("/proc/meminfo", "r") as f:
             for line in f:
@@ -90,6 +96,10 @@ class WorkerFailure(RuntimeError):
     """The worker died, its pipes broke, or it reported an unsafe error."""
 
 
+class GpuOutOfMemory(RuntimeError):
+    """The worker could not allocate GPU memory; what happens next depends on the op."""
+
+
 # Worker error replies verified to reject a request before it changes any worker
 # state (see src/serve.cpp); every other error retires the worker.
 WORKER_INPUT_ERRORS = (
@@ -98,6 +108,7 @@ WORKER_INPUT_ERRORS = (
     "next_spec before any feed",
     "unknown op ",
     "[json.exception.parse_error",
+    "token table: ",
 )
 
 
@@ -113,9 +124,9 @@ def _is_worker_input_error(message):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS,
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK):
+                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
@@ -127,6 +138,8 @@ class Engine:
             cmd += ["--mmproj", mmproj]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
+            if mtp_file:
+                cmd += ["--mtp-file", mtp_file]
         self.cmd = cmd  # a replacement worker reuses the exact original argv
         self.p = None
         self.generation = 0  # advances on every worker retirement
@@ -162,9 +175,18 @@ class Engine:
         self.session_slots = max(0, int(session_slots))
         self.session_max_tokens = int(session_max_tokens)
         self.sessions = {}    # slot pair -> {"tokens", "split", "last_used"}: conversations parked on the GPU
+        # Context positions that may hold KV memory at once: the live conversation plus every parked
+        # conversation and pinned prefix (each keeps its own KV copy). 0 = the capacity.
+        self.kv_budget_arg = int(kv_budget)
+        self.kv_budget = 0
+        self.kv_pos_bytes = 0
+        self._kv_committed = 0
+        self.can_trim = False
         self.stall_timeout = float(stall_timeout)
         self._busy_since = None  # monotonic time of the last worker output while a reply is awaited
         self.kv_row_bytes = 512
+        self.caps = {}
+        self.token_table = None  # {"bytes_b64", "special"}: resent to every replacement worker
         self._spawn()
         if self.kv_row_bytes != 512:
             # A snapshot only loads into an engine with the KV format that wrote it (ENGINE_KV_Q8).
@@ -186,6 +208,13 @@ class Engine:
             hello = self.read()
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
+            self.kv_pos_bytes = int(hello.get("kv_pos_bytes", 0))
+            self.can_trim = self.kv_pos_bytes > 0
+            self.kv_budget = self.kv_budget_arg if self.kv_budget_arg > 0 else self.capacity
+            # Optional protocol features: a stale binary only loses what needs them.
+            self.caps = dict(hello.get("caps") or {})
+            if self.token_table is not None and self.caps.get("tool_grammar"):
+                self._send_token_table(self._request)
         except WorkerInputError as e:
             # An error reply is never a hello; report it as the startup failure.
             self._retire_worker()
@@ -245,8 +274,10 @@ class Engine:
         self.generation += 1
         self.tokens = []
         self.active = {}
+        self.prompt_snapshot = None
         self.pinned = {}  # GPU snapshot slots died with the worker process
         self.sessions = {}
+        self._kv_committed = 0
         self.live_owner = "active"
         self.fg_saved_tokens = None
         self.prompt_snapshot = None
@@ -275,6 +306,23 @@ class Engine:
             raise WorkerFailure(f"engine write failed: {e}") from None
         return self.read()
 
+    def set_token_table(self, table, special):
+        """Give the worker (and every replacement) the token bytes its tool-call grammar matches."""
+        self.token_table = {"bytes_b64": [base64.b64encode(b).decode() for b in table], "special": list(special)}
+        if self.caps.get("tool_grammar"):
+            self._send_token_table(self.call)
+
+    def _send_token_table(self, send):
+        """A worker that refuses the table goes on without the tool-call grammar."""
+        try:
+            send(op="token_table", **self.token_table)
+        except WorkerInputError as e:
+            self.caps["tool_grammar"] = False
+            sys.stderr.write(f"engine: token table refused ({e}); tool calls are not constrained\n")
+
+    def grammar_ok(self):
+        return bool(self.caps.get("tool_grammar")) and self.token_table is not None
+
     def call(self, **req):
         if self.p is None:
             self._recover("engine process is not running")
@@ -293,9 +341,23 @@ class Engine:
             # next request resets and refeeds instead of reusing a stale prefix.
             self.tokens = []
             self.active = {}
+            self.prompt_snapshot = None
             self.live_owner = "active"
             self.fg_saved_tokens = None
             raise
+        except GpuOutOfMemory as e:
+            if req.get("op") != "snapshot":
+                self._recover(e)
+                raise WorkerFailure(str(e)) from None
+            # A snapshot copy that does not fit is skipped, not fatal: the live KV and state are
+            # untouched (the allocation fails before any copy). Free the half-built slot.
+            sys.stderr.write(f"engine: snapshot in slot {req.get('slot', 0)} skipped: {e}\n")
+            try:
+                self._request(op="free_snapshot", slot=req.get("slot", 0))
+            except (WorkerFailure, WorkerInputError, GpuOutOfMemory) as e2:
+                self._recover(e2)
+                raise WorkerFailure(str(e2)) from None
+            return {"ok": False, "error": str(e)}
         except WorkerFailure as e:
             self._recover(e)
             raise
@@ -436,6 +498,8 @@ class Engine:
                 err = str(msg["error"])
                 if _is_worker_input_error(err):
                     raise WorkerInputError(err)
+                if err.startswith("out of GPU memory"):
+                    raise GpuOutOfMemory(err)
                 raise WorkerFailure(err)
             return msg
 
@@ -568,6 +632,58 @@ class Engine:
         for slot in self._session_pair(i):
             self.call(op="free_snapshot", slot=slot)
 
+    def _kv_held(self, skip=None):
+        """Context positions held by KV copies besides the live conversation (parked + pinned)."""
+        return (sum(len(r["tokens"]) for k, r in self.sessions.items() if k != skip)
+                + sum(len(r["tokens"]) for r in self.pinned.values()))
+
+    def _make_room(self, live_tokens, extra=0, keep=None):
+        """Drop least recently used parked conversations (never `keep`) until the live conversation,
+        `extra` more positions and the remaining copies fit the KV budget. Returns True if they fit."""
+        while live_tokens + extra + self._kv_held(skip=keep) > self.kv_budget:
+            olds = [k for k in self.sessions if k != keep]
+            if not olds:
+                return False
+            old = min(olds, key=lambda k: self.sessions[k]["last_used"])
+            sys.stderr.write(f"session: dropped parked conversation of {len(self.sessions[old]['tokens'])} tokens "
+                             f"(KV budget {self.kv_budget})\n")
+            self._drop_session(old)
+        return True
+
+    def _mem_room(self, extra_positions, keep=None, pins=False):
+        """Before KV memory grows by `extra_positions` positions, check the system can hold them: the
+        KV lives in pinned GTT memory, so running out kills the engine (OOM) instead of swapping.
+        Drop least recently used parked conversations (never `keep`), then pinned prefixes if `pins`,
+        until MemAvailable covers the growth plus a margin. Returns True if it fits."""
+        if not self.kv_pos_bytes or extra_positions <= 0:
+            return True
+        free = _mem_available_mib()
+        if free is None:
+            return True
+        slabs = -(-extra_positions // KV_SLAB_POSITIONS)  # memory is bound a whole slab at a time
+        need = (slabs * KV_SLAB_POSITIONS * self.kv_pos_bytes / 1048576.0
+                + KV_GROW_MARGIN_MIB + SESSION_MIN_FREE_MIB)
+        deficit = need - free
+        while deficit > 0:
+            olds = [k for k in self.sessions if k != keep]
+            if olds:
+                old = min(olds, key=lambda k: self.sessions[k]["last_used"])
+                n = len(self.sessions[old]["tokens"])
+                sys.stderr.write(f"session: dropped parked conversation of {n} tokens "
+                                 f"(memory: {free:.0f} MiB available, {need:.0f} MiB needed)\n")
+                self._drop_session(old)
+            elif pins and self.pinned:
+                slot = min(self.pinned, key=lambda s: self.pinned[s]["last_used"])
+                n = len(self.pinned[slot]["tokens"])
+                sys.stderr.write(f"cache: dropped pinned@{n} (memory: {free:.0f} MiB available, "
+                                 f"{need:.0f} MiB needed)\n")
+                self.pinned.pop(slot)
+                self.call(op="free_snapshot", slot=slot)
+            else:
+                return False
+            deficit -= n * self.kv_pos_bytes / 1048576.0
+        return True
+
     def _park_live(self, prompt, keep=None):
         """Before another conversation replaces the live one, copy the live KV+state (and the state
         at its longest checkpoint, normally the end of the last prompt) into a free slot pair, so a
@@ -587,22 +703,37 @@ class Engine:
         if free is not None and free < SESSION_MIN_FREE_MIB:
             sys.stderr.write(f"session: not parking {n} tokens, only {free:.0f} MiB available\n")
             return
+        # The copy takes n positions of new memory; the new prompt may grow the live KV too.
+        grow = max(0, len(prompt) - self._kv_committed)
+        if not self._mem_room(n + grow, keep=keep):
+            sys.stderr.write(f"session: not parking {n} tokens, not enough memory "
+                             f"({_mem_available_mib():.0f} MiB available)\n")
+            return
+        # After the switch the engine holds the parked copy (n) and the new live prompt.
+        if not self._make_room(len(prompt), extra=n, keep=keep):
+            sys.stderr.write(f"session: not parking {n} tokens: with a {len(prompt)}-token prompt it exceeds "
+                             f"the KV budget of {self.kv_budget}\n")
+            return
         # session_slots + 1 pairs: one is always free, so parking never overwrites `keep`.
         i = next(k for k in range(self.session_slots + 1) if k not in self.sessions)
         kv_slot, st_slot = self._session_pair(i)
         t0 = time.time()
-        self.call(op="snapshot", slot=kv_slot, kv=True)
+        if not self.call(op="snapshot", slot=kv_slot, kv=True).get("ok"):
+            sys.stderr.write(f"session: not parking {n} tokens, out of GPU memory\n")
+            return
         rec = {"tokens": list(live), "split": None, "last_used": time.monotonic()}
         if ckpt is not None and SESSION_MIN_TOKENS <= len(ckpt) < n:
             if self.call(op="restore", slot=ckpt_slot).get("ok"):
-                self.call(op="snapshot", slot=st_slot, kv=False)
-                rec["split"] = list(ckpt)
+                if self.call(op="snapshot", slot=st_slot, kv=False).get("ok"):
+                    rec["split"] = list(ckpt)
                 self.tokens = list(ckpt)
                 self.active = {s: t for s, t in self.active.items() if len(t) <= len(ckpt)}
         self.sessions[i] = rec
         sys.stderr.write(f"session: parked {n} tokens in pair {i} ({time.time() - t0:.2f} s)\n")
         while len(self.sessions) - (keep in self.sessions) > self.session_slots:
             old = min((k for k in self.sessions if k != keep), key=lambda k: self.sessions[k]["last_used"])
+            sys.stderr.write(f"session: dropped parked conversation of {len(self.sessions[old]['tokens'])} tokens "
+                             f"(all {self.session_slots} session slots in use)\n")
             self._drop_session(old)
 
     def _resume_session(self, i, use_split):
@@ -784,6 +915,12 @@ class Engine:
         if done < split <= len(prompt) and split not in checkpoints and not crosses_image(split):
             checkpoints[split] = "active_split"
 
+        # The live prompt grows into memory that parked copies may hold: keep the total in budget.
+        self._make_room(len(prompt), keep=None)
+        grow = max(0, len(prompt) - self._kv_committed)
+        if grow and not self._mem_room(grow, pins=True):
+            sys.stderr.write(f"kv: warning: {len(prompt)}-token prompt may not fit in memory "
+                             f"({_mem_available_mib():.0f} MiB available)\n")
         fed = 0
         completed = False
         last_ck = None  # (slot, tokens) of the most recent checkpoint taken in this prepare
@@ -800,26 +937,31 @@ class Engine:
                     slot = self._choose_pin_slot()
                     toks = list(prompt[:done])
                     key = prefix_key(self.model_fp, toks)
-                    self.call(op="snapshot", slot=slot, kv=True)
-                    self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
-                    self._save_pin_to_disk(slot, toks, key)
-                    last_ck = (slot, toks)
+                    self.pinned.pop(slot, None)
+                    if self.call(op="snapshot", slot=slot, kv=True).get("ok"):
+                        self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
+                        self._save_pin_to_disk(slot, toks, key)
+                        last_ck = (slot, toks)
                 elif kind == "active_sys":
-                    self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False)
-                    self.active[ACTIVE_SYS_SLOT] = list(prompt[:done])
-                    last_ck = (ACTIVE_SYS_SLOT, list(prompt[:done]))
+                    self.active.pop(ACTIVE_SYS_SLOT, None)
+                    if self.call(op="snapshot", slot=ACTIVE_SYS_SLOT, kv=False).get("ok"):
+                        self.active[ACTIVE_SYS_SLOT] = list(prompt[:done])
+                        last_ck = (ACTIVE_SYS_SLOT, list(prompt[:done]))
                 elif kind == "active_preuser":
-                    self.call(op="snapshot", slot=ACTIVE_PREU_SLOT, kv=False)
-                    self.active[ACTIVE_PREU_SLOT] = list(prompt[:done])
-                    last_ck = (ACTIVE_PREU_SLOT, list(prompt[:done]))
+                    self.active.pop(ACTIVE_PREU_SLOT, None)
+                    if self.call(op="snapshot", slot=ACTIVE_PREU_SLOT, kv=False).get("ok"):
+                        self.active[ACTIVE_PREU_SLOT] = list(prompt[:done])
+                        last_ck = (ACTIVE_PREU_SLOT, list(prompt[:done]))
                 elif kind == "active_query":
-                    self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False)
-                    self.active[ACTIVE_QUERY_SLOT] = list(prompt[:done])
-                    last_ck = (ACTIVE_QUERY_SLOT, list(prompt[:done]))
+                    self.active.pop(ACTIVE_QUERY_SLOT, None)
+                    if self.call(op="snapshot", slot=ACTIVE_QUERY_SLOT, kv=False).get("ok"):
+                        self.active[ACTIVE_QUERY_SLOT] = list(prompt[:done])
+                        last_ck = (ACTIVE_QUERY_SLOT, list(prompt[:done]))
                 elif kind == "active_split":
-                    self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False)
-                    self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
-                    last_ck = (ACTIVE_SPLIT_SLOT, list(prompt[:done]))
+                    self.active.pop(ACTIVE_SPLIT_SLOT, None)
+                    if self.call(op="snapshot", slot=ACTIVE_SPLIT_SLOT, kv=False).get("ok"):
+                        self.active[ACTIVE_SPLIT_SLOT] = list(prompt[:done])
+                        last_ck = (ACTIVE_SPLIT_SLOT, list(prompt[:done]))
 
             if done < len(prompt):
                 self._feed_range(prompt, done, len(prompt), images=images, preempted=preempted, base=fed)
@@ -861,6 +1003,14 @@ class Engine:
         if not self.call(op="snapshot", slot=PROMPT_SAVE_SLOT, kv=False).get("ok"):
             self.prompt_snapshot = None
         self.last_cached_tokens = max(0, len(prompt) - fed)
+        if self.can_trim:
+            # A shorter conversation after a longer one: give the unused KV pages back to the system.
+            res = self.call(op="trim_kv", keep=len(prompt))
+            committed = int(res.get("committed", 0) or 0)
+            if committed < self._kv_committed:
+                sys.stderr.write(f"kv: released {(self._kv_committed - committed) * self.kv_pos_bytes / 1048576:.0f} MiB "
+                                 f"({self._kv_committed} -> {committed} positions)\n")
+            self._kv_committed = max(committed, len(prompt))
         return fed
 
     def rollback_to_prompt(self):
@@ -895,8 +1045,7 @@ class Engine:
         self.last_spec = (0, 0, 0)
         self.last_cached_tokens = 0
         if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
-            self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True)
-            saved_live = True
+            saved_live = bool(self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True).get("ok"))
         try:
             self.call(op="reset")
             self.last_cache = "ephemeral"
@@ -940,7 +1089,7 @@ class Engine:
                     self.active = {}
 
     def generate(self, max_tokens, sampling, allow_spec=True, reasoning_budget=None,
-                 budget_active=None, budget_left=None):
+                 budget_active=None, budget_left=None, grammar=None):
         """Yield generated token ids. A stop token is yielded last, not consumed;
         the caller may stop iterating at any point.
 
@@ -952,9 +1101,11 @@ class Engine:
         sampled token pending and the worker refuses force_token while one is, so the
         last budget token (the pending one, if any) goes through plain `next` before
         the close is forced. Once the budget is inactive, decoding falls through to
-        uncapped speculative rounds for the rest of the reply."""
+        uncapped speculative rounds for the rest of the reply.
+
+        grammar (Model.tool_grammar) constrains tool calls in every sampled and drafted token."""
         self.last_spec = (0, 0, 0)
-        self.call(op="begin", stop=list(self.eos), **sampling)
+        self.call(op="begin", stop=list(self.eos), **sampling, **({"grammar": grammar} if grammar else {}))
         emitted = rounds = accepted = drafted = 0
         use_spec = self.spec_k > 0 and allow_spec
 

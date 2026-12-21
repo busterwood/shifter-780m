@@ -13,6 +13,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -37,6 +38,7 @@ struct Options {
   std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
   std::filesystem::path engram; // optional PLE engram GGUF for Qwen4-35B-A3B
   std::filesystem::path mmproj; // optional vision mmproj GGUF for Qwen4-35B-A3B
+  std::filesystem::path mtpFile; // optional standalone MTP safetensors override (e.g. mtp4.safetensors)
 };
 
 struct ImageSpan {
@@ -58,6 +60,7 @@ public:
   const sq::Checkpoint &checkpoint() const { return ck_; }
   uint32_t position() const { return pos_; }
   uint32_t capacity() const { return opt_.capacity; }
+  uint64_t kv_row_size() const { return kv_row_bytes(); }  // bytes per KV row and head (512 FP16, 272 Q8)
   void reset();
   // Prefix reuse: save / restore the recurrent state and position (and the
   // logits of the last step) in a GPU-side slot. When saveKv is true, also
@@ -110,6 +113,10 @@ public:
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
   // verify_forward: rolls back GDN state if keep < tokens.size(), refreshes
   // MTP KV for accepted tokens, updates mtp_last_h, advances pos_ += keep.
+  // Start reading the PLE engram rows of the next round's first token in the background, before the commit
+  // (they are read from the SSD; the draft's own prefetch then finds them cached). Only a cache warm-up:
+  // a wrong guess costs one extra read, results are unchanged.
+  void ple_prefetch_after_commit(const std::vector<uint32_t> &batch, uint32_t keep, uint32_t nextTok);
   void verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                      const std::vector<float> &finalLogits, bool mtpHasFirst = true);
   // Debug: run one layer at position() on residual x (state as it stands).
@@ -151,6 +158,13 @@ private:
   void embed_token(uint32_t token, float *dst) const;
   uint32_t kv_slice_count() const;
   void ensure_kv(uint32_t needPositions);
+public:
+  // Give back the KV/QSA slabs above max(keepPositions, position) (rounded up to a slab).
+  // Returns the positions still committed.
+  uint32_t trim_kv(uint32_t keepPositions);
+  // Bytes of KV + QSA memory per context position (what one parked or live token costs).
+  uint64_t kv_bytes_per_position() const;
+private:
   void collect_timing();
   // ---- A4 prefill on native INT4 WMMA (HSA), see prefill.cpp
   void init_a4();
@@ -267,11 +281,16 @@ private:
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
+  // GGML output head through gemm_iq: zeros (tile list / offsets) and per-T record counts (cnt[0] = T).
+  vk::Buffer ggHeadZero_, ggHeadCnt_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
   std::unique_ptr<ple::EngramTable> pleTable_;
+  std::future<void> pleFut_; // early PLE prefetch for the next round (after pleTable_: joined first on destruction)
+  uint32_t gdnSpl_ = 4; // verify GDN recurrence: workgroups per head (ENGINE_GDN_SPL)
+  uint32_t iqRep_ = 1; // gemm_iq row groups per workgroup (ENGINE_IQ_REP)
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;

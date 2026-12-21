@@ -25,7 +25,7 @@ REAL_SLEEP = time.sleep
 
 
 class SimWorker:
-    def __init__(self, capacity=200000, kv_row_bytes=None, hang_on=None):
+    def __init__(self, capacity=200000, kv_row_bytes=None, hang_on=None, kv_pos_bytes=None):
         self.capacity = capacity
         self.seq = []          # tokens the recurrent state has consumed
         self.kv = []           # token held at each KV position (may be stale beyond len(seq))
@@ -38,6 +38,9 @@ class SimWorker:
         hello = {"ready": True, "capacity": capacity, "spec_k": 0, "vision": False, "caps": {"force_token": True}}
         if kv_row_bytes is not None:
             hello["kv_row_bytes"] = kv_row_bytes
+        if kv_pos_bytes is not None:
+            hello["kv_pos_bytes"] = kv_pos_bytes
+        self.trims = []
         self.out.append(json.dumps(hello) + "\n")
         self.stdin = self
         self.stdout = self
@@ -93,6 +96,9 @@ class SimWorker:
         if op == "free_snapshot":
             self.snaps.pop(r["slot"], None)
             return {"ok": True}
+        if op == "trim_kv":
+            self.trims.append(r["keep"])
+            return {"ok": True, "committed": r["keep"]}
         if op == "too_long":
             return {"error": "context capacity exceeded"}
         return {"ok": True}
@@ -191,6 +197,84 @@ class SessionTest(unittest.TestCase):
         with mock.patch.object(serve_engine, "_mem_available_mib", return_value=200.0):
             self.prepare(e, w, b + [9], split=len(b))
         self.assertEqual(e.sessions, {})
+
+    def test_kv_budget_drops_oldest_parked(self):
+        w = SimWorker()
+        e = make_engine([w], session_slots=2, kv_budget=16000)
+        a, b, c = convo(1, 4000), convo(2, 4000), convo(3, 4000)
+        for x in (a, b, c):
+            self.prepare(e, w, x + [9], split=len(x))
+            self.assertLessEqual(len(e.tokens) + e._kv_held(), e.kv_budget)
+        # three 5K conversations do not fit 16K: the oldest parked one (a) went, b stayed
+        self.assertEqual([r["tokens"] for r in e.sessions.values()], [b + [9]])
+        self.assertLess(self.prepare(e, w, b + [9, 1]), 10)
+        self.assertLessEqual(len(e.tokens) + e._kv_held(), e.kv_budget)
+
+    def test_long_prompt_drops_parked_copies(self):
+        w = SimWorker()
+        e = make_engine([w], session_slots=2, kv_budget=20000)
+        a, b = convo(1, 6000), convo(2, 6000)
+        self.prepare(e, w, a + [9], split=len(a))
+        self.prepare(e, w, b + [9], split=len(b))
+        self.assertEqual(len(e.sessions), 1)
+        big = b + [9] + [3] * 10000  # b grows: a's parked copy no longer fits
+        self.prepare(e, w, big)
+        self.assertEqual(e.sessions, {})
+        self.assertLessEqual(len(e.tokens) + e._kv_held(), e.kv_budget)
+
+    def test_default_budget_is_the_capacity(self):
+        e = make_engine([SimWorker()], session_slots=1)
+        self.assertEqual(e.kv_budget, 200000)
+
+    def test_trim_after_prepare_when_supported(self):
+        w = SimWorker(kv_pos_bytes=15000)
+        e = make_engine([w], session_slots=1)
+        long, short = convo(1, 9000), convo(2, 3000)
+        self.prepare(e, w, long + [9], split=len(long))
+        self.prepare(e, w, short + [9], split=len(short))
+        self.assertEqual(w.trims[-1], len(short) + 1)
+        w2 = SimWorker()
+        e2 = make_engine([w2], session_slots=1)
+        self.prepare(e2, w2, short + [9], split=len(short))
+        self.assertEqual(w2.trims, [])  # old engine without kv_pos_bytes: never asked
+
+    def test_memory_pressure_drops_parked_before_long_prompt(self):
+        w = SimWorker(kv_pos_bytes=256 * 1024)  # 0.25 MiB per position
+        e = make_engine([w], session_slots=2)
+        free = [100000.0]
+        a, b = convo(1, 3000), convo(2, 3000)
+        with mock.patch.object(serve_engine, "_mem_available", lambda: free[0]):
+            self.prepare(e, w, a + [9], split=len(a))
+            self.prepare(e, w, b + [9], split=len(b))
+            self.assertEqual(len(e.sessions), 1)
+            free[0] = 1200.0  # b grows by 3K positions = one 1 GiB slab (+ 512 MiB): a's parked copy must go
+            self.prepare(e, w, b + [9] + [3] * 4000)
+            self.assertEqual(e.sessions, {})
+
+    def test_no_parking_without_memory(self):
+        w = SimWorker(kv_pos_bytes=256 * 1024)
+        e = make_engine([w], session_slots=2)
+        a, b = convo(1, 3000), convo(2, 3000)
+        with mock.patch.object(serve_engine, "_mem_available", lambda: 1000.0):
+            self.prepare(e, w, a + [9], split=len(a))
+            self.prepare(e, w, b + [9], split=len(b))  # a's copy (~750 MiB) + margin > 1000 MiB
+            self.assertEqual(e.sessions, {})
+
+    def test_snapshot_out_of_gpu_memory_is_not_fatal(self):
+        w = SimWorker()
+        e = make_engine([w], session_slots=2)
+        a, b = convo(1, 3000), convo(2, 3000)
+        self.prepare(e, w, a + [9], split=len(a))
+        orig = w.handle
+        def handle(r):
+            if r.get("op") == "snapshot" and r.get("kv"):
+                return {"error": "out of GPU memory allocating snapshot kv (500 MiB)"}
+            return orig(r)
+        w.handle = handle
+        self.prepare(e, w, b + [9], split=len(b))  # parking a fails: not parked, worker kept
+        self.assertEqual(e.sessions, {})
+        self.assertIs(e.p, w)
+        self.assertGreater(self.prepare(e, w, b + [9, 1]), 0)
 
     def test_worker_restart_drops_sessions(self):
         w1, w2 = SimWorker(), SimWorker()

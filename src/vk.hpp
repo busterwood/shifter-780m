@@ -32,6 +32,7 @@ struct Buffer {
   VkDeviceSize sparseAlign = 0;
   std::size_t sparseCommitted = 0;
   std::vector<VkDeviceMemory> sparseSlabs;
+  std::vector<std::pair<uint64_t, uint64_t>> sparseRanges;  // per slab: [oldOff, newOff) within each slice
 };
 
 struct Pipeline {
@@ -74,6 +75,9 @@ public:
   Buffer alloc_sparse(std::size_t virtualBytes, const char *what);
   void bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
                           uint64_t oldOff, uint64_t newOff, const char *what);
+  // Unbind and free the most recent slabs that start at or after keepOff (per-slice offset).
+  // Returns the per-slice offset still committed afterwards.
+  uint64_t unbind_sparse_tail(Buffer &b, uint32_t nSlices, uint64_t sliceStride, uint64_t keepOff);
   void free(Buffer &b);
   uint64_t allocated() const { return allocated_; }
 

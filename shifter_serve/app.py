@@ -16,6 +16,7 @@ from compaction import (
     DEFAULT_TARGET_TOKENS,
 )
 from shifter_serve.engine import DEFAULT_CACHE_DIR, FEED_CHUNK
+from shifter_serve import generation
 from shifter_serve.generation import Model
 from shifter_serve.http_api import Handler
 from shifter_serve.paths import REPO_ROOT as HERE
@@ -55,13 +56,25 @@ def main():
                          "so clients alternating between chats do not prefill them again (default 0: off)")
     ap.add_argument("--session-max-tokens", type=int, default=32768,
                     help="Do not park conversations longer than this (each parked one holds a KV copy)")
+    ap.add_argument("--kv-budget", type=int, default=0,
+                    help="Context positions whose KV may be held at once: the live conversation plus parked "
+                         "conversations and pinned prefixes. Parked ones are dropped (oldest first) to stay "
+                         "within it (default 0: the capacity)")
     ap.add_argument("--worker-stall-timeout", type=float, default=0.0,
                     help="Kill and restart the engine worker after this many seconds without any reply "
                          "or progress while a request is pending (default 0: off)")
+    ap.add_argument("--max-tokens", type=int, default=0,
+                    help="completion tokens when a request omits max_tokens, like llama-server -n "
+                         "(default 0: to the end of the context)")
+    ap.add_argument("--temperature", type=float, default=0.6, help="default temperature when a request omits it")
+    ap.add_argument("--top-p", type=float, default=0.95, help="default top_p when a request omits it")
+    ap.add_argument("--top-k", type=int, default=20, help="default top_k when a request omits it")
     ap.add_argument("--no-thinking", action="store_true",
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="Strip <think> blocks from earlier turns (default keeps them for KV cache reuse)")
+    ap.add_argument("--no-tool-grammar", dest="tool_grammar", action="store_false",
+                    help="Do not constrain tool calls to the template's Qwen XML form (parse them as written)")
     ap.add_argument("--preempt", action="store_true",
                     help="A newer chat request stops the one in flight (prefill or decode) instead of "
                          "queueing behind it; the stopped request gets a request_superseded error. "
@@ -76,6 +89,8 @@ def main():
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
                     help="Draft shortlist vocabulary size (0 for full vocab; defaults to 0 with --draft, else 65536)")
+    ap.add_argument("--mtp-file", default="",
+                    help="Standalone MTP safetensors that replaces the checkpoint's MTP module (e.g. mtp4.safetensors)")
     ap.add_argument("--compaction", choices=("off", "mask", "bg_mask"), default="off",
                     help="Transparent server-side context compaction mode (default: off)")
     ap.add_argument("--compact-start-tokens", type=int, default=DEFAULT_START_TOKENS,
@@ -101,6 +116,8 @@ def main():
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
+    generation.DEFAULT_SAMPLING.update(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
+    generation.DEFAULT_MAX_TOKENS = args.max_tokens
     try:
         os.nice(10)
     except OSError:

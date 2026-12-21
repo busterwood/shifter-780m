@@ -310,6 +310,68 @@ class TestUsageContract(unittest.TestCase):
         payload = json.loads(body)
         self.assertEqual(payload["choices"][0]["text"], "hi")
         self.assertEqual(payload["usage"], {"prompt_tokens": 3, "completion_tokens": 5})
+        # Same timings object as chat responses; the stub stats carry no
+        # prefill/decode durations, so the rate fields stay zero.
+        self.assertEqual(payload["timings"], {
+            "cache_n": 3,
+            "prompt_n": 11,
+            "prompt_ms": 0.0,
+            "prompt_per_token_ms": 0.0,
+            "prompt_per_second": 0.0,
+            "predicted_n": 5,
+            "predicted_ms": 0.0,
+            "predicted_per_token_ms": 0.0,
+            "predicted_per_second": 0.0,
+        })
+
+
+class TestTimingsContract(unittest.TestCase):
+    def test_stream_final_chunk_includes_timings(self):
+        events = sse_events(post_chat(dict(CHAT_BODY, stream=True)))
+        final = events[-1]
+
+        self.assertEqual(final["choices"], [
+            {"index": 0, "delta": {}, "finish_reason": "stop"}
+        ])
+        # prefill_s=0.01 for 2 uncached tokens, decode_s=0.02 for 1 completion
+        # token: predicted rate uses predicted_n - 1 steps (the first token is
+        # free, sampled from prefill's leftover logits), like llama.cpp.
+        self.assertEqual(final["timings"], {
+            "cache_n": 0,
+            "prompt_n": 2,
+            "prompt_ms": 10.0,
+            "prompt_per_token_ms": 5.0,
+            "prompt_per_second": 200.0,
+            "predicted_n": 1,
+            "predicted_ms": 20.0,
+            "predicted_per_token_ms": 0.0,
+            "predicted_per_second": 0.0,
+        })
+
+    def test_non_stream_json_includes_timings(self):
+        payload = json.loads(split_response(post_chat(dict(CHAT_BODY)))[1])
+
+        self.assertEqual(payload["timings"]["prompt_n"], 2)
+        self.assertEqual(payload["timings"]["cache_n"], 0)
+        self.assertEqual(payload["timings"]["predicted_n"], 1)
+
+    def test_cached_tokens_and_spec_drafts(self):
+        stats = {"prefilled": 4, "prefill_s": 0.2, "cached_tokens": 7,
+                 "completion_tokens": 5, "decode_s": 0.4,
+                 "spec_drafted": 12, "spec_accepted": 9}
+        self.assertEqual(Handler._build_timings(None, stats), {
+            "cache_n": 7,
+            "prompt_n": 4,
+            "prompt_ms": 200.0,
+            "prompt_per_token_ms": 50.0,
+            "prompt_per_second": 20.0,
+            "predicted_n": 5,
+            "predicted_ms": 400.0,
+            "predicted_per_token_ms": 100.0,
+            "predicted_per_second": 10.0,
+            "draft_n": 12,
+            "draft_n_accepted": 9,
+        })
 
 
 if __name__ == "__main__":
