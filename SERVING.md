@@ -291,8 +291,8 @@ Event order (skipped events omitted): `response.created` → `response.in_progre
 ```
 
 - `is_processing` is live: it reflects the foreground-request counter that `/v1/chat/completions` and `/v1/responses` bracket around generation (raw `/v1/completions` requests are not counted).
-- After the first completed request, the slot also carries llama.cpp's busy-slot token fields — `n_prompt_tokens`, `n_prompt_tokens_processed`, `n_prompt_tokens_cache`, `next_token[0].n_decoded` — describing the most recently *completed* request. While a request is in flight they lag one request behind, since shifter keeps no live in-flight counters.
-- `timings` (`prompt_ms`, `decoded_ms`, `per_token_ms`) is a shifter extension: llama.cpp reports throughput via `/metrics`, not `/slots`.
+- The slot's token fields — `n_prompt_tokens`, `n_prompt_tokens_processed`, `n_prompt_tokens_cache`, `next_token[0].n_decoded` — are live while a request is in flight (every generation path, including raw `/v1/completions` and ephemeral runs), and describe the most recently *completed* request when idle. `n_prompt_tokens_cache` may be absent in the first moments of a prefill, before the engine reports the cache state.
+- The slot payload carries only llama.cpp fields: no `timings` extension (llama.cpp reports throughput via `/metrics`; shifter's response-level `timings` still rides along in response bodies).
 - `GET /slots?fail_on_no_slot=1` answers `503` while the slot is busy, so it can be used as a load gate.
 
 ---

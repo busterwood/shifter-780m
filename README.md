@@ -176,7 +176,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 - **Responsive desktop while generating:** Runs on a dedicated low-priority Vulkan async-compute queue (`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`), keeping your compositor smooth even during 4,000-token prefills.
 - **Instant multi-turn reuse (4-tier KV prefix cache):** Reuses live GPU state, GPU snapshots, pinned system prompts, and disk caches (`~/.cache/shifter-780m/`), including collision-free `(image_token_id, sha256)` prefix matching across Qwen4 image turns.
 - **Prefill progress heartbeats:** Streaming `/v1/chat/completions` emits an OpenAI-compatible `"prefill"` progress chunk roughly every `0.5` seconds during long prefills (`done`, `total`, `tok_s`, `eta_s`), so coding agents know prefill progress and don't time out waiting for the first token.
-- **llama.cpp-compatible slot status:** `GET /slots` reports the single sampling slot in llama.cpp's format (busy state, prompt/decoded token counts, `timings`), and `?fail_on_no_slot=1` turns it into a load gate.
+- **llama.cpp-compatible slot status:** `GET /slots` reports the single sampling slot in llama.cpp's format (busy state, live prompt/decoded token counts), and `?fail_on_no_slot=1` turns it into a load gate.
 - **Sparse paged 200K virtual context:** Allocates KV physical memory only as your conversation grows (`--capacity 204800` default), with automatic GTT fallback when the device-local heap is full and opt-in Q8 KV cache (`ENGINE_KV_Q8=1`, `-47%` KV memory) + SQ4/SQ5 dense weights (`ENGINE_DENSE_SQ=4`, `+20%` 1-tok decode, frees `~3 GB`) for tight-RAM 24–32 GB machines.
 
 ---
