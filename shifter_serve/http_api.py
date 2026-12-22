@@ -136,11 +136,14 @@ class Handler(BaseHTTPRequestHandler):
             # llama.cpp-compatible slots endpoint. shifter runs one sequence at
             # a time, so this is always a single slot.
             # ?fail_on_no_slot=<any non-empty value> answers 503 while the slot
-            # is busy (a load gate), matching llama.cpp's non-empty check.
+            # is busy (a load gate), matching llama.cpp's non-empty check. Busy
+            # means the foreground counter or any in-flight run (live_stats),
+            # so raw /v1/completions and ephemeral runs close the gate too.
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             params = urllib.parse.parse_qs(qs, keep_blank_values=True)
             if (params.get("fail_on_no_slot", [""])[0] != ""
-                    and self.model.engine.fg_waiting > 0):
+                    and (self.model.engine.fg_waiting > 0
+                         or self.model.live_stats is not None)):
                 self.send_json(503, {"error": {"code": 503,
                                                "message": "no slot available",
                                                "type": "unavailable_error"}})

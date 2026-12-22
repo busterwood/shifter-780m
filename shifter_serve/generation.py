@@ -1056,21 +1056,21 @@ class Model:
         recently completed request (self.last_stats), matching llama.cpp's
         task/task_prev behavior. n_prompt_tokens_cache may be absent during the
         first moments of a prefill, until the engine reports the cache-hit count.
-        is_processing is the exception to the live counters: it reads
-        engine.fg_waiting, which only the chat and Responses endpoints bracket,
-        so a raw /v1/completions or ephemeral run shows live counters with
-        is_processing false. The payload carries only fields llama.cpp defines
+        is_processing is true while any run() is in flight: the foreground
+        counter (bracketed by the chat and Responses endpoints) or live_stats
+        (published by every generation path, including raw /v1/completions and
+        ephemeral runs). The payload carries only fields llama.cpp defines
         for a slot -- no timings: llama.cpp reports throughput in the OAI
         responses' `timings` and via /metrics, not in /slots.
         """
         e = self.engine
+        live = self.live_stats
         slot = {
             "id": 0,
             "n_ctx": e.capacity,
             "speculative": e.spec_k > 0,
-            "is_processing": e.fg_waiting > 0,
+            "is_processing": e.fg_waiting > 0 or live is not None,
         }
-        live = self.live_stats
         if live is not None:
             slot.update({
                 "n_prompt_tokens": live["prompt_tokens"],

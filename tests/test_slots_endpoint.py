@@ -200,6 +200,40 @@ class TestSlotsEndpoint(unittest.TestCase):
             head, _ = get("/slots?" + qs, busy)
             self.assertTrue(head.startswith(b"HTTP/1.1 200"), qs)
 
+    def test_live_stats_marks_slot_processing_without_fg_counter(self):
+        # Raw /v1/completions and ephemeral runs never bracket fg_waiting; the
+        # live counters alone must still mark the slot busy.
+        model = make_model(fg_waiting=0)
+        model.live_stats = {"prompt_tokens": 10, "prefilled": 4,
+                            "cached_tokens": 0, "decoded": 1}
+        _, payload = get("/slots", model)
+        self.assertTrue(payload[0]["is_processing"])
+
+    def test_fail_on_no_slot_gate_closes_on_live_stats(self):
+        model = make_model(fg_waiting=0)
+        model.live_stats = {"prompt_tokens": 10, "prefilled": 4,
+                            "cached_tokens": 0, "decoded": 1}
+        head, payload = get("/slots?fail_on_no_slot=1", model)
+        self.assertTrue(head.startswith(b"HTTP/1.1 503"))
+        self.assertEqual(payload, {"error": {"code": 503,
+                                             "message": "no slot available",
+                                             "type": "unavailable_error"}})
+
+    def test_gate_closes_during_a_real_run(self):
+        # End to end: while a run() is in flight the gate is closed and the
+        # slot reports is_processing, even though fg_waiting stays 0.
+        model = make_run_model([1, 2, 9])
+        gen = model.run([1, 2], {"max_tokens": 8})
+        next(gen)
+        self.assertEqual(model.engine.fg_waiting, 0)
+        head, payload = get("/slots?fail_on_no_slot=1", model)
+        self.assertTrue(head.startswith(b"HTTP/1.1 503"))
+        _, payload = get("/slots", model)
+        self.assertTrue(payload[0]["is_processing"])
+        list(gen)
+        head, _ = get("/slots?fail_on_no_slot=1", model)
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"))
+
     def test_api_v1_slots_not_served(self):
         head, payload = get("/api/v1/slots", make_model())
         self.assertTrue(head.startswith(b"HTTP/1.1 404"))
