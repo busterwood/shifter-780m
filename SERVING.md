@@ -40,6 +40,7 @@ Key `serve.py` flags:
 - `--preempt` (a newer chat request stops the one in flight instead of queueing behind it; for a single interactive user whose client does not close abandoned streams)
 - `--preempt-chunk N` (tokens per feed call while `--preempt` is on, default 4096. Trade-off: cancel wait ≈ N ÷ prefill speed (4096 ≈ 7 s at ~650 tok/s), while each extra feed call costs ~5–10% prefill throughput on iGPUs; prefer a larger N like 8192 when long prefills are much more common than cancels)
 - `--session-slots N`, `--session-max-tokens N` (park up to N conversations on the GPU so clients alternating between chats do not prefill them again)
+- `--slots` / `--no-slots` (serve the llama.cpp-compatible `GET /slots` monitoring endpoint; default on), `--slot-save-path DIR` (directory for `POST /slots` save/restore state files; empty by default, which disables the slot actions)
 - `--kv-budget N` (context positions whose KV may be held at once: the live conversation plus parked conversations and pinned prefixes; parked ones are dropped oldest first to stay within it; default `0` = `--capacity`). The KV lives in pinned GTT memory, so running out of RAM kills the engine instead of swapping: before the KV grows the server also checks `MemAvailable` and drops parked conversations, then pinned prefixes, and after a shorter conversation it gives unused KV pages back (`trim_kv`). Useful on 24 GB machines.
 - `--temperature`, `--top-p`, `--top-k` (defaults for requests that omit them: `0.6`, `0.95`, `20`), `--max-tokens N` (reply limit for requests without `max_tokens`, like llama-server `-n`; default `0` = to the end of the context)
 - `--mtp-file PATH` (standalone MTP safetensors that replaces the checkpoint's MTP module)
@@ -282,9 +283,9 @@ Event order (skipped events omitted): `response.created` → `response.in_progre
 
 ---
 
-## llama.cpp-compatible slot status (`GET /slots`)
+## llama.cpp-compatible slot status and actions (`GET /slots`, `POST /slots/:id_slot`)
 
-`GET /slots` answers in llama.cpp's slot format, so llama.cpp-aware clients and load gates can poll shifter-780m like a llama-server. shifter runs a single sequence at a time, so the array always holds exactly one slot:
+`GET /slots` answers in llama.cpp's slot format, so llama.cpp-aware clients and load gates can poll shifter-780m like a llama-server. shifter runs a single sequence at a time, so the array always holds exactly one slot (id `0`); `--no-slots` turns the endpoint off (it then answers `501 not_supported_error`, like llama.cpp):
 
 ```json
 [{"id": 0, "n_ctx": 204800, "speculative": true, "is_processing": false}]
@@ -295,6 +296,19 @@ Event order (skipped events omitted): `response.created` → `response.in_progre
 - The slot's task fields — `id_task`, `params`, `prompt`, `generated`, and the `next_token` extras `has_next_token`, `has_new_line`, `n_remain` — follow llama.cpp's `task`/`task_prev` shape: live while a request is in flight, describing the most recently completed request when idle. `id_task` is a per-run counter; `params` is the request's sampling parameters; `prompt` is the rendered prompt text and `generated` the generated answer, so **`/slots` exposes conversation content and must be treated as sensitive** (llama.cpp's detokenized prompt does the same). `has_next_token` is false when the run ended on the token limit or a full stop sequence; `n_remain` is `-1` when the request has no token limit.
 - The slot payload carries only llama.cpp fields: no `timings` extension (llama.cpp reports throughput via `/metrics`; shifter's response-level `timings` still rides along in response bodies).
 - `GET /slots?fail_on_no_slot=1` answers `503` while the slot is busy, so it can be used as a load gate.
+
+### Slot actions (`POST /slots/0?action=save|restore|erase`)
+
+With `--slot-save-path DIR` set, `POST /slots/0?action=...` mirrors llama.cpp's slot actions on the single slot: `save` and `restore` take a `{"filename": "..."}` body (validated with llama.cpp's `fs_validate_filename` rules: one filename component, no path separators), `erase` takes no body. Results match llama.cpp's shapes: `{id_slot, filename, n_saved, n_written, timings: {save_ms}}`, `{id_slot, filename, n_restored, n_read, timings: {restore_ms}}`, `{id_slot, n_erased}`. Errors use llama.cpp's `format_error_response` shape (`501` without `--slot-save-path`, `400` for invalid slot ID / action / filename, `400 "Unable to restore slot: ..."` for a bad save file).
+
+Deliberate deviations from llama.cpp, all documented here:
+
+- **A busy slot answers `503 unavailable_error`** instead of llama.cpp deferring the task until the slot is free (shifter has no task queue).
+- **The save file is shifter-internal**: the worker's KV snapshot (`<filename>`) plus a token-list sidecar (`<filename>.json`, validated by model fingerprint and KV layout). Saves and restores interoperate only between shifter servers of the same model — not with llama.cpp's state format.
+- **Saving an empty slot fails** (`500 "Unable to save slot: the slot holds no conversation"`): the worker refuses empty snapshots; llama.cpp would save an empty state.
+- **Only the end-of-conversation state is saved**: the KV+state at the last token plus the token list. The state-only split checkpoints are not preserved, so a restored conversation reuses its live prefix and rebuilds checkpoints on the next request.
+- **Restore replaces the live conversation** (and any paused background candidate is brought back first, then replaced); llama.cpp's restore likewise overwrites the slot.
+- **Vision models cannot save**: the worker refuses snapshots of multimodal-rope state (`500 "Unable to save slot: vision slot state cannot be saved"`). Supporting this would require engine changes.
 
 ---
 

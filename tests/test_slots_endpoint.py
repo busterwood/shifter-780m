@@ -43,6 +43,7 @@ def make_model(fg_waiting=0, spec_k=3):
     model = Model.__new__(Model)
     model.engine = types.SimpleNamespace(capacity=4096, spec_k=spec_k,
                                          fg_waiting=fg_waiting)
+    model.endpoint_slots = True
     model.last_stats = None
     model.live_stats = None
     return model
@@ -118,6 +119,7 @@ def make_run_model(tokens, fg_serial=0):
     model.tok = types.SimpleNamespace(
         decode=lambda ids, **kw: "".join(chr(65 + i) for i in ids))
     model.sampling = lambda body: {}
+    model.endpoint_slots = True
     model.last_stats = None
     model.live_stats = None
     model.task_seq = 0

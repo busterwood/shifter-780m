@@ -113,6 +113,10 @@ def main():
                     help="Minimum MemAvailable MiB required for background candidate state (default: 4096)")
     ap.add_argument("--report-effective-usage", action="store_true",
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
+    ap.add_argument("--slots", dest="slots", action=argparse.BooleanOptionalAction, default=True,
+                    help="Serve the llama.cpp-compatible GET /slots monitoring endpoint (default: on)")
+    ap.add_argument("--slot-save-path", default="",
+                    help="Directory for POST /slots save/restore state files (empty: slot actions disabled)")
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")

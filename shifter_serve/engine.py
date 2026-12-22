@@ -46,6 +46,20 @@ class Preempted(Exception):
     """A newer foreground request arrived; this one is no longer wanted."""
 
 
+class SlotBusy(Exception):
+    """A POST /slots action cannot run: a generation or background compaction
+    holds the engine lock. llama.cpp defers such tasks; shifter answers 503."""
+
+
+class SlotSaveError(Exception):
+    """The worker or the disk refused to write a slot save file."""
+
+
+class SlotRestoreError(Exception):
+    """A slot save file is missing, invalid, foreign or does not fit; the
+    message is the llama.cpp-style reason appended to "Unable to restore slot"."""
+
+
 def _mem_available_mib():
     if _mem_available is not None:
         return _mem_available()
@@ -390,6 +404,124 @@ class Engine:
         self.active = {}
         self.prompt_snapshot = None  # the end-of-prompt rewind point died with the state
         self.live_owner = "active"
+
+    # --- POST /slots/:id_slot actions (llama.cpp-compatible save/restore/erase) ---
+    #
+    # The .kv file is shifter-internal (the worker's snapshot format, validated
+    # by model_fp and KV layout on load), not llama.cpp's state format: saves
+    # and restores interoperate only between shifter servers of the same model.
+    # A save keeps the KV+state at the end of the conversation plus the token
+    # list in a .json meta file; the state-only split checkpoints in `active`
+    # are not preserved, so a restored conversation reuses its live prefix and
+    # rebuilds checkpoints on the next prepare().
+
+    def _action_slot(self):
+        """Scratch snapshot slot for slot actions: one past the highest session
+        pair, so it never collides with a parked conversation."""
+        return SESSION_BASE_SLOT + 2 * (self.session_slots + 1)
+
+    def save_slot_state(self, kv_path):
+        """Write the live conversation's KV+state to kv_path, with the token
+        list in kv_path + ".json". Returns (n_tokens, n_bytes written).
+
+        Raises SlotBusy when a run or background compaction holds the lock
+        (answered 503, unlike llama.cpp which defers the task), SlotSaveError
+        on any failure the worker or the disk reports.
+        """
+        if not self.lock.acquire(blocking=False):
+            raise SlotBusy()
+        try:
+            self.ensure_active_live()
+            tokens = self.tokens
+            if not tokens:
+                # The worker refuses empty snapshots (pos == 0); llama.cpp would
+                # save an empty state, shifter cannot.
+                raise SlotSaveError("the slot holds no conversation")
+            slot = self._action_slot()
+            res = self.call(op="snapshot", slot=slot, kv=True)
+            if not res.get("ok"):
+                raise SlotSaveError(res.get("error") or "out of GPU memory")
+            try:
+                os.makedirs(os.path.dirname(kv_path) or ".", exist_ok=True)
+                res = self.call(op="save_snapshot", slot=slot, path=kv_path)
+                if not res.get("ok"):
+                    raise SlotSaveError("vision slot state cannot be saved" if self.vision
+                                        else "snapshot write failed")
+                self._write_meta(kv_path + ".json", tokens, time.time())
+            except OSError as e:
+                raise SlotSaveError(str(e)) from e
+            finally:
+                self.call(op="free_snapshot", slot=slot)
+            meta_path = kv_path + ".json"
+            return len(tokens), os.path.getsize(kv_path) + os.path.getsize(meta_path)
+        finally:
+            self.lock.release()
+
+    def restore_slot_state(self, kv_path):
+        """Load a saved conversation from kv_path (+ ".json" meta) into the live
+        state, replacing whatever the slot holds. Returns (n_tokens, n_bytes
+        read). Raises SlotBusy / SlotRestoreError (llama.cpp-style reasons).
+        """
+        if not self.lock.acquire(blocking=False):
+            raise SlotBusy()
+        try:
+            # Validate the file before touching the live state.
+            meta_path = kv_path + ".json"
+            try:
+                with open(meta_path) as f:
+                    meta = json.load(f)
+                tokens = meta["tokens"] if isinstance(meta, dict) else None
+                if (not isinstance(meta, dict) or meta.get("version") != 1 or
+                        meta.get("model_fp") != self.model_fp or
+                        not isinstance(tokens, list) or not tokens or
+                        any(not isinstance(t, int) for t in tokens)):
+                    raise SlotRestoreError("No available space in KV cache or invalid slot save file")
+                if len(tokens) >= self.capacity:
+                    raise SlotRestoreError("Restored prompt does not fit in the slot context")
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                raise SlotRestoreError("No available space in KV cache or invalid slot save file") from e
+            self.ensure_active_live()
+            slot = self._action_slot()
+            res = self.call(op="load_snapshot", slot=slot, path=kv_path)
+            if not res.get("ok"):
+                raise SlotRestoreError("No available space in KV cache or invalid slot save file")
+            res = self.call(op="restore", slot=slot)
+            if not res.get("ok"):
+                # The live state may be half-restored; drop it like any worker rejection.
+                self.call(op="reset")
+                self.tokens = []
+                self.active = {}
+                self.prompt_snapshot = None
+                self.live_owner = "active"
+                self.fg_saved_tokens = None
+                raise SlotRestoreError("No available space in KV cache or invalid slot save file")
+            self.tokens = tokens
+            self.active = {}  # the split snapshots described the replaced state
+            self.prompt_snapshot = None
+            self.live_owner = "active"
+            self.fg_saved_tokens = None
+            self.call(op="free_snapshot", slot=slot)
+            return len(tokens), os.path.getsize(kv_path) + os.path.getsize(meta_path)
+        finally:
+            self.lock.release()
+
+    def erase_slot_state(self):
+        """Clear the live conversation; return the number of tokens erased.
+        Raises SlotBusy when a run or background compaction holds the lock."""
+        if not self.lock.acquire(blocking=False):
+            raise SlotBusy()
+        try:
+            self.ensure_active_live()
+            n_erased = len(self.tokens)
+            self.call(op="reset")
+            self.tokens = []
+            self.active = {}
+            self.prompt_snapshot = None
+            self.live_owner = "active"
+            self.fg_saved_tokens = None
+            return n_erased
+        finally:
+            self.lock.release()
 
     def _start_progress(self, prompt_tokens, cached_tokens, cache_label, progress_cb=None):
         """Initialize per-prefill progress state across one or more `feed` calls."""

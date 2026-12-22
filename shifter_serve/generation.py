@@ -154,6 +154,10 @@ class Model:
         )
         self.compactor = CompactionManager(self.compaction_config, text_tok_fn=self._count_text_tokens)
         self._compaction_lock = threading.Lock()
+        # llama.cpp-compatible slots surface: GET /slots can be turned off with
+        # --no-slots; POST /slots actions need --slot-save-path (empty = off).
+        self.endpoint_slots = bool(getattr(args, "slots", True))
+        self.slot_save_path = str(getattr(args, "slot_save_path", "") or "")
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
