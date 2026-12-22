@@ -354,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                                     query_split=query_split, preuser_split=preuser_split,
                                     serial=serial, ephemeral=ephemeral,
                                     on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                    stats_out=stats):
+                                    stats_out=stats, prompt_text=prompt):
                 if fin:
                     finish = fin
                 if delta:
@@ -381,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
                                 query_split=query_split, preuser_split=preuser_split,
                                 serial=serial, ephemeral=ephemeral,
                                 on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                reasoning_budget=budget, stats_out=stats):
+                                reasoning_budget=budget, stats_out=stats, prompt_text=prompt):
             text += delta
             if fin:
                 finish = fin
@@ -573,7 +573,8 @@ class Handler(BaseHTTPRequestHandler):
         ids = m.tok.encode(prompt, add_special_tokens=False).ids
         stats = {}
         text, finish = "", None
-        for delta, fin in m.run(ids, body, skip_special_tokens=True, stats_out=stats):
+        for delta, fin in m.run(ids, body, skip_special_tokens=True, stats_out=stats,
+                                prompt_text=prompt):
             text += delta
             finish = fin or finish
         self.send_json(200, {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",

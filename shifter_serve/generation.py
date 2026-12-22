@@ -68,6 +68,10 @@ DEFAULT_MAX_TOKENS = 0
 
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+    # Per-run task identifier published as /slots id_task (llama.cpp's task id
+    # analogue); run() increments it, so a class default keeps partial Model
+    # instances (tests) working without an explicit __init__.
+    task_seq = 0
 
     def __init__(self, args):
         g = None
@@ -881,17 +885,21 @@ class Model:
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
             skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
-            reasoning_budget=None, serial=None, preuser_split=None, *, stats_out=None):
+            reasoning_budget=None, serial=None, preuser_split=None, *, stats_out=None,
+            prompt_text=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout.
 
         reasoning_budget is None or (remaining_tokens, close_token_id); while it is
         active, consumed samples are charged and the close token is forced at zero.
-        stats_out, when given, receives the completed run's counters once under the lock."""
+        stats_out, when given, receives the completed run's counters once under the lock.
+        prompt_text, when given, is the rendered prompt text published to GET /slots
+        as the slot's prompt (llama.cpp detokenizes its prompt tokens instead)."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
         # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS or self.engine.capacity)
+        limitless = not (body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS)
         stops = body.get("stop") or []
         if isinstance(stops, str):
             stops = [stops]
@@ -907,11 +915,17 @@ class Model:
         with e.lock:
             t0 = time.time()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
+            self.task_seq += 1
+            task_id = self.task_seq
+            params = self.sampling(body)
             # Live counters for GET /slots, published for the whole run and
             # cleared on every exit path; the prefill progress callback keeps
             # them current while the engine feeds the prompt.
             live = {"prompt_tokens": len(prompt_ids), "prefilled": 0,
-                    "cached_tokens": 0 if ephemeral else None, "decoded": 0}
+                    "cached_tokens": 0 if ephemeral else None, "decoded": 0,
+                    "id_task": task_id, "params": params,
+                    "prompt": prompt_text or "", "generated": "",
+                    "limit": None if limitless else limit}
 
             def live_progress(info):
                 live["prefilled"] = info["done"]
@@ -923,7 +937,7 @@ class Model:
             try:
                 if ephemeral:
                     fed = len(prompt_ids)
-                    gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
+                    gen = e.run_ephemeral(prompt_ids, limit, params,
                                           allow_spec=not stops, progress_cb=live_progress, images=images)
                     t1 = None
                 else:
@@ -934,7 +948,7 @@ class Model:
                     live["prefilled"] = fed
                     live["cached_tokens"] = max(0, len(prompt_ids) - fed)
                     t1 = time.time()
-                    gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
+                    gen = e.generate(limit, params, allow_spec=not stops,
                                      reasoning_budget=force_token if budget is not None else None,
                                      budget_active=(lambda: budget["active"]) if budget is not None else None,
                                      budget_left=(lambda: budget["left"]) if budget is not None else None,
@@ -946,6 +960,7 @@ class Model:
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
             clean = False  # False => the consumer vanished mid-decode (client gone)
+            stop_word = False  # True => a full stop sequence ended the run
             try:
                 for item in gen:
                     if serial is not None and e.fg_serial != serial:
@@ -981,13 +996,17 @@ class Model:
                     full = text + delta
                     cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
                     if cut >= 0:
+                        live["generated"] = full[:cut]
                         yield full[len(text):cut], None
+                        text = full[:cut]
                         finish = "stop"
+                        stop_word = True
                         clean = True
                         break
                     if budget is not None and budget["active"] and (
                             close_text in full[max(0, len(text) - len(close_text) + 1):]):
                         budget["active"] = False
+                    live["generated"] = full
                     yield delta, None
                     text = full
                 else:
@@ -1037,7 +1056,15 @@ class Model:
                      "tok_s": len(out) / decode_s if len(out) else 0.0,
                      "spec_str": spec_str,
                      "spec_rounds": rounds, "spec_accepted": acc, "spec_drafted": dr,
-                     "compaction": comp_meta}
+                     "compaction": comp_meta,
+                     # GET /slots task fields (llama.cpp's task/task_prev shape).
+                     "id_task": task_id,
+                     "params": params,
+                     "prompt": prompt_text or "",
+                     "generated": text,
+                     "has_next_token": finish != "length" and not stop_word,
+                     "has_new_line": "\n" in text,
+                     "n_remain": -1 if limitless else limit - len(out)}
             if finish is not None:
                 self.last_stats = stats
                 if stats_out is not None:
@@ -1049,17 +1076,25 @@ class Model:
 
         llama.cpp returns one slot object per parallel sampling slot; shifter
         runs a single sequence at a time, so there is exactly one. The idle
-        fields are always present. The token fields follow llama.cpp's busy-slot
-        shape and are live while a run() is in flight (self.live_stats, published
-        by every generation path: n_prompt_tokens_processed grows during prefill,
-        next_token[0].n_decoded during decode); when idle they describe the most
-        recently completed request (self.last_stats), matching llama.cpp's
-        task/task_prev behavior. n_prompt_tokens_cache may be absent during the
-        first moments of a prefill, until the engine reports the cache-hit count.
-        is_processing is true while any run() is in flight: the foreground
-        counter (bracketed by the chat and Responses endpoints) or live_stats
-        (published by every generation path, including raw /v1/completions and
-        ephemeral runs). The payload carries only fields llama.cpp defines
+        fields are always present. The task fields follow llama.cpp's
+        task/task_prev behavior: live while a run() is in flight
+        (self.live_stats, published by every generation path:
+        n_prompt_tokens_processed grows during prefill, next_token[0].n_decoded
+        during decode) and describing the most recently completed request
+        (self.last_stats) when idle. n_prompt_tokens_cache may be absent during
+        the first moments of a prefill, until the engine reports the cache-hit
+        count. is_processing is true while any run() is in flight: the
+        foreground counter (bracketed by the chat and Responses endpoints) or
+        live_stats (published by every generation path, including raw
+        /v1/completions and ephemeral runs).
+
+        prompt and generated carry the conversation text (the rendered prompt
+        and the generated answer), as llama.cpp's detokenized prompt does, so
+        /slots exposes request content and must be treated as sensitive.
+        params is the request's sampling parameters. has_next_token is false
+        when the run ended on the token limit or a full stop sequence;
+        n_remain is -1 when the request has no token limit.
+        The payload carries only fields llama.cpp defines
         for a slot -- no timings: llama.cpp reports throughput in the OAI
         responses' `timings` and via /metrics, not in /slots.
         """
@@ -1073,10 +1108,18 @@ class Model:
         }
         if live is not None:
             slot.update({
+                "id_task": live["id_task"],
                 "n_prompt_tokens": live["prompt_tokens"],
                 "n_prompt_tokens_processed": live["prefilled"],
-                # llama.cpp nests the decoded count in a one-element array.
-                "next_token": [{"n_decoded": live["decoded"]}],
+                "params": live["params"],
+                "next_token": [{
+                    "has_next_token": True,
+                    "has_new_line": "\n" in live["generated"],
+                    "n_remain": -1 if live["limit"] is None else live["limit"] - live["decoded"],
+                    "n_decoded": live["decoded"],
+                }],
+                "prompt": live["prompt"],
+                "generated": live["generated"],
             })
             if live["cached_tokens"] is not None:
                 slot["n_prompt_tokens_cache"] = live["cached_tokens"]
@@ -1084,10 +1127,18 @@ class Model:
         stats = self.last_stats
         if stats is not None:
             slot.update({
+                "id_task": stats["id_task"],
                 "n_prompt_tokens": stats["prompt_tokens"],
                 "n_prompt_tokens_processed": stats["prefilled"],
                 "n_prompt_tokens_cache": stats["cached_tokens"],
-                # llama.cpp nests the decoded count in a one-element array.
-                "next_token": [{"n_decoded": stats["completion_tokens"]}],
+                "params": stats["params"],
+                "next_token": [{
+                    "has_next_token": stats["has_next_token"],
+                    "has_new_line": stats["has_new_line"],
+                    "n_remain": stats["n_remain"],
+                    "n_decoded": stats["completion_tokens"],
+                }],
+                "prompt": stats["prompt"],
+                "generated": stats["generated"],
             })
         return [slot]

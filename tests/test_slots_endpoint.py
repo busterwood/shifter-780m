@@ -48,6 +48,25 @@ def make_model(fg_waiting=0, spec_k=3):
     return model
 
 
+def live_stats(**kw):
+    """A live-stats dict as run() publishes it; kw overrides fields."""
+    live = {"prompt_tokens": 10, "prefilled": 4, "cached_tokens": 0,
+            "decoded": 0, "id_task": 1, "params": {}, "prompt": "hi",
+            "generated": "", "limit": None}
+    live.update(kw)
+    return live
+
+
+def last_stats(**kw):
+    """A last-stats dict as run() records it; kw overrides fields."""
+    stats = {"prompt_tokens": 10, "prefilled": 7, "cached_tokens": 3,
+             "completion_tokens": 5, "prefill_s": 0.5, "decode_s": 2.0,
+             "id_task": 1, "params": {}, "prompt": "hi", "generated": "abc",
+             "has_next_token": True, "has_new_line": False, "n_remain": 3}
+    stats.update(kw)
+    return stats
+
+
 class ScriptedEngine:
     """Minimal engine double driving the real Model.run through its tail."""
 
@@ -101,6 +120,7 @@ def make_run_model(tokens, fg_serial=0):
     model.sampling = lambda body: {}
     model.last_stats = None
     model.live_stats = None
+    model.task_seq = 0
     return model
 
 
@@ -117,10 +137,7 @@ class TestSlotsEndpoint(unittest.TestCase):
 
     def test_busy_slot_reports_last_completed_request(self):
         model = make_model(fg_waiting=1)
-        model.last_stats = {
-            "prompt_tokens": 10, "prefilled": 7, "cached_tokens": 3,
-            "completion_tokens": 5, "prefill_s": 0.5, "decode_s": 2.0,
-        }
+        model.last_stats = last_stats()
         head, payload = get("/slots", model)
         self.assertTrue(head.startswith(b"HTTP/1.1 200"))
         slot = payload[0]
@@ -130,47 +147,58 @@ class TestSlotsEndpoint(unittest.TestCase):
         self.assertEqual(slot["n_prompt_tokens"], 10)
         self.assertEqual(slot["n_prompt_tokens_processed"], 7)
         self.assertEqual(slot["n_prompt_tokens_cache"], 3)
-        # llama.cpp nests the decoded count in a one-element array.
-        self.assertEqual(slot["next_token"], [{"n_decoded": 5}])
+        # llama.cpp nests the task fields in a one-element array.
+        self.assertEqual(slot["next_token"], [{"has_next_token": True,
+                                               "has_new_line": False,
+                                               "n_remain": 3, "n_decoded": 5}])
+        self.assertEqual(slot["id_task"], 1)
+        self.assertEqual(slot["params"], {})
+        self.assertEqual(slot["prompt"], "hi")
+        self.assertEqual(slot["generated"], "abc")
         # Only llama.cpp slot fields: no timings extension.
         self.assertNotIn("timings", slot)
 
     def test_live_prefill_counters_while_running(self):
         model = make_model(fg_waiting=1)
-        model.live_stats = {"prompt_tokens": 10, "prefilled": 7,
-                            "cached_tokens": 3, "decoded": 0}
+        model.live_stats = live_stats(prompt_tokens=10, prefilled=7,
+                                      cached_tokens=3, decoded=0)
         _, payload = get("/slots", model)
         slot = payload[0]
         self.assertTrue(slot["is_processing"])
         self.assertEqual(slot["n_prompt_tokens"], 10)
         self.assertEqual(slot["n_prompt_tokens_processed"], 7)
         self.assertEqual(slot["n_prompt_tokens_cache"], 3)
-        self.assertEqual(slot["next_token"], [{"n_decoded": 0}])
+        self.assertEqual(slot["next_token"], [{"has_next_token": True,
+                                               "has_new_line": False,
+                                               "n_remain": -1, "n_decoded": 0}])
         self.assertNotIn("timings", slot)
 
     def test_live_decode_counters_while_running(self):
         model = make_model(fg_waiting=1)
-        model.live_stats = {"prompt_tokens": 10, "prefilled": 10,
-                            "cached_tokens": 0, "decoded": 5}
+        model.live_stats = live_stats(prompt_tokens=10, prefilled=10,
+                                      cached_tokens=0, decoded=5)
         _, payload = get("/slots", model)
         slot = payload[0]
         self.assertEqual(slot["n_prompt_tokens_processed"], 10)
-        self.assertEqual(slot["next_token"], [{"n_decoded": 5}])
+        self.assertEqual(slot["next_token"], [{"has_next_token": True,
+                                               "has_new_line": False,
+                                               "n_remain": -1, "n_decoded": 5}])
 
     def test_live_counters_win_over_last_completed(self):
         model = make_model()
-        model.last_stats = {"prompt_tokens": 4, "prefilled": 4, "cached_tokens": 0,
-                            "completion_tokens": 2}
-        model.live_stats = {"prompt_tokens": 9, "prefilled": 9,
-                            "cached_tokens": 1, "decoded": 0}
+        model.last_stats = last_stats(prompt_tokens=4, prefilled=4,
+                                      cached_tokens=0, completion_tokens=2)
+        model.live_stats = live_stats(prompt_tokens=9, prefilled=9,
+                                      cached_tokens=1, decoded=0)
         _, payload = get("/slots", model)
         self.assertEqual(payload[0]["n_prompt_tokens"], 9)
-        self.assertEqual(payload[0]["next_token"], [{"n_decoded": 0}])
+        self.assertEqual(payload[0]["next_token"], [{"has_next_token": True,
+                                                     "has_new_line": False,
+                                                     "n_remain": -1, "n_decoded": 0}])
 
     def test_live_cache_unknown_omits_field(self):
         model = make_model()
-        model.live_stats = {"prompt_tokens": 10, "prefilled": 4,
-                            "cached_tokens": None, "decoded": 0}
+        model.live_stats = live_stats(cached_tokens=None)
         _, payload = get("/slots", model)
         self.assertNotIn("n_prompt_tokens_cache", payload[0])
 
@@ -204,15 +232,13 @@ class TestSlotsEndpoint(unittest.TestCase):
         # Raw /v1/completions and ephemeral runs never bracket fg_waiting; the
         # live counters alone must still mark the slot busy.
         model = make_model(fg_waiting=0)
-        model.live_stats = {"prompt_tokens": 10, "prefilled": 4,
-                            "cached_tokens": 0, "decoded": 1}
+        model.live_stats = live_stats(decoded=1)
         _, payload = get("/slots", model)
         self.assertTrue(payload[0]["is_processing"])
 
     def test_fail_on_no_slot_gate_closes_on_live_stats(self):
         model = make_model(fg_waiting=0)
-        model.live_stats = {"prompt_tokens": 10, "prefilled": 4,
-                            "cached_tokens": 0, "decoded": 1}
+        model.live_stats = live_stats(decoded=1)
         head, payload = get("/slots?fail_on_no_slot=1", model)
         self.assertTrue(head.startswith(b"HTTP/1.1 503"))
         self.assertEqual(payload, {"error": {"code": 503,
@@ -263,7 +289,9 @@ class TestLastStatsRecording(unittest.TestCase):
         self.assertIsNone(model.live_stats)
         _, payload = get("/slots", model)
         self.assertEqual(payload[0]["n_prompt_tokens"], 2)
-        self.assertEqual(payload[0]["next_token"], [{"n_decoded": 2}])
+        self.assertEqual(payload[0]["next_token"], [{"has_next_token": True,
+                                                     "has_new_line": False,
+                                                     "n_remain": 6, "n_decoded": 2}])
 
     def test_preempted_run_keeps_previous_last_stats(self):
         model = make_run_model([1, 9])
@@ -286,7 +314,9 @@ class TestLiveStats(unittest.TestCase):
         next(gen)
         self.assertEqual(model.live_stats["decoded"], 2)
         _, payload = get("/slots", model)
-        self.assertEqual(payload[0]["next_token"], [{"n_decoded": 2}])
+        self.assertEqual(payload[0]["next_token"], [{"has_next_token": True,
+                                                     "has_new_line": False,
+                                                     "n_remain": 6, "n_decoded": 2}])
         pieces = list(gen)
         self.assertEqual(pieces[-1], ("", "stop"))
         self.assertIsNone(model.live_stats)
@@ -326,6 +356,84 @@ class TestLiveStats(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             list(model.run([1, 2], {"max_tokens": 8}))
         self.assertIsNone(model.live_stats)
+
+
+class TestBusySlotFields(unittest.TestCase):
+    """The task fields llama.cpp reports for a busy slot (id_task, params,
+    prompt, generated, next_token extras), live and for the last completed run."""
+
+    def test_completed_run_publishes_task_fields(self):
+        model = make_run_model([1, 2, 9])
+        model.sampling = lambda body: {"temperature": 0.7}
+        list(model.run([1, 2], {"max_tokens": 8}, prompt_text="hello"))
+        _, payload = get("/slots", model)
+        slot = payload[0]
+        self.assertEqual(slot["id_task"], 1)
+        self.assertEqual(slot["params"], {"temperature": 0.7})
+        self.assertEqual(slot["prompt"], "hello")
+        self.assertEqual(slot["generated"], "BC")
+        self.assertEqual(slot["next_token"], [{"has_next_token": True,
+                                               "has_new_line": False,
+                                               "n_remain": 6, "n_decoded": 2}])
+
+    def test_live_run_publishes_task_fields(self):
+        model = make_run_model([1, 2, 9])
+        gen = model.run([1, 2], {"max_tokens": 8}, prompt_text="hello")
+        next(gen)
+        _, payload = get("/slots", model)
+        slot = payload[0]
+        self.assertEqual(slot["id_task"], 1)
+        self.assertEqual(slot["prompt"], "hello")
+        self.assertEqual(slot["generated"], "B")
+        self.assertEqual(slot["next_token"], [{"has_next_token": True,
+                                               "has_new_line": False,
+                                               "n_remain": 7, "n_decoded": 1}])
+        list(gen)
+
+    def test_id_task_increments_per_run(self):
+        model = make_run_model([1, 9])
+        list(model.run([1], {"max_tokens": 4}))
+        list(model.run([1], {"max_tokens": 4}))
+        self.assertEqual(model.last_stats["id_task"], 2)
+        _, payload = get("/slots", model)
+        self.assertEqual(payload[0]["id_task"], 2)
+
+    def test_prompt_defaults_to_empty_without_prompt_text(self):
+        model = make_run_model([1, 9])
+        list(model.run([1], {"max_tokens": 4}))
+        _, payload = get("/slots", model)
+        self.assertEqual(payload[0]["prompt"], "")
+
+    def test_stop_word_finishes_without_next_token(self):
+        model = make_run_model([1, 9])
+        list(model.run([1], {"max_tokens": 8, "stop": ["B"]}))
+        _, payload = get("/slots", model)
+        self.assertFalse(payload[0]["next_token"][0]["has_next_token"])
+        # The stop sequence itself is not part of the generated text.
+        self.assertEqual(payload[0]["generated"], "")
+
+    def test_length_finish_has_no_next_token(self):
+        # The engine double yields its whole token list regardless of the
+        # limit, so the run exhausts the tokens with finish "length".
+        model = make_run_model([1, 2])
+        list(model.run([1], {"max_tokens": 2}))
+        _, payload = get("/slots", model)
+        self.assertFalse(payload[0]["next_token"][0]["has_next_token"])
+        self.assertEqual(payload[0]["next_token"][0]["n_remain"], 0)
+
+    def test_has_new_line_when_generated_contains_newline(self):
+        model = make_run_model([1, 2, 9])
+        model.tok.decode = lambda ids, **kw: "\n" * len(ids)
+        list(model.run([1], {"max_tokens": 8}))
+        _, payload = get("/slots", model)
+        self.assertTrue(payload[0]["next_token"][0]["has_new_line"])
+        self.assertEqual(payload[0]["generated"], "\n\n")
+
+    def test_limitless_run_reports_minus_one_remain(self):
+        model = make_run_model([1, 9])
+        list(model.run([1], {}))  # no max_tokens anywhere: runs to the context end
+        _, payload = get("/slots", model)
+        self.assertEqual(payload[0]["next_token"][0]["n_remain"], -1)
 
 
 if __name__ == "__main__":
