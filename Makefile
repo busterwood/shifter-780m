@@ -1,5 +1,7 @@
 CXX ?= c++
-CXXFLAGS ?= -O2 -g -std=c++20 -Wall -Wextra -Wshadow -Wno-missing-field-initializers
+CXXFLAGS ?= -O2 -g -Wall -Wextra -Wshadow -Wno-missing-field-initializers
+CXXFLAGS += -std=c++20
+LDFLAGS ?=
 WITH_HSA ?= 0
 BUILD := build
 SRC := src
@@ -34,44 +36,44 @@ $(BUILD)/%.o: $(SRC)/%.cpp $(wildcard $(SRC)/*.hpp)
 	$(CXX) $(CXXFLAGS) $(ENGINE_FLAGS) -c $< -o $@
 
 $(BUILD)/tool_grammar_test: tests/tool_grammar_test.cpp $(BUILD)/tool_grammar.o $(BUILD)/sampler.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/tool_grammar.o $(BUILD)/sampler.o -o $@
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/tool_grammar.o $(BUILD)/sampler.o -o $@
 
 test-grammar: $(BUILD)/tool_grammar_test
 	$(BUILD)/tool_grammar_test
 
 $(BUILD)/engine: $(OBJS) $(ENGINE_DEPS)
-	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(ENGINE_LIBS)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(OBJS) -o $@ $(ENGINE_LIBS)
 
 $(BUILD)/bench_kvq8: bench/bench_kvq8.cpp $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_attn: bench/bench_attn.cpp $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/test_gemv_iq: bench/test_gemv_iq.cpp src/ggml_ref.hpp src/ggml_tables.h $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 $(BUILD)/test_ggml_kernels: bench/test_ggml_kernels.cpp src/ggml_ref.hpp src/ggml_tables.h $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 $(BUILD)/bench_gemm_iq: bench/bench_gemm_iq.cpp bench/iq_ref_tables.h $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_router: bench/bench_router.cpp $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_bf16b: bench/bench_bf16b.cpp $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_exl3moe: bench/bench_exl3moe.cpp $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_fa: bench/bench_fa.cpp $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_gemm_vk: bench/bench_gemm_vk.cpp $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_moe_vk: bench/bench_moe_vk.cpp $(BUILD)/vk.o
-	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/spv/.stamp: $(SHADERS)
 	sh $(SRC)/shaders/build.sh $(BUILD)/spv
@@ -91,28 +93,28 @@ $(BUILD)/hsa_rt.o: $(SRC)/hsa_rt.cpp $(SRC)/hsa_rt.hpp
 	$(CXX) $(CXXFLAGS) $(HSA_INC) -c $< -o $@
 
 $(BUILD)/bench_gemm: hip/bench_gemm.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/gemm.hsaco
-	$(CXX) $(CXXFLAGS) hip/bench_gemm.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) hip/bench_gemm.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
 $(BUILD)/shi4_fit.o: $(SRC)/shi4_fit.cpp $(SRC)/shi4_fit.hpp $(SRC)/hsa_rt.hpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/test_fit: hip/test_fit.cpp $(BUILD)/shi4_fit.o $(BUILD)/hsa_rt.o $(BUILD)/hip/fit.hsaco
-	$(CXX) $(CXXFLAGS) hip/test_fit.cpp $(BUILD)/shi4_fit.o $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) hip/test_fit.cpp $(BUILD)/shi4_fit.o $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
 $(BUILD)/make_shi4: tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o $(BUILD)/hip/fit.hsaco $(BUILD)/spv/.stamp
-	$(CXX) $(CXXFLAGS) -Ithird_party $(HSA_INC) tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o -o $@ -lvulkan $(HSA_LINK)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Ithird_party $(HSA_INC) tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o -o $@ -lvulkan $(HSA_LINK)
 
 $(BUILD)/convert_inkling_shi4: tools/convert_inkling_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/spv/.stamp
-	$(CXX) $(CXXFLAGS) -Ithird_party tools/convert_inkling_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Ithird_party tools/convert_inkling_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/convert_qwen4_shi4: tools/convert_qwen4_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/spv/.stamp
-	$(CXX) $(CXXFLAGS) -Ithird_party tools/convert_qwen4_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o -o $@ -lvulkan
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Ithird_party tools/convert_qwen4_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/test_a4: hip/test_a4.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/a4.hsaco $(BUILD)/hip/gemm.hsaco
-	$(CXX) $(CXXFLAGS) hip/test_a4.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) hip/test_a4.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
 $(BUILD)/bench_moe: hip/bench_moe.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/a4.hsaco $(BUILD)/hip/gemm.hsaco
-	$(CXX) $(CXXFLAGS) hip/bench_moe.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) hip/bench_moe.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
 hip: $(BUILD)/bench_gemm $(BUILD)/test_fit $(BUILD)/make_shi4 $(BUILD)/test_a4 $(BUILD)/bench_moe
