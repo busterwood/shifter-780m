@@ -468,7 +468,6 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     at += (bytes + 255) & ~uint64_t(255);
   };
   const uint32_t H = c.hidden, F = c.expertFf, HC = c.hcCount, HCD = HC * H;
-  const uint32_t maxChunks = (opt_.capacity + AttnChunk - 1) / AttnChunk;
   const uint32_t maxPools = (opt_.capacity + 3u) / 4u;
   region("res", HCD * 4);
   region("xn", HCD * 4);
@@ -492,7 +491,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   region("iqr", 4 * 128 * 2);
   region("qsa_scores", uint64_t(maxPools) * 4);
   region("qsa_sel", uint64_t(QsaTopPools) * 4);
-  region("part", uint64_t(c.heads) * maxChunks * 258 * 4);
+  // Decode/verify QSA dense attention uses <= ceil(2052/128)=17 chunks
+  // (beyond QsaDenseLimit the sparse path uses <= 512/32=16 chunks).
+  region("part", uint64_t(c.heads) * 17u * 258 * 4);
   region("attn_o", c.heads * 256 * 4);
   region("tmp", H * 4);
   region("rlog", (c.experts + 1) * 4);
@@ -859,7 +860,6 @@ void Model::qwen4_alloc_batch() {
   const auto &c = ck_.config();
   const uint64_t B = opt_.chunk, H = c.hidden, HC = c.hcCount, HCD = HC * H;
   const uint64_t E = c.topK, F = c.expertFf;
-  const uint32_t maxChunks = (opt_.capacity + AttnChunk - 1) / AttnChunk;
   const uint32_t maxPools = (opt_.capacity + 3u) / 4u;
   uint64_t at = 0;
   auto region = [&](const char *name, uint64_t bytes) {
@@ -897,9 +897,7 @@ void Model::qwen4_alloc_batch() {
   region("qsa_sel", uint64_t(QsaMaxBatch) * QsaTopPools * 4);
   region("qsa_union", uint64_t(QsaMaxBatch / 16u) * QsaMaxUnion * 8);
   region("qsa_union_cnt", uint64_t(QsaMaxBatch / 16u) * 4);
-  const uint64_t partVerify = uint64_t(MaxVerify) * c.heads * maxChunks * 258 * 4;
-  const uint64_t partFa = uint64_t(32u) * c.heads * ((opt_.capacity + 255u) / 256u) * 258 * 4;
-  region("part", std::max(partVerify, partFa));
+  region("part", uint64_t(PartMaxTokens) * c.heads * 258u * 4);
   region("attn_o", B * c.heads * 256 * 4);
   region("tmp", B * H * 4);
   region("rlog", B * (c.experts + 1) * 4);
