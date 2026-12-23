@@ -47,6 +47,9 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--capacity", type=int, default=204800)
+    ap.add_argument("--engine-chunk", "--chunk", dest="engine_chunk", type=int, default=2048,
+                    help="Engine prefill scratch batch size passed as --chunk (default: 2048); "
+                         "smaller values cut resident scratch memory")
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
     ap.add_argument("--reasoning-budget", type=int, default=-1,
@@ -114,6 +117,8 @@ def main():
     ap.add_argument("--report-effective-usage", action="store_true",
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
     args = ap.parse_args()
+    if not 128 <= args.engine_chunk <= 65536:
+        ap.error("--engine-chunk/--chunk must be in [128, 65536]")
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
     generation.DEFAULT_SAMPLING.update(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
