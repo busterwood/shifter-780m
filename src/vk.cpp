@@ -73,7 +73,8 @@ Gpu::Gpu(bool verbose) {
     want.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     info_.cooperativeMatrix = true;
   }
-  if (has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+  hasBudgetExt_ = has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+  if (hasBudgetExt_)
     want.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
   if (has_ext(exts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
       has_ext(exts, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
@@ -376,7 +377,12 @@ Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, 
   b.address = vkGetBufferDeviceAddress(device_, &ai);
   if (mem_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
     check(vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &b.map), "vkMapMemory");
+  const uint32_t hi = mem_.memoryTypes[type].heapIndex;
+  b.devLocal = hi < mem_.memoryHeapCount &&
+               (mem_.memoryHeaps[hi].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
   allocated_ += bytes;
+  if (b.devLocal) allocatedDevice_ += bytes;
+  else allocatedHost_ += bytes;
   return b;
 }
 
@@ -514,9 +520,15 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
   for (uint32_t s = 0; s < nSlices; ++s)
     vkCmdFillBuffer(cmd_, b.buffer, uint64_t(s) * sliceStride + oldOff, perSlice, 0);
   submit_wait();
+  const uint32_t slabHeap = mem_.memoryTypes[mai.memoryTypeIndex].heapIndex;
+  const bool slabDev = slabHeap < mem_.memoryHeapCount &&
+                       (mem_.memoryHeaps[slabHeap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
   b.sparseSlabs.push_back(slab);
+  b.sparseDevSlabs.push_back(uint8_t(slabDev));
   b.sparseRanges.emplace_back(oldOff, newOff);
   b.sparseCommitted += slabBytes;
+  if (slabDev) { b.sparseDevCommitted += slabBytes; allocatedDevice_ += slabBytes; }
+  else { b.sparseHostCommitted += slabBytes; allocatedHost_ += slabBytes; }
   allocated_ += slabBytes;
 }
 
@@ -547,9 +559,13 @@ uint64_t Gpu::unbind_sparse_tail(Buffer &b, uint32_t nSlices, uint64_t sliceStri
     check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     vkFreeMemory(device_, b.sparseSlabs.back(), nullptr);
     const uint64_t slabBytes = uint64_t(nSlices) * perSlice;
+    const bool slabDev = !b.sparseDevSlabs.empty() && b.sparseDevSlabs.back();
     b.sparseCommitted -= slabBytes;
+    if (slabDev) { b.sparseDevCommitted -= slabBytes; allocatedDevice_ -= slabBytes; }
+    else { b.sparseHostCommitted -= slabBytes; allocatedHost_ -= slabBytes; }
     allocated_ -= slabBytes;
     b.sparseSlabs.pop_back();
+    b.sparseDevSlabs.pop_back();
     b.sparseRanges.pop_back();
   }
   return b.sparseRanges.empty() ? 0 : b.sparseRanges.back().second;
@@ -565,11 +581,44 @@ void Gpu::free(Buffer &b) {
     for (auto m : b.sparseSlabs)
       vkFreeMemory(device_, m, nullptr);
     allocated_ -= b.sparseCommitted;
+    allocatedDevice_ -= b.sparseDevCommitted;
+    allocatedHost_ -= b.sparseHostCommitted;
   } else {
     vkFreeMemory(device_, b.memory, nullptr);
     allocated_ -= b.size;
+    if (b.devLocal) allocatedDevice_ -= b.size;
+    else allocatedHost_ -= b.size;
   }
   b = Buffer{};
+}
+
+vk::MemoryStats Gpu::memory_stats() const {
+  MemoryStats s;
+  s.allocatedDevice = allocatedDevice_;
+  s.allocatedHost = allocatedHost_;
+  s.deviceLocalBytes = info_.deviceLocalBytes;
+  s.hostBytes = info_.hostBytes;
+  s.deviceLocalBudget = info_.deviceLocalBudget;
+  s.hostBudget = info_.hostBudget;
+  if (hasBudgetExt_ && phys_ != VK_NULL_HANDLE) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                          &budget};
+    vkGetPhysicalDeviceMemoryProperties2(phys_, &mp2);
+    uint64_t db = 0, hb = 0, du = 0, hu = 0;
+    for (uint32_t i = 0; i < mem_.memoryHeapCount; ++i) {
+      bool local = mem_.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+      if (local) { db += budget.heapBudget[i]; du += budget.heapUsage[i]; }
+      else { hb += budget.heapBudget[i]; hu += budget.heapUsage[i]; }
+    }
+    s.deviceLocalBudget = db;
+    s.hostBudget = hb;
+    s.deviceLocalUsage = du;
+    s.hostUsage = hu;
+    s.budgetQuery = true;
+  }
+  return s;
 }
 
 void Gpu::begin() {

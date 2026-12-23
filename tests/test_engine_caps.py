@@ -50,6 +50,19 @@ class TestEngineCaps(unittest.TestCase):
         self.assertEqual(engine.spec_k, 3)
         self.proc.kill.assert_not_called()
 
+    def test_optional_memory_block_is_parsed(self):
+        engine = self.start(self.hello(caps={"force_token": True, "mem_info_live": True},
+                                      memory={"device_local_usage": 123,
+                                              "budget_query": True}))
+        self.assertEqual(engine.memory["device_local_usage"], 123)
+        self.assertTrue(engine.memory["budget_query"])
+
+    def test_memory_info_uses_worker_under_lock(self):
+        engine = self.start(self.hello(caps={"force_token": True}))
+        engine.call = mock.Mock(return_value={"allocated_bytes": 42})
+        self.assertEqual(engine.memory_info(), {"allocated_bytes": 42})
+        engine.call.assert_called_once_with(op="mem_info")
+
 
 if __name__ == "__main__":
     unittest.main()
