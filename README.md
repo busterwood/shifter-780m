@@ -173,6 +173,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 ## Everyday Server Highlights
 
 - **Zero-config auto-detection:** `serve.py` picks the right architecture, tokenizer, chat template, tool-call parser, speculative drafter defaults (`--spec-k 3` for Qwen4/Qwen3.6, `--spec-k 7` for Inkling + DSpark), and companion `mmproj-F16.gguf` / engram files automatically.
+- **Vulkan device selection:** On multi-device systems, pass `--device INDEX` (zero-based) or `--device NAME` to `serve.py` or `build/engine`; the default remains automatic integrated/discrete GPU selection. See [`SERVING.md`](SERVING.md) for name matching and error behavior.
 - **Responsive desktop while generating:** Runs on a dedicated low-priority Vulkan async-compute queue (`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`), keeping your compositor smooth even during 4,000-token prefills.
 - **Instant multi-turn reuse (4-tier KV prefix cache):** Reuses live GPU state, GPU snapshots, pinned system prompts, and disk caches (`~/.cache/shifter-780m/`), including collision-free `(image_token_id, sha256)` prefix matching across Qwen4 image turns.
 - **Prefill progress heartbeats:** Streaming `/v1/chat/completions` emits an OpenAI-compatible `"prefill"` progress chunk roughly every `0.5` seconds during long prefills (`done`, `total`, `tok_s`, `eta_s`), so coding agents know prefill progress and don't time out waiting for the first token.

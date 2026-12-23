@@ -19,6 +19,8 @@ struct Error : std::runtime_error {
 };
 
 void check(VkResult r, const char *what);
+uint32_t select_device(const std::vector<VkPhysicalDeviceProperties> &properties,
+                       const std::string &device);
 
 struct Buffer {
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -54,7 +56,7 @@ struct Info {
 
 class Gpu {
 public:
-  explicit Gpu(bool verbose = false);
+  explicit Gpu(bool verbose = false, const std::string &device = "");
   ~Gpu();
   Gpu(const Gpu &) = delete;
   Gpu &operator=(const Gpu &) = delete;
