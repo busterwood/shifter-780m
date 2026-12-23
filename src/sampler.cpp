@@ -4,8 +4,83 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 
 namespace eng {
+
+#if defined(__x86_64__) && defined(__GNUC__)
+// AVX-512F scan of full-vocabulary greedy rows. Keep first index on ties
+// (also +/-0), ignore later NaNs like the scalar loop; scalar tail.
+__attribute__((target("avx512f")))
+static uint32_t avx512_argmax(std::span<const float> x) {
+  if (std::isnan(x.front())) return 0;
+  __m512 best = _mm512_set1_ps(x.front());
+  __m512i ids = _mm512_setzero_si512();
+  __m512i idx = _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+  size_t i = 0;
+  for (; i + 16 <= x.size(); i += 16) {
+    __m512 v = _mm512_loadu_ps(x.data() + i);
+    auto gt = _mm512_cmp_ps_mask(v, best, _CMP_GT_OQ);
+    best = _mm512_mask_mov_ps(best, gt, v);
+    ids = _mm512_mask_mov_epi32(ids, gt, idx);
+    idx = _mm512_add_epi32(idx, _mm512_set1_epi32(16));
+  }
+  float mx = _mm512_reduce_max_ps(best);
+  auto win = _mm512_cmp_ps_mask(best, _mm512_set1_ps(mx), _CMP_EQ_OQ);
+  uint32_t id = _mm512_mask_reduce_min_epu32(win, ids);
+  for (; i < x.size(); ++i)
+    if (x[i] > mx) { mx = x[i]; id = uint32_t(i); }
+  return id;
+}
+
+template<bool Mapped>
+__attribute__((target("avx512f")))
+static void avx512_topk(std::span<const float> x, std::span<const uint32_t> map,
+                        std::vector<std::pair<float, uint32_t>> &heap, uint32_t k) {
+  auto higher = [](const std::pair<float, uint32_t> &a,
+                   const std::pair<float, uint32_t> &b) {
+    return a.first > b.first || (a.first == b.first && a.second < b.second);
+  };
+  heap.reserve(k);
+  auto item = [&](uint32_t j) {
+    return std::pair<float, uint32_t>{x[j], Mapped ? map[j] : j};
+  };
+  for (uint32_t j = 0; j < k; ++j) heap.push_back(item(j));
+  std::make_heap(heap.begin(), heap.end(), higher);
+  auto offer = [&](uint32_t j) {
+    auto c = item(j);
+    if (!higher(c, heap.front())) return;
+    std::pop_heap(heap.begin(), heap.end(), higher);
+    heap.back() = c;
+    std::push_heap(heap.begin(), heap.end(), higher);
+  };
+  size_t i = k;
+  for (; i + 16 <= x.size(); i += 16) {
+    auto block = _mm512_loadu_ps(x.data() + i);
+    auto cutoff = _mm512_set1_ps(heap.front().first);
+    unsigned mask = _mm512_cmp_ps_mask(block, cutoff, Mapped ? _CMP_GE_OQ : _CMP_GT_OQ);
+    while (mask) {
+      offer(uint32_t(i) + __builtin_ctz(mask));
+      mask &= mask - 1;
+    }
+  }
+  for (; i < x.size(); ++i) offer(uint32_t(i));
+  std::sort_heap(heap.begin(), heap.end(), higher);
+}
+
+__attribute__((target("avx512f")))
+static bool avx512_has_nan(std::span<const float> x) {
+  size_t i = 0;
+  for (; i + 16 <= x.size(); i += 16) {
+    __m512 v = _mm512_loadu_ps(x.data() + i);
+    if (_mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q)) return true;
+  }
+  for (; i < x.size(); ++i) if (std::isnan(x[i])) return true;
+  return false;
+}
+#endif
 
 SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> idMap,
                        const SampleParams &p, const std::unordered_set<uint32_t> &seen,
@@ -29,7 +104,17 @@ SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> 
   auto better = [](const std::pair<float, uint32_t> &a, const std::pair<float, uint32_t> &b) {
     return a.first > b.first || (a.first == b.first && a.second < b.second);
   };
+#if defined(__x86_64__) && defined(__GNUC__)
+  static const bool avx512 = __builtin_cpu_supports("avx512f");
+#endif
+  const bool plain = p.presence == 0.0f && p.repetition == 1.0f;
   if (p.temperature <= 0) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (avx512 && !mapped && !allow && n >= 16 && plain) {
+      out.items.push_back({avx512_argmax(logits), 1.0});
+      return out;
+    }
+#endif
     uint32_t best = tokId(0);
     float bv = value(0);
     for (uint32_t i = 1; i < n; ++i) {
@@ -56,35 +141,46 @@ SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> 
   }
   uint32_t k = p.topK ? std::min(p.topK, n) : std::min<uint32_t>(n, 1024);
   std::vector<std::pair<float, uint32_t>> c;
-  if (allow && allow->narrow) {
-    // Few tokens pass (a grammar inside a tool call): filter the whole vocabulary first.
-    for (uint32_t i = 0; i < n; ++i)
-      if ((*allow)(tokId(i)))
-        c.push_back({value(i), tokId(i)});
-  } else {
-    c.resize(n);
-    for (uint32_t i = 0; i < n; ++i)
-      c[i] = {value(i), tokId(i)};
-    if (allow) {
-      // Most tokens pass: keep the k best that do, looking among the best candidates first and
-      // checking every token only when too few of those are allowed.
-      const uint32_t m = std::min(n, std::max<uint32_t>(4 * k, 256));
-      std::partial_sort(c.begin(), c.begin() + m, c.end(), better);
-      std::vector<std::pair<float, uint32_t>> kept;
-      for (uint32_t i = 0; i < m && kept.size() < k; ++i)
-        if ((*allow)(c[i].second))
-          kept.push_back(c[i]);
-      if (kept.size() < k)
-        for (uint32_t i = m; i < n; ++i)
+  bool avxDone = false;
+#if defined(__x86_64__) && defined(__GNUC__)
+  if (avx512 && plain && !allow && n >= 2048 && k <= 256 && !avx512_has_nan(logits)) {
+    if (mapped) avx512_topk<true>(logits, idMap, c, k);
+    else avx512_topk<false>(logits, idMap, c, k);
+    avxDone = true;
+  }
+#endif
+  if (!avxDone) {
+    if (allow && allow->narrow) {
+      // Few tokens pass (a grammar inside a tool call): filter the whole vocabulary first.
+      for (uint32_t i = 0; i < n; ++i)
+        if ((*allow)(tokId(i)))
+          c.push_back({value(i), tokId(i)});
+    } else {
+      c.resize(n);
+      for (uint32_t i = 0; i < n; ++i)
+        c[i] = {value(i), tokId(i)};
+      if (allow) {
+        // Most tokens pass: keep the k best that do, looking among the best candidates first and
+        // checking every token only when too few of those are allowed.
+        const uint32_t m = std::min(n, std::max<uint32_t>(4 * k, 256));
+        std::partial_sort(c.begin(), c.begin() + m, c.end(), better);
+        std::vector<std::pair<float, uint32_t>> kept;
+        for (uint32_t i = 0; i < m && kept.size() < k; ++i)
           if ((*allow)(c[i].second))
             kept.push_back(c[i]);
-      c = std::move(kept);
+        if (kept.size() < k)
+          for (uint32_t i = m; i < n; ++i)
+            if ((*allow)(c[i].second))
+              kept.push_back(c[i]);
+        c = std::move(kept);
+      }
     }
   }
   if (c.empty())
     return out;   // nothing allowed
   k = std::min<uint32_t>(k, uint32_t(c.size()));
-  std::partial_sort(c.begin(), c.begin() + k, c.end(), better);
+  if (!avxDone)
+    std::partial_sort(c.begin(), c.begin() + k, c.end(), better);
   c.resize(k);
   double mx = c[0].first, z = 0;
   std::vector<double> pr(k);
