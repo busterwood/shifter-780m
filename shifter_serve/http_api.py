@@ -198,6 +198,11 @@ class Handler(BaseHTTPRequestHandler):
                                                "type": "unavailable_error"}})
             else:
                 self.send_json(200, self.model.slots_payload())
+        elif api_path(self.path) == "/debug/memory":
+            try:
+                self.send_json(200, self.model.engine.memory_info())
+            except Exception as e:
+                self.send_json(503, {"error": {"message": str(e), "type": "worker_unavailable"}})
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 
