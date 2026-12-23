@@ -161,10 +161,15 @@ class TestServeDefaults(unittest.TestCase):
         expected_cache = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
         self.assertEqual(os.path.normpath(args.cache_dir), os.path.normpath(expected_cache))
         self.assertEqual(args.device, "")
+        self.assertIsNone(args.engine_chunk)
 
     def test_device_is_parsed(self):
         captured = self.run_main(("--device", "1"))
         self.assertEqual(captured["args"].device, "1")
+
+    def test_engine_chunk_is_parsed(self):
+        captured = self.run_main(("--chunk", "1024"))
+        self.assertEqual(captured["args"].engine_chunk, 1024)
 
     def test_defaults_from_repo_root(self):
         self.assert_defaults(self.run_main())
