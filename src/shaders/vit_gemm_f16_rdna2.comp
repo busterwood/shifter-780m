@@ -2,22 +2,32 @@
 // RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA ViT GEMM.
 //   Y[t, r] = sum_k W[r, k] * X[t, k] + (bias ? bias[r] : 0)
 //             + (residual ? residual[t, r] : 0)
-// Same 56-byte VitGemmPush interface as vit_gemm_f16.comp. The RDNA2 grid is
-// ((rows + 127) / 128, (T + 63) / 64): 128 columns x 64 tokens, 256 threads.
-// Eight waves own 32 columns x 32 tokens each (32 FP32 accumulators/lane).
-// FP16 weights and FP16-rounded activations use 72-byte padded LDS rows.
+// Same 64-byte VitGemmPush interface as vit_gemm_f16.comp (p.scale selects
+// INT8 weights with FP32 32-column block scales; 0 = native FP16 weights). The RDNA2
+// grid is ((rows + 127) / 128, (T + 63) / 64): 128 columns x 64 tokens, 256
+// threads. Eight waves own 32 columns x 32 tokens each (32 FP32 accumulators/
+// lane). FP16 weights and FP16-rounded activations use 72-byte padded LDS rows.
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t w, x, y, bias, residual;
+  uint64_t w, x, y, bias, residual, scale;
   uint K, rows, T;
 } p;
 
 const uint TN = 128, TM = 64, KS = 32, KP2 = 9;
 shared uvec2 Wp[TN * KP2]; // 9,216 B: 32 halfs + 4-half pad per row
 shared uvec2 Ap[TM * KP2]; // 4,608 B -> 13,824 B total
+
+// Decode 4 packed INT8 codes (little-endian bytes) to exact FP32 integers.
+// Signed 8-bit extraction sign-extends the field in one operation.
+vec4 i8x4_to_f4(uint w) {
+  return vec4(float(bitfieldExtract(int(w), 0, 8)),
+              float(bitfieldExtract(int(w), 8, 8)),
+              float(bitfieldExtract(int(w), 16, 8)),
+              float(bitfieldExtract(int(w), 24, 8)));
+}
 
 float dot2(vec2 a, vec2 b, float acc) {
   return fma(a.x, b.x, fma(a.y, b.y, acc));
@@ -42,8 +52,10 @@ void main() {
   if (n0 >= p.rows || t0 >= p.T) return;
   uint nt = min(TM, p.T - t0);
 
-  // Two threads stage 32 FP16 weights per row; four stage 32 FP32 activations,
-  // rounded to FP16 exactly as in the cooperative-matrix kernel.
+  // INT8 weights: one 16-byte code load per thread/tile (row stride p.K);
+  // FP16 weights: two 16-byte loads of 8 halfs each (row stride 2 * p.K).
+  // Two threads stage 32 weights per row; four threads stage 32 FP32
+  // activations, rounded to FP16 exactly as in the cooperative-matrix kernel.
   uint wr = tid >> 1, wh = tid & 1u;
   uint wRow = min(n0 + wr, p.rows - 1u);
   bool wOk = (n0 + wr) < p.rows;
@@ -51,9 +63,20 @@ void main() {
   uint aTok = t0 + min(ar, nt - 1u);
   bool aOk = ar < nt;
 
-  V4 W4 = V4(p.w + uint64_t(wRow) * p.K * 2u);
+  const bool isI8 = p.scale != uint64_t(0);
+  V4 W4 = V4(p.w + uint64_t(wRow) * (isI8 ? p.K : p.K * 2u));
   F4 X4 = F4(p.x + uint64_t(aTok) * p.K * 4u);
-  uvec4 nw0 = W4.v[wh * 2u + 0u], nw1 = W4.v[wh * 2u + 1u];
+  uvec4 nw0, nw1;
+  float ws = 1.0;
+  if (isI8) {
+    nw0 = W4.v[wh];
+    nw1 = uvec4(0u);
+    // Block 0 scale for this row; later blocks are prefetched with kn.
+    ws = F32(p.scale).v[wRow];
+  } else {
+    nw0 = W4.v[wh * 2u + 0u];
+    nw1 = W4.v[wh * 2u + 1u];
+  }
   vec4 na0 = X4.v[ah * 2u + 0u], na1 = X4.v[ah * 2u + 1u];
 
   uint sgN = sg & 3u, sgM = sg >> 2;
@@ -68,10 +91,22 @@ void main() {
 
   for (uint k0 = 0u; k0 < p.K; k0 += KS) {
     if (k0 > 0u) barrier();
-    Wp[wr * KP2 + wh * 4u + 0u] = wOk ? nw0.xy : uvec2(0u);
-    Wp[wr * KP2 + wh * 4u + 1u] = wOk ? nw0.zw : uvec2(0u);
-    Wp[wr * KP2 + wh * 4u + 2u] = wOk ? nw1.xy : uvec2(0u);
-    Wp[wr * KP2 + wh * 4u + 3u] = wOk ? nw1.zw : uvec2(0u);
+    if (isI8) {
+      // INT8 codes: decode the 16 signed bytes and apply the FP32 scale for
+      // this 32-column block before staging to FP16 LDS.  KS == 32, so each
+      // tile consumes exactly one block scale (prefetched with kn).
+      vec4 f0 = i8x4_to_f4(nw0.x) * ws, f1 = i8x4_to_f4(nw0.y) * ws;
+      vec4 f2 = i8x4_to_f4(nw0.z) * ws, f3 = i8x4_to_f4(nw0.w) * ws;
+      Wp[wr * KP2 + wh * 4u + 0u] = wOk ? uvec2(packHalf2x16(f0.xy), packHalf2x16(f0.zw)) : uvec2(0u);
+      Wp[wr * KP2 + wh * 4u + 1u] = wOk ? uvec2(packHalf2x16(f1.xy), packHalf2x16(f1.zw)) : uvec2(0u);
+      Wp[wr * KP2 + wh * 4u + 2u] = wOk ? uvec2(packHalf2x16(f2.xy), packHalf2x16(f2.zw)) : uvec2(0u);
+      Wp[wr * KP2 + wh * 4u + 3u] = wOk ? uvec2(packHalf2x16(f3.xy), packHalf2x16(f3.zw)) : uvec2(0u);
+    } else {
+      Wp[wr * KP2 + wh * 4u + 0u] = wOk ? nw0.xy : uvec2(0u);
+      Wp[wr * KP2 + wh * 4u + 1u] = wOk ? nw0.zw : uvec2(0u);
+      Wp[wr * KP2 + wh * 4u + 2u] = wOk ? nw1.xy : uvec2(0u);
+      Wp[wr * KP2 + wh * 4u + 3u] = wOk ? nw1.zw : uvec2(0u);
+    }
     Ap[ar * KP2 + ah * 2u + 0u] = aOk
         ? uvec2(packHalf2x16(na0.xy), packHalf2x16(na0.zw)) : uvec2(0u);
     Ap[ar * KP2 + ah * 2u + 1u] = aOk
@@ -80,9 +115,14 @@ void main() {
 
     // Branchless next-tile prefetch; the final iteration repeats the last tile.
     uint kn = min(k0 + KS, p.K - KS);
-    uint kw = (kn >> 3) + wh * 2u;
     uint kx = (kn >> 2) + ah * 2u;
-    nw0 = W4.v[kw + 0u]; nw1 = W4.v[kw + 1u];
+    if (isI8) {
+      nw0 = W4.v[(kn >> 4) + wh];
+      ws = F32(p.scale).v[(kn >> 5) * p.rows + wRow];
+    } else {
+      uint kw = (kn >> 3) + wh * 2u;
+      nw0 = W4.v[kw + 0u]; nw1 = W4.v[kw + 1u];
+    }
     na0 = X4.v[kx + 0u]; na1 = X4.v[kx + 1u];
 
     // Eight uvec2 entries hold 32 halfs. Each uint supplies one FP16 pair.

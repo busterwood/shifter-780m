@@ -4,6 +4,8 @@
 // - 8 waves (4x2 grid): each wave owns 32 rows x 64 tokens (acc[2][4], 0 spills).
 // - Branchless prefetch + branchless inner kk/i WMMA loop + SW=4 L2 tile swizzle.
 // - 18.4 KB LDS (Wp/Ap reused for merged j=0,1 epilogue, register-cached bias) -> 3 WGs/CU.
+// - Optional INT8 weights (p.scale != 0): 16-byte code loads decoded and
+//   multiplied by the FP32 32-column block scale into FP16 LDS values.
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -11,13 +13,22 @@
 layout(local_size_x = 256) in;
 
 layout(push_constant, scalar) uniform P {
-  uint64_t w, x, y, bias, residual;
+  uint64_t w, x, y, bias, residual, scale;
   uint K, rows, T;
 } p;
 
 const uint TN = 128, TM = 128, KS = 32, KP2 = 9; // 9 uvec2 = 36 halfs = 72 B LDS stride (0-way conflict)
 shared uvec2 Wp[TN * KP2]; // 9,216 B (epilogue stages acc[0][i]: 8 * 128 uvec2 = 8,192 B)
 shared uvec2 Ap[TM * KP2]; // 9,216 B (epilogue stages acc[1][i]: 8 * 128 uvec2 = 8,192 B)
+
+// Decode 4 packed INT8 codes (little-endian bytes) to exact FP32 integers.
+// Signed 8-bit extraction sign-extends the field in one operation.
+vec4 i8x4_to_f4(uint w) {
+  return vec4(float(bitfieldExtract(int(w), 0, 8)),
+              float(bitfieldExtract(int(w), 8, 8)),
+              float(bitfieldExtract(int(w), 16, 8)),
+              float(bitfieldExtract(int(w), 24, 8)));
+}
 
 void main() {
   uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
@@ -45,8 +56,22 @@ void main() {
   uint aTok = t0 + min(r, nt - 1u);
   bool aOk = r < nt;
 
-  V4 W4 = V4(p.w + uint64_t(wRow) * p.K * 2u);
+  // INT8 weights: one 16-byte code load per thread/tile (row stride p.K);
+  // FP16 weights: two 16-byte loads of 8 halfs each (row stride 2 * p.K).
+  const bool isI8 = p.scale != uint64_t(0);
+  V4 W4 = V4(p.w + uint64_t(wRow) * (isI8 ? p.K : p.K * 2u));
   F4 X4 = F4(p.x + uint64_t(aTok) * p.K * 4u);
+  uvec4 nw0, nw1;
+  float ws = 1.0;
+  if (isI8) {
+    nw0 = W4.v[h];
+    nw1 = uvec4(0u);
+    // Block 0 scale for this row; later blocks are prefetched with kn.
+    ws = F32(p.scale).v[wRow];
+  } else {
+    nw0 = W4.v[h * 2u + 0u];
+    nw1 = W4.v[h * 2u + 1u];
+  }
 
   uint sgN = sg & 3u, sgM = sg >> 2;
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][4];
@@ -54,15 +79,26 @@ void main() {
     [[unroll]] for (uint i = 0u; i < 4u; ++i)
       acc[j][i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-  uvec4 nw0 = W4.v[h * 2u + 0u], nw1 = W4.v[h * 2u + 1u];
   vec4 nx0 = X4.v[h * 4u + 0u], nx1 = X4.v[h * 4u + 1u], nx2 = X4.v[h * 4u + 2u], nx3 = X4.v[h * 4u + 3u];
 
   for (uint k0 = 0u; k0 < p.K; k0 += KS) {
     if (k0 > 0u) barrier();
-    Wp[r * KP2 + h * 4u + 0u] = wOk ? nw0.xy : uvec2(0u);
-    Wp[r * KP2 + h * 4u + 1u] = wOk ? nw0.zw : uvec2(0u);
-    Wp[r * KP2 + h * 4u + 2u] = wOk ? nw1.xy : uvec2(0u);
-    Wp[r * KP2 + h * 4u + 3u] = wOk ? nw1.zw : uvec2(0u);
+    if (isI8) {
+      // INT8 codes: decode the 16 signed bytes and apply the FP32 scale for
+      // this 32-column block before staging to FP16 LDS.  KS == 32, so each
+      // tile consumes exactly one block scale (prefetched with kn).
+      vec4 f0 = i8x4_to_f4(nw0.x) * ws, f1 = i8x4_to_f4(nw0.y) * ws;
+      vec4 f2 = i8x4_to_f4(nw0.z) * ws, f3 = i8x4_to_f4(nw0.w) * ws;
+      Wp[r * KP2 + h * 4u + 0u] = wOk ? uvec2(packHalf2x16(f0.xy), packHalf2x16(f0.zw)) : uvec2(0u);
+      Wp[r * KP2 + h * 4u + 1u] = wOk ? uvec2(packHalf2x16(f1.xy), packHalf2x16(f1.zw)) : uvec2(0u);
+      Wp[r * KP2 + h * 4u + 2u] = wOk ? uvec2(packHalf2x16(f2.xy), packHalf2x16(f2.zw)) : uvec2(0u);
+      Wp[r * KP2 + h * 4u + 3u] = wOk ? uvec2(packHalf2x16(f3.xy), packHalf2x16(f3.zw)) : uvec2(0u);
+    } else {
+      Wp[r * KP2 + h * 4u + 0u] = wOk ? nw0.xy : uvec2(0u);
+      Wp[r * KP2 + h * 4u + 1u] = wOk ? nw0.zw : uvec2(0u);
+      Wp[r * KP2 + h * 4u + 2u] = wOk ? nw1.xy : uvec2(0u);
+      Wp[r * KP2 + h * 4u + 3u] = wOk ? nw1.zw : uvec2(0u);
+    }
     Ap[r * KP2 + h * 4u + 0u] = aOk ? uvec2(packHalf2x16(nx0.xy), packHalf2x16(nx0.zw)) : uvec2(0u);
     Ap[r * KP2 + h * 4u + 1u] = aOk ? uvec2(packHalf2x16(nx1.xy), packHalf2x16(nx1.zw)) : uvec2(0u);
     Ap[r * KP2 + h * 4u + 2u] = aOk ? uvec2(packHalf2x16(nx2.xy), packHalf2x16(nx2.zw)) : uvec2(0u);
@@ -70,9 +106,14 @@ void main() {
     barrier();
 
     uint kn = min(k0 + KS, p.K - KS);
-    uint kw = (kn >> 3) + h * 2u;
     uint kx = (kn >> 2) + h * 4u;
-    nw0 = W4.v[kw + 0u]; nw1 = W4.v[kw + 1u];
+    if (isI8) {
+      nw0 = W4.v[(kn >> 4) + h];
+      ws = F32(p.scale).v[(kn >> 5) * p.rows + wRow];
+    } else {
+      uint kw = (kn >> 3) + h * 2u;
+      nw0 = W4.v[kw + 0u]; nw1 = W4.v[kw + 1u];
+    }
     nx0 = X4.v[kx + 0u]; nx1 = X4.v[kx + 1u]; nx2 = X4.v[kx + 2u]; nx3 = X4.v[kx + 3u];
 
     [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
