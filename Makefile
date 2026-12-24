@@ -73,14 +73,26 @@ $(BUILD)/bench_gemm_vk: bench/bench_gemm_vk.cpp $(BUILD)/vk.o
 $(BUILD)/bench_moe_vk: bench/bench_moe_vk.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
+$(BUILD)/test_vit_w8a16: bench/test_vit_w8a16.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+
+$(BUILD)/test_vit_vision: bench/test_vit_vision.cpp $(BUILD)/vision.o $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vision.o $(BUILD)/vk.o -o $@ -lvulkan
+
 $(BUILD)/spv/.stamp: $(SHADERS)
 	sh $(SRC)/shaders/build.sh $(BUILD)/spv
 	@touch $@
 
+PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+
+test-vit-w8a16: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/test_vit_w8a16 $(BUILD)/test_vit_vision
+	$(BUILD)/test_vit_w8a16 $(BUILD)/spv 257
+	$(PYTHON) -m unittest -v tests/test_vit_w8a16.py
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean hip test-grammar
+.PHONY: all clean hip test-grammar test-vit-w8a16
 
 $(BUILD)/hip/%.hsaco: hip/%.hip hip/hipmini.h
 	@mkdir -p $(BUILD)/hip

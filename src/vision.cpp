@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -111,10 +112,41 @@ struct MappedFile {
   MappedFile &operator=(const MappedFile &) = delete;
 };
 
+// ViT GEMM push block (local to the ViT encoder; not shared with other
+// modules).  scale == 0 means p.w holds native FP16 weights; a non-zero scale
+// means p.w holds INT8 codes [rows, K] and p.scale points at FP32
+// [ceil(K / 32)][rows] block dequantization scales applied during LDS decode.
 struct VitGemmPush {
-  uint64_t w, x, y, bias, residual;
+  uint64_t w, x, y, bias, residual, scale;
   uint32_t K, rows, T;
 };
+static_assert(sizeof(VitGemmPush) == 64, "ViT push block must be 64 bytes");
+
+constexpr uint32_t kQuantBlock = 32u;
+
+uint64_t align256(uint64_t n) { return (n + 255ull) & ~255ull; }
+
+template <class Fn>
+void parallel_rows(uint64_t n, Fn fn) {
+  unsigned hw = std::thread::hardware_concurrency();
+  uint64_t nt = std::min<uint64_t>(n, hw ? uint64_t(hw) : 1ull);
+  nt = std::min<uint64_t>(nt, 32ull);
+  if (nt <= 1ull) {
+    for (uint64_t r = 0; r < n; ++r) fn(r);
+    return;
+  }
+  const uint64_t chunk = (n + nt - 1ull) / nt;
+  std::vector<std::thread> workers;
+  workers.reserve(size_t(nt));
+  for (uint64_t i = 0; i < nt; ++i) {
+    const uint64_t b = i * chunk, e = std::min(n, b + chunk);
+    if (b >= e) break;
+    workers.emplace_back([&fn, b, e] {
+      for (uint64_t r = b; r < e; ++r) fn(r);
+    });
+  }
+  for (auto &t : workers) t.join();
+}
 
 struct VitLnPush {
   uint64_t x, w, b, y;
@@ -153,6 +185,13 @@ VisionModel::VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
   pipe_["qkv_rope"] = mk("vit_qkv_rope", sizeof(VitQkvRopePush));
   pipe_["attn"] = mk(hasCoop ? "vit_attn" : "vit_attn_rdna2", sizeof(VitAttnPush));
   pipe_["gelu"] = mk("vit_gelu_tanh", sizeof(VitGeluPush));
+
+  // Optional load report; the value names the applied technology, e.g.
+  // LOAD_MMPROJ=quant+w8a16.
+  if (const char *e = std::getenv("LOAD_MMPROJ"); e && *e && std::strcmp(e, "0") != 0) {
+    loadReport_ = true;
+    loadTech_ = e;
+  }
 
   load_mmproj(mmprojPath);
   if (const char *e = std::getenv("ENGINE_VIT_LAYERS_PER_SUBMIT")) {
@@ -342,6 +381,8 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
     std::string name;
     uint32_t rows, cols;
     std::vector<uint8_t> bytes;
+    uint64_t scaleOff = 0;      // non-zero for INT8 weights stored with FP32 scales
+    uint64_t baselineBytes = 0; // legacy FP16 payload size for LOAD_MMPROJ report
   };
   std::vector<Staged> items;
   auto add_f32 = [&](const std::string &name, const GgufTensor &t, uint32_t padLen = 0) {
@@ -352,6 +393,8 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
     std::memcpy(s.bytes.data(), f.data(), s.bytes.size());
     items.push_back(std::move(s));
   };
+  // Native FP16 weight (patch_embd, blk.0, the last block and the merger
+  // projections keep the unmodified vit_gemm_f16 weight path).
   auto add_f16 = [&](const std::string &name, const GgufTensor &t, uint32_t padRows = 0,
                      uint32_t padCols = 0) {
     uint32_t cols = uint32_t(t.ne[0]);
@@ -361,7 +404,75 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
     std::vector<uint16_t> h;
     to_f16(t, rows, cols, pr, pc, h);
     Staged s{name, pr, pc, std::vector<uint8_t>(h.size() * 2u)};
+    s.baselineBytes = s.bytes.size();
     std::memcpy(s.bytes.data(), h.data(), s.bytes.size());
+    items.push_back(std::move(s));
+  };
+  // Symmetric INT8 quantization with 32-column block scales:
+  // scale[b, n] = max|W[n, b*32 : (b+1)*32]| / 127 (FP32), codes are
+  // [rows, padCols] int8 with zero padding; padded rows/columns contribute
+  // zero to the block max.  An all-zero block gets scale 0 and all-zero codes.
+  // Scales are stored block-major [nBlocks, rows] so shader row loads are
+  // contiguous.  Rows are processed in parallel; the result is deterministic.
+  auto add_quant = [&](const std::string &name, const GgufTensor &t, uint32_t padRows = 0,
+                       uint32_t padCols = 0) {
+    const uint32_t cols = uint32_t(t.ne[0]);
+    const uint32_t rows = uint32_t(t.numel() / cols);
+    if (cols == 0u || rows == 0u) throw std::runtime_error("empty mmproj weight: " + name);
+    const uint32_t pr = padRows ? padRows : rows;
+    const uint32_t pc = padCols ? padCols : cols;
+    if (pr < rows || pc < cols)
+      throw std::runtime_error("mmproj weight padding smaller than tensor: " + name);
+    if ((pc % 32u) != 0u)
+      throw std::runtime_error("mmproj weight K is not a multiple of 32: " + name);
+    const uint8_t *src = mf.base + dataStart + t.offset;
+    const uint32_t nBlocks = (pc + kQuantBlock - 1u) / kQuantBlock;
+
+    Staged s;
+    s.name = name;
+    s.rows = pr;
+    s.cols = pc;
+    const size_t codesBytes = size_t(pr) * pc;
+    s.scaleOff = align256(codesBytes);
+    s.baselineBytes = uint64_t(pr) * pc * 2ull; // legacy FP16 payload for the same shape
+    s.bytes.assign(size_t(s.scaleOff) + size_t(nBlocks) * pr * 4u, 0u);
+    auto *q = reinterpret_cast<int8_t *>(s.bytes.data());
+    auto *scales = reinterpret_cast<float *>(s.bytes.data() + s.scaleOff);
+
+    auto quantize = [&](auto valueAt) {
+      parallel_rows(rows, [&](uint64_t r) {
+        thread_local std::vector<float> row;
+        row.assign(pc, 0.0f);
+        for (uint32_t c = 0; c < cols; ++c) row[c] = valueAt(size_t(r), c);
+        int8_t *dst = q + size_t(r) * pc;
+        for (uint32_t b = 0; b < nBlocks; ++b) {
+          const uint32_t c0 = b * kQuantBlock;
+          const uint32_t c1 = std::min(c0 + kQuantBlock, pc);
+          float mx = 0.0f;
+          for (uint32_t c = c0; c < c1; ++c) mx = std::max(mx, std::fabs(row[c]));
+          const float sc = mx > 0.0f ? mx / 127.0f : 0.0f;
+          scales[size_t(b) * pr + r] = sc;
+          if (!(sc > 0.0f)) continue; // zero/NaN block stays all zero
+          const float inv = 1.0f / sc;
+          for (uint32_t c = c0; c < c1; ++c) {
+            long v = std::lrint(row[c] * inv);
+            dst[c] = int8_t(std::clamp<long>(v, -127l, 127l));
+          }
+        }
+      });
+    };
+    if (t.type == 0u) {
+      const auto *f = reinterpret_cast<const float *>(src);
+      quantize([&](size_t r, uint32_t c) { return f[r * cols + c]; });
+    } else if (t.type == 1u) {
+      const auto *h = reinterpret_cast<const uint16_t *>(src);
+      quantize([&](size_t r, uint32_t c) { return f16_to_f32(h[r * cols + c]); });
+    } else if (t.type == 30u) {
+      const auto *b = reinterpret_cast<const uint16_t *>(src);
+      quantize([&](size_t r, uint32_t c) { return bf16_to_f32(b[r * cols + c]); });
+    } else {
+      throw std::runtime_error("unsupported mmproj weight type for " + name);
+    }
     items.push_back(std::move(s));
   };
 
@@ -386,17 +497,28 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
 
   for (uint32_t il = 0; il < layers_; ++il) {
     std::string pfx = "v.blk." + std::to_string(il) + ".";
+    // blk.0 receives the patch projection and the last block feeds post_ln/
+    // merger; both stay native FP16 so quantization error does not enter or
+    // exit the stack through the most sensitive path.
+    const bool useF16 = useF16Block(il);
     add_f32(pfx + "ln1.weight", need(pfx + "ln1.weight"));
     add_f32(pfx + "ln1.bias", need(pfx + "ln1.bias"));
-    add_f16(pfx + "attn_qkv.weight", need(pfx + "attn_qkv.weight"));
+    if (useF16) add_f16(pfx + "attn_qkv.weight", need(pfx + "attn_qkv.weight"));
+    else add_quant(pfx + "attn_qkv.weight", need(pfx + "attn_qkv.weight"));
     add_f32(pfx + "attn_qkv.bias", need(pfx + "attn_qkv.bias"));
-    add_f16(pfx + "attn_out.weight", need(pfx + "attn_out.weight"));
+    if (useF16) add_f16(pfx + "attn_out.weight", need(pfx + "attn_out.weight"));
+    else add_quant(pfx + "attn_out.weight", need(pfx + "attn_out.weight"));
     add_f32(pfx + "attn_out.bias", need(pfx + "attn_out.bias"));
     add_f32(pfx + "ln2.weight", need(pfx + "ln2.weight"));
     add_f32(pfx + "ln2.bias", need(pfx + "ln2.bias"));
-    add_f16(pfx + "ffn_up.weight", need(pfx + "ffn_up.weight"), ffPad_, hidden_);
+    if (useF16) {
+      add_f16(pfx + "ffn_up.weight", need(pfx + "ffn_up.weight"), ffPad_, hidden_);
+      add_f16(pfx + "ffn_down.weight", need(pfx + "ffn_down.weight"), hidden_, ffPad_);
+    } else {
+      add_quant(pfx + "ffn_up.weight", need(pfx + "ffn_up.weight"), ffPad_, hidden_);
+      add_quant(pfx + "ffn_down.weight", need(pfx + "ffn_down.weight"), hidden_, ffPad_);
+    }
     add_f32(pfx + "ffn_up.bias", need(pfx + "ffn_up.bias"), ffPad_);
-    add_f16(pfx + "ffn_down.weight", need(pfx + "ffn_down.weight"), hidden_, ffPad_);
     add_f32(pfx + "ffn_down.bias", need(pfx + "ffn_down.bias"));
   }
 
@@ -407,15 +529,41 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
   add_f16("mm.2.weight", need("mm.2.weight"));
   add_f32("mm.2.bias", need("mm.2.bias"));
 
-  uint64_t totalBytes = 0;
-  for (const auto &s : items) totalBytes += (s.bytes.size() + 255ull) & ~255ull;
+  uint64_t totalBytes = 0, legacyBytes = 0;
+  for (const auto &s : items) {
+    totalBytes += align256(s.bytes.size());
+    legacyBytes += align256(s.baselineBytes ? s.baselineBytes : s.bytes.size());
+  }
+  legacyWeightBytes_ = legacyBytes;
+  weightBytes_ = totalBytes;
+  if (const char *e = std::getenv("SHAPE_MMPROJ"); e && *e && std::strcmp(e, "0") != 0) {
+    const char *tech = loadTech_.empty() ? "shape" : loadTech_.c_str();
+    for (const auto &s : items) {
+      std::fprintf(stderr, "mmproj [%s]: shape %s rows=%u cols=%u bytes=%zu\n", tech,
+                   s.name.c_str(), s.rows, s.cols, s.bytes.size());
+    }
+    std::fprintf(stderr, "mmproj [%s]: shapes %zu tensors, %llu bytes\n", tech, items.size(),
+                 static_cast<unsigned long long>(totalBytes));
+  }
   arena_ = gpu_.alloc(totalBytes, "vision weights");
 
   uint64_t off = 0;
   for (const auto &s : items) {
     gpu_.upload(arena_, off, s.bytes.data(), s.bytes.size());
-    w_[s.name] = {arena_.address + off, s.rows, s.cols};
-    off += (s.bytes.size() + 255ull) & ~255ull;
+    Weight wt;
+    wt.addr = arena_.address + off;
+    wt.scale = s.scaleOff ? arena_.address + off + s.scaleOff : 0ull;
+    wt.rows = s.rows;
+    wt.cols = s.cols;
+    w_[s.name] = wt;
+    off += align256(s.bytes.size());
+  }
+  if (loadReport_) {
+    std::fprintf(stderr,
+                 "mmproj [%s]: weight arena %.1f MB (legacy FP16) -> %.1f MB (INT8 block-32 "
+                 "FP32 scales), saved %.1f MB\n",
+                 loadTech_.c_str(), legacyWeightBytes_ / 1e6, weightBytes_ / 1e6,
+                 (legacyWeightBytes_ - weightBytes_) / 1e6);
   }
 }
 
@@ -430,7 +578,7 @@ void VisionModel::ensure_scratch(uint32_t nPatches) {
   uint64_t at = 0;
   auto reg = [&](const char *name, uint64_t bytes) {
     soff_[name] = at;
-    at += (bytes + 255ull) & ~255ull;
+    at += align256(bytes);
   };
   reg("patches", uint64_t(P) * patchDim * 4u);
   reg("pos_emb", uint64_t(P) * hidden_ * 4u);
@@ -447,7 +595,17 @@ void VisionModel::ensure_scratch(uint32_t nPatches) {
   reg("mm_out", uint64_t(U) * outHidden_ * 4u);
 
   scratch_ = gpu_.alloc(at, "vision scratch");
+  scratchBytes_ = at;
   scratchPatches_ = P;
+
+  if (loadReport_) {
+    // W8A16 keeps the master scratch layout exactly (no A8 buffer, ffPad 4320),
+    // so the legacy and current scratch sizes are identical.
+    const double wSaved = double(legacyWeightBytes_ - weightBytes_) / 1e6;
+    std::fprintf(stderr,
+                 "mmproj [%s]: scratch %.1f MB (legacy %.1f MB, no A8), net VRAM saved %.1f MB\n",
+                 loadTech_.c_str(), at / 1e6, at / 1e6, wSaved);
+  }
 }
 
 void VisionModel::fill_mrope_coords(uint32_t basePos, uint32_t nx, uint32_t ny,
@@ -552,7 +710,7 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
                   const std::string &bname, uint64_t residual) {
     const Weight &wt = w_.at(wname);
     uint64_t bAddr = bname.empty() ? 0ull : w_.at(bname).addr;
-    VitGemmPush p{wt.addr, x, y, bAddr, residual, wt.cols, wt.rows, T};
+    VitGemmPush p{wt.addr, x, y, bAddr, residual, wt.scale, wt.cols, wt.rows, T};
     gpu_.dispatch(pipe_["gemm"], p, (wt.rows + 127u) / 128u, (T + gemmTm - 1u) / gemmTm);
   };
 
