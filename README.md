@@ -37,6 +37,24 @@ long contexts. Each change is a separate upstream pull request; the fork also in
 | Loader compatibility check: a checkpoint the shaders cannot run (codebook other than `mul1`, experts or `lm_head` outside 3–5 integer bits, e.g. turboderp 3.65bpw) is refused at load with a clear error instead of producing garbage | fork only | always on |
 | Runtime MoE top-k reduction; optional token-alpha calibration preserves the checkpoint's trained routed probability mass across decode, prefill, speculative verify and MTP | `TopK_cal` | `--moe-k R`; optional `--moe-topk-norm-calibration token_alpha` |
 
+## Experimental dynamic routing (Qwen4 EXL3 and llama.cpp GGUF)
+
+Add `--moe-dynamic` to `serve.py` or `build/engine` instead of a fixed `--moe-k`.
+It implies `token_alpha` and reserves 16 slots. It requires a checkpoint trained at K=8
+with EXL3 or GGUF experts, including MTP if present. Mixed EXL3/GGUF overrides are supported.
+
+For each token and layer the GPU computes `R = mass(top16) / mass(top8)` from the router.
+It runs 8 experts for `R < 1.50`, 12 for `1.50 <= R < 1.70`, and 16 otherwise.
+The denominator for all routed weights remains the top-8 mass; the shared expert is unchanged.
+These are experimental thresholds, not a measure of task difficulty. Fixed K remains the default.
+
+Inactive slots skip expert weight reads in decode and are excluded from grouped GEMMs in prefill
+and speculative verification. The physical stride, scratch space and some dispatch costs remain
+those of K=16. With `build/engine --timing`, the process prints routing histograms at exit
+for decode, prefill, verify and MTP (including speculative work, not only accepted tokens).
+Use `build/bench_router` for a synthetic routing and grouping check. Compare quality and
+end-to-end time against fixed K=8, K=12 and K=16 on the same workload before deploying.
+
 ## Runtime MoE top-k reduction (`TopK_cal`)
 
 Qwen MoE checkpoints can be served with a configurable number of routed experts per token, from 1 to 16. For example,

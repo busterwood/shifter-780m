@@ -14,7 +14,7 @@
 
 #include <cstdlib>
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
-struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain, pad; uint64_t stats; };
 
 int main(int argc, char **argv) {
   std::string cand = argc > 1 ? argv[1] : "build/spv";
@@ -117,6 +117,56 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < MaxK; ++i)
     expandedCalErr = std::max(expandedCalErr,
                               double(std::fabs(weights16[i] - std::exp(yb[order[i]] - mx) / mass8)));
+  // Three tokens, tied logits inside each rank band. Check the physical
+  // stride, calibrated tail, shared slot and both grouped dispatch layouts.
+  auto dyn = gpu.pipeline("build/spv/topk.spv", sizeof(TopkPush), {1u});
+  constexpr uint32_t N = 3, slots = N * MaxK;
+  const float ratios[N] = {0.25f, 0.60f, 0.85f};
+  std::vector<float> logits(N * (E + 1), -40.f);
+  for (uint32_t t = 0; t < N; ++t) {
+    for (uint32_t j = 0; j < MaxK; ++j)
+      logits[t * (E + 1) + j] = j < KE ? 0.f : std::log(ratios[t]);
+    logits[t * (E + 1) + E] = 0.f;
+  }
+  gpu.upload(Y, 0, logits.data(), logits.size() * 4);
+  gpu.begin();
+  gpu.dispatch(dyn, expandedCal, N);
+  gpu.submit_wait();
+  uint32_t ids[slots];
+  float ws[N * (MaxK + 1)];
+  gpu.download(S, 0, ids, sizeof(ids));
+  gpu.download(T, 0, ws, sizeof(ws));
+  for (uint32_t t = 0; t < N; ++t) {
+    for (uint32_t j = 0; j <= MaxK; ++j) {
+      bool live = j < 8 + 4 * t;
+      if (j < MaxK && ids[t * MaxK + j] != (live ? j : UINT32_MAX)) return 1;
+      float ref = j == MaxK ? 0.5f : !live ? 0.f : (j < KE ? 1.f : ratios[t]) / KE;
+      if (!(std::fabs(ws[t * (MaxK + 1) + j] - ref) < 1e-5f)) return 1;
+    }
+  }
+  auto buf = gpu.alloc(7 * E * 4, "groups");
+  auto ptr = [&](uint32_t i) { return buf.address + i * E * 4; };
+  for (bool small : {false, true}) {
+    struct Group {
+      uint64_t sel, cnt, off, tok, exp, pos, a, b;
+      uint32_t n, k, e, gx, gy, tm;
+    } g{S.address, ptr(0), ptr(1), ptr(2), ptr(3), ptr(4), small ? ptr(5) : ptr(6),
+        small ? ptr(6) : ptr(5), N, MaxK, E, 4, 16, 64};
+    auto group = gpu.pipeline(small ? "build/spv/group_small.spv" : "build/spv/group.spv", sizeof(g));
+    gpu.begin();
+    gpu.dispatch(group, g, 1);
+    gpu.submit_wait();
+    uint32_t out[7][E];
+    gpu.download(buf, 0, out, sizeof(out));
+    if (out[6][1] != 16 || out[6][4] != 16) return 1;
+    for (uint32_t i = 0; i < slots; ++i) {
+      if (i >= 36 && out[3][i] != UINT32_MAX) return 1;
+      if (ids[i] == UINT32_MAX) continue;
+      uint32_t r = out[4][i];
+      if (r >= 36 || out[3][r] != ids[i] || out[2][r] != i / MaxK) return 1;
+    }
+  }
+  std::puts("  dynamic 8/12/16 routing + group/group_small OK");
   double md = 0;
   for (size_t i = 0; i < yb.size(); ++i) md = std::max(md, double(std::fabs(yb[i] - yc[i])));
   double mb = double(w.size()) * 2 / 1e6;

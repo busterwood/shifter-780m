@@ -86,6 +86,8 @@ def main():
                          "at ~650 tok/s), while each extra feed call costs ~5-10%% prefill throughput "
                          "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
                          "common than cancels")
+    ap.add_argument("--moe-dynamic", action="store_true",
+                    help="Qwen4 EXL3/GGUF: choose 8/12/16 experts per token and layer; implies token_alpha")
     ap.add_argument("--moe-k", type=int, default=0,
                     help="Routed experts per token (1..16; default uses checkpoint topK)")
     ap.add_argument("--moe-topk-norm-calibration", choices=("none", "token_alpha"), default="none",

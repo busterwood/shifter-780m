@@ -5,7 +5,8 @@
 // eight logits per lane, no barriers. K and KTrain are at most 16.
 #include "common.glsl"
 layout(local_size_x = 32) in;
-layout(push_constant, scalar) uniform P { uint64_t logits, sel, wts; uint E, K, KTrain; } p;
+layout(constant_id = 0) const uint DYNAMIC_K = 0u; // K=16 stride, KTrain=8
+layout(push_constant, scalar) uniform P { uint64_t logits, sel, wts; uint E, K, KTrain, pad; uint64_t stats; } p;
 void main() {
   uint lane = gl_SubgroupInvocationID, tok = gl_WorkGroupID.x;
   F32 L = F32(p.logits + uint64_t(tok) * (p.E + 1) * 4);
@@ -17,8 +18,9 @@ void main() {
   m = subgroupMax(m);
   // Softmax numerators; the common denominator cancels in the renormalization.
   for (uint i = 0; i < 8; ++i) v[i] = exp(v[i] - m);
-  float z = 0, picked[16];
-  uint ids[16];
+  // Rank k belongs to lane k: no per-lane arrays or indexed readback.
+  float z = 0, tail = 0, picked = 0;
+  uint pickedId = 0xffffffffu;
   uint trainK = p.KTrain > 0u ? p.KTrain : p.K;
   uint searchK = max(p.K, trainK);
   for (uint k = 0; k < searchK; ++k) {
@@ -29,15 +31,19 @@ void main() {
     float g = subgroupMax(best);
     uint id = subgroupMin(best == g ? bi : 0xFFFFFFFFu);
     if (id % 32 == lane) v[id / 32] = -1.0;
-    if (k < p.K) { picked[k] = g; ids[k] = id; }
+    if (k == lane) { picked = g; pickedId = id; }
     if (k < trainK) z += g;
+    else if (DYNAMIC_K != 0u) tail += g;
+  }
+  uint count = p.K;
+  if (DYNAMIC_K != 0u) {
+    // tail / z = M16 / M8 - 1. No division or full softmax needed.
+    count = tail < 0.50 * z ? 8u : tail < 0.70 * z ? 12u : 16u;
+    if (lane == 0u && p.stats != 0) atomicAdd(U32(p.stats).v[(count - 8u) / 4u], 1u);
   }
   if (lane < p.K) {
-    float w = 0;
-    uint id = 0;
-    for (uint k = 0; k < 16; ++k) if (k == lane) { w = picked[k]; id = ids[k]; }
-    SEL.v[lane] = id;
-    WTS.v[lane] = w / z;
+    SEL.v[lane] = lane < count ? pickedId : 0xffffffffu;
+    WTS.v[lane] = lane < count ? picked / z : 0.0;
   }
   if (lane == 0) WTS.v[p.K] = sigmoid(L.v[p.E]);
 }

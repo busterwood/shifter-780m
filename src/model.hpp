@@ -34,6 +34,7 @@ struct Options {
   bool mtp = false;             // load MTP/DSpark weights and maintain draft KV cache
   uint32_t specK = 0;           // speculative draft tokens per step (0 = off; >0 enables mtp)
   uint32_t moeK = 0;            // routed experts per token; 0 uses checkpoint topK (up to 16)
+  bool moeDynamic = false;      // Qwen4 EXL3/GGUF: choose 8/12/16 per token and layer
   bool moeTokenAlpha = false;   // calibrate routed weights against checkpoint topK
   uint32_t mtpVocab = 32768;    // MTP draft shortlist size (0 = full vocab)
   bool mtpVocabSet = false;
@@ -282,7 +283,7 @@ private:
 #endif
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
-  vk::Buffer scratch_, state_, kv_, io_, batch_;
+  vk::Buffer scratch_, state_, kv_, io_, batch_, moeStats_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   // GGML output head through gemm_iq: zeros (tile list / offsets) and per-T record counts (cnt[0] = T).
   vk::Buffer ggHeadZero_, ggHeadCnt_;

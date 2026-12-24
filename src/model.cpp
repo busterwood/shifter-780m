@@ -24,7 +24,7 @@ struct RecPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t 
 struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
-struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain, pad; uint64_t stats; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
 struct CombineNormPush { uint64_t x, add, w, y; uint32_t n, offset; float eps; };
@@ -65,6 +65,12 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   const auto &c = ck_.config();
   isInkling_ = (c.modelType == "inkling2_loop_text");
   isQwen4_ = (c.modelType == "qwen4_moe_text");
+  if (opt_.moeDynamic) {
+    if (!isQwen4_ || !ck_.is_exl3() || c.topK != 8 || (opt_.moeK && opt_.moeK != 16))
+      throw sq::Error("--moe-dynamic requires Qwen4 EXL3 or GGUF trained at K=8 and --moe-k 0 or 16");
+    opt_.moeK = 16;  // physical stride, not necessarily the active count
+    opt_.moeTokenAlpha = true;
+  }
   if ((opt_.moeK && (opt_.moeK > 16 || opt_.moeK > c.experts)) ||
       (opt_.moeTokenAlpha && (!opt_.moeK || c.topK > 16)) ||
       ((opt_.moeK || opt_.moeTokenAlpha) && isInkling_))
@@ -267,6 +273,17 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
 }
 
 Model::~Model() {
+  if (moeStats_.map) {
+    const auto *bins = static_cast<const uint32_t *>(moeStats_.map);
+    for (const char *phase : {"decode", "prefill", "verify", "mtp"}) {
+      double total = double(bins[0]) + bins[1] + bins[2];
+      if (total > 0)
+        std::fprintf(stderr, "dynamic MoE %s: K8=%u K12=%u K16=%u mean=%.2f\n", phase,
+                     bins[0], bins[1], bins[2], (8.0*bins[0] + 12.0*bins[1] + 16.0*bins[2]) / total);
+      bins += 3;
+    }
+    gpu_.free(moeStats_);
+  }
   for (auto &sn : snapshots_) {
     gpu_.free(sn.state);
     gpu_.free(sn.kv);

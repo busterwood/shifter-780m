@@ -11,12 +11,14 @@ layout(constant_id = 1) const uint IN_FP16 = 0; // prefill activations are FP16
 
 layout(push_constant, scalar) uniform P {
   uint64_t x, out_;
-  uint K, xStride, outStride;
+  uint K, xStride, outStride, pad;
+  uint64_t experts; // sel in decode/MTP, grouped rexp in verify
 } p;
 
 void main() {
   uint rec = gl_WorkGroupID.x, b = gl_LocalInvocationID.x;
   if (b >= p.K / 32u) return;
+  if (SWIGLU != 0u && p.experts != 0 && U32(p.experts).v[rec] == 0xffffffffu) return;
   const uint64_t xa = p.x + uint64_t(rec) * p.xStride * (IN_FP16 != 0u ? 2u : 4u);
   F4 X = F4(xa);
   F16 XH = F16(xa);

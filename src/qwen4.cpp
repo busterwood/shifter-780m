@@ -34,7 +34,7 @@ struct GemvShi4Push { uint64_t w, corr, a8, scaleOut, out, sel; uint32_t K, rows
 struct GemvIqPush { uint64_t w, a8, out, sel; uint32_t K, rowsPerExpert, rowBytes, a8Stride, outStride, outOff; };
 struct GemmIqPush { uint64_t w, a8, out, tiles, cnt, off, tok; uint32_t K, rowsPerExpert, rowBytes, a8Stride, outStride, outOff, tm; };
 struct GemmIqhPush { uint64_t w, x, y, tiles, cnt, off, tok; uint32_t K, rowsPerExpert, rowBytes, xStride, yStride, yColOff; };
-struct Q8bPush { uint64_t x, out; uint32_t K, xStride, outStride; };
+struct Q8bPush { uint64_t x, out; uint32_t K, xStride, outStride, pad = 0; uint64_t experts = 0; };
 // GGUF expert kernels (gemv_iq / gemm_iq / gemm_iqh) are specialized on the ggml type id itself.
 static uint32_t iq_kernel_type(uint32_t ggmlType) {
   if (!ggml_ref::info(ggmlType).gpu)
@@ -60,7 +60,7 @@ struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacit
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; uint64_t part = 0; uint32_t kbPer = 0, pad = 0; };
 struct FaMergePush { uint64_t part, gate, out; uint32_t splits, T, nh, gateStride; };
-struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain, pad; uint64_t stats; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct QuantMoePush { uint64_t x, signs, scaleIn, sel, scaleMap, pos, out_; uint32_t K, E, outStride; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
@@ -257,6 +257,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     for (const auto &pfx : expPrefixes)
       for (const char *pr : {"gate", "up", "down"}) {
         const sq::Weight &ew = ck_.weight(pfx + "moe.experts.0." + pr);
+        if (opt_.moeDynamic && ew.codec != sq::Codec::EXL3 && ew.codec != sq::Codec::GGML)
+          throw sq::Error("--moe-dynamic requires EXL3 or GGUF experts in every layer including MTP");
         if (ew.codec == sq::Codec::GGML) ggTypes.insert(iq_kernel_type(ew.ggmlType));
       }
     if (const sq::Weight &hw = ck_.weight("text.output_head"); hw.codec == sq::Codec::GGML) {
@@ -422,7 +424,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["q4_ple_gate"] = mk("qwen4_ple_gate", sizeof(PleGatePush));
   pipe_["q4_ple_conv_add"] = mk("qwen4_ple_conv_add", sizeof(PleConvPush));
   pipe_["q4_mtp_prep"] = mk("qwen4_mtp_prep", sizeof(Q4MtpPrepPush));
-  pipe_["topk"] = mk("topk", sizeof(TopkPush));
+  pipe_["topk"] = mk("topk", sizeof(TopkPush), {uint32_t(opt_.moeDynamic)});
   pipe_["group"] = mk("group", sizeof(GroupPush));
   pipe_["group_small"] = mk("group_small", sizeof(GroupSmallPush));
   pipe_["logprob"] = mk("logprob", sizeof(LogprobPush));
@@ -509,6 +511,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   region("mtp_emb", H * 4);
   region("mtp_cat", uint64_t(HC) * 2 * H * 4);
   scratch_ = gpu_.alloc(at, "qwen4 scratch");
+  if (opt_.moeDynamic && opt_.timing) {
+    moeStats_ = gpu_.alloc_host(4 * 3 * sizeof(uint32_t), "dynamic MoE histogram");
+    std::memset(moeStats_.map, 0, 4 * 3 * sizeof(uint32_t));
+  }
 
   // Recurrent state (30 GDN layers + 1 PLE 9-token conv ring)
   uint32_t gdnLayers = 0, attnLayers = 0;
@@ -1498,6 +1504,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   gpu_.dispatch(pipe_["quant_2048"], q1s, 1);
   gpu_.barrier();
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
+  tk.stats = moeStats_.address;
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
   stamp("router");
@@ -1575,7 +1582,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     gpu_.barrier();
     stamp("moe.gateup");
 
-    Q8bPush q2{R("gu"), R("a8"), F, 2 * F, Rec4k};
+    Q8bPush q2{R("gu"), R("a8"), F, 2 * F, Rec4k, 0, opt_.moeDynamic ? R("sel") : 0};
     gpu_.dispatch(pipe_["q8b_sw"], q2, E);
     QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
                   0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
@@ -1735,6 +1742,7 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
   gpu_.barrier();
 
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
+  if (moeStats_.map) tk.stats = moeStats_.address + 12;
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   struct { uint64_t a8, ucols; uint32_t T, K; } unSg{R("recd"), R("ucols"), Tn, H};
   gpu_.dispatch(pipe_["outlier_union"], unSg, 1);
@@ -2022,6 +2030,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   gpu_.dispatch(pipe_["quant_2048"], qsg, Tn);
   gpu_.barrier();
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
+  if (moeStats_.map) tk.stats = moeStats_.address + 24;
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   gpu_.barrier();
   const uint32_t gxGu = isGgMoe ? (F / 4u / iqRep_) : isExl3Moe ? (F / 128u) : ((2 * F) / 4);
@@ -2049,7 +2058,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     gpu_.barrier();
     stamp("moe.gateup");
 
-    Q8bPush q2{R("gu"), R("rece"), F, 2 * F, Rec4k};
+    Q8bPush q2{R("gu"), R("rece"), F, 2 * F, Rec4k, 0, opt_.moeDynamic ? R("rexp") : 0};
     gpu_.dispatch(pipe_["q8b_sw"], q2, Tn * E);
     QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
     gpu_.dispatch(pipe_["quant_swiglu_512"], qsd, Tn);
@@ -2362,6 +2371,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
   gpu_.dispatch(pipe_["quant_2048"], q1s, 1);
   gpu_.barrier();
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
+  if (moeStats_.map) tk.stats = moeStats_.address + 36;
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
 
@@ -2413,7 +2423,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
     GemvI8Push gus{addr(sg.core), sgA8, addr(sg.outputScale), R("gu") + uint64_t(E) * 2 * F * 4, 0, H, 2 * F, Rec4k, 0};
     gpu_.dispatch(pipe_["gemv_i8"], gus, (2 * F + 3) / 4);
     gpu_.barrier();
-    Q8bPush q2{R("gu"), R("a8"), F, 2 * F, Rec4k};
+    Q8bPush q2{R("gu"), R("a8"), F, 2 * F, Rec4k, 0, opt_.moeDynamic ? R("sel") : 0};
     gpu_.dispatch(pipe_["q8b_sw"], q2, E);
     QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
                   0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};

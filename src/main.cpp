@@ -81,6 +81,7 @@ int main(int argc, char **argv) try {
       probeVisOut = next();
     }
     else if (a == "--spec-k") { o.specK = uint32_t(std::stoul(next())); if (o.specK) o.mtp = true; }
+    else if (a == "--moe-dynamic") o.moeDynamic = true;
     else if (a == "--moe-k") o.moeK = uint32_t(std::stoul(next()));
     else if (a == "--moe-topk-norm-calibration") {
       std::string mode = next();

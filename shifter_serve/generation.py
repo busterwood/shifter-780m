@@ -166,7 +166,8 @@ class Model:
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
-                             moe_k=args.moe_k, moe_calibration=args.moe_topk_norm_calibration)
+                             moe_k=args.moe_k, moe_calibration=args.moe_topk_norm_calibration,
+                             moe_dynamic=args.moe_dynamic)
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
