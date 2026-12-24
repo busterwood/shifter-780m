@@ -409,7 +409,7 @@ int serve_stdio(Model &m) {
         const auto specConf = spec_conf_thresholds();
         const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
         float cumConf = 1.0f;
-        bool lookedUp = false;
+        bool lookedUp = false;   // no MTP pass ran, so the commit must write the MTP KV row of tok0 too
         if (lookK > 0) {
           for (uint32_t dtok : hist.propose(tok0, lookK)) {
             ToolGrammar::State next = stAfter.back();
@@ -521,7 +521,7 @@ int serve_stdio(Model &m) {
           uint32_t emit = ok ? batch[d + 1] : corr;
           seen.insert(emit);
           if (stop.count(emit)) {
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
             outToks.push_back(emit);
             outConsumed.push_back(false);
             done = true;
@@ -534,7 +534,7 @@ int serve_stdio(Model &m) {
             outConsumed.push_back(true);
           } else {
             m.ple_prefetch_after_commit(batch, keep, emit);
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
             pendingTok = emit;
             done = true;
             break;
@@ -544,7 +544,7 @@ int serve_stdio(Model &m) {
           auto allowB = allowAt(stAfter[keep - 1]);
           uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen, ptr(allowB)); // before the commit (no rng use there)
           m.ple_prefetch_after_commit(batch, keep, bonus);
-          m.verify_commit(batch, keep, tlogits[keep - 1], true);
+          m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
           seen.insert(bonus);
           if (stop.count(bonus) && outToks.size() < maxNew) {
             outToks.push_back(bonus);
