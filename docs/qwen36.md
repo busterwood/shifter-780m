@@ -52,6 +52,36 @@ Same machine (**AMD Radeon 780M, Ryzen 7 8745HS, DDR5-5600, RADV**) vs. `llama.c
 
 ---
 
+## Bounding long prompt attention on the 780M
+
+For Qwen3.6 with 16 query heads and two KV heads, one unsplit prefill
+dispatch can take much longer as the prefix grows. Try the following
+settings separately, keeping the model, prompt, `--chunk`, capacity
+and layers per submission fixed.
+
+| `QWEN36_FA_SLICE` | Behavior |
+|---|---|
+| unset | Keep the original dispatch |
+| `1` | Limit the query rows per submission using a budget of 2²⁷ query-key pairs per head |
+| `aligned` | Apply the same limit and consider 96-row boundaries at 131072 positions and above |
+
+Both options keep the full KV history, the original projection batch and
+the existing attention shader. Only the unsplit FP16 output path is sliced.
+The alternative split-K path and short split-and-merge calls are unchanged.
+The budget is a scheduling heuristic. It cannot guarantee a particular GPU
+duration or raise the device's maximum buffer size.
+
+The shader handles 16 queries per workgroup for each KV head. With two KV
+heads, 96 rows give 12 workgroups. The aligned option rounds down only if
+the estimated number of workgroup rounds falls, the final submission does
+not grow and at most two additional submissions are needed. More submissions
+cost CPU time. Compare elapsed prefill time on a long prefix before adopting
+this setting.
+
+Run `make test-fa-slice` for the CPU geometry checks. On a suitable Vulkan
+device, `make test-fa-slice-gpu` also compares split and single dispatches
+on small inputs, including partial groups and nonzero prefix lengths.
+
 ## Direct CLI and tools
 
 ```sh

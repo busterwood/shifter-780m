@@ -116,3 +116,17 @@ $(BUILD)/bench_moe: hip/bench_moe.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/a4.hsaco $(
 	$(CXX) $(CXXFLAGS) hip/bench_moe.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
 hip: $(BUILD)/bench_gemm $(BUILD)/test_fit $(BUILD)/make_shi4 $(BUILD)/test_a4 $(BUILD)/bench_moe
+
+.PHONY: test-fa-slice test-fa-slice-gpu
+$(BUILD)/fa_slice_test: tests/qwen36_fa_slice.cpp $(SRC)/fa_slice.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(SRC) $< -o $@
+
+test-fa-slice: $(BUILD)/fa_slice_test
+	$<
+
+$(BUILD)/fa_slice_gpu: tests/qwen36_fa_slice.cpp $(SRC)/fa_slice.hpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -DTEST_FA_GPU -I$(SRC) $(ENGINE_FLAGS) $< $(BUILD)/vk.o -lvulkan -o $@
+
+test-fa-slice-gpu: $(BUILD)/fa_slice_gpu $(BUILD)/spv/.stamp
+	$< $(BUILD)/spv
