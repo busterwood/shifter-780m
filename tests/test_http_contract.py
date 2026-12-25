@@ -15,6 +15,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import compaction  # noqa: E402
+from shifter_serve.engine import ClientGone, Engine  # noqa: E402
+from shifter_serve.metrics import Metrics  # noqa: E402
 from shifter_serve.generation import Model  # noqa: E402
 from shifter_serve.http_api import Handler  # noqa: E402
 from shifter_serve.output import parse_tool_calls as real_parse_tool_calls  # noqa: E402
@@ -372,6 +374,102 @@ class TestTimingsContract(unittest.TestCase):
             "draft_n": 12,
             "draft_n_accepted": 9,
         })
+
+
+class TestMetrics(unittest.TestCase):
+    def setUp(self):
+        registry = mock.patch.object(Handler, "metrics", Metrics())
+        registry.start()
+        self.addCleanup(registry.stop)
+
+    def scrape(self):
+        handler = Handler.__new__(Handler)
+        handler.path, handler.command = "/metrics/?probe=1", "GET"
+        handler.requestline = "GET /metrics/?probe=1 HTTP/1.1"
+        handler.request_version = "HTTP/1.1"
+        handler.log_message = lambda *a: None
+        handler.wfile = io.BytesIO()
+        handler.do_GET()
+        head, body = split_response(handler.wfile.getvalue())
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"))
+        self.assertIn(b"Content-Type: text/plain; version=0.0.4", head)
+        self.assertIn(f"Content-Length: {len(body)}".encode(), head)
+        self.assertIn(b"# TYPE shifter_draft_rounds_total counter\n", body)
+        self.assertIn(b"# TYPE shifter_in_flight gauge\n", body)
+        return {key: float(value) for key, value in
+                (line.split() for line in body.decode().splitlines() if not line.startswith("#"))}
+
+    def test_rounds_skip_target_only_calls_and_reset(self):
+        # Exercise both native generation paths with one empty speculative call.
+        for ephemeral in (False, True):
+            model = make_run_model([], [[1, 2]] * 2)
+            e = model.engine = Engine.__new__(Engine)
+            e.lock, e.preempt, e.capacity = threading.Lock(), False, 64
+            e.spec_k, e.tokens, e.eos, e.active, e.generation = 3, [], [], {}, 0
+            e.begin_fg_wait = e.end_fg_wait = e.ensure_active_live = lambda: None
+            e.last_cache, e.last_cached_tokens = "miss", 0
+            e.prepare = lambda *a, **k: 2
+            e._start_progress = e._feed_slice = e._finish_progress = lambda *a, **k: None
+            proposals = iter([3, 0, 2])
+
+            def reply(op, **kwargs):
+                if op == "next_spec":
+                    return dict(toks=[7], consumed=[True], accepted=0, drafted=next(proposals))
+                if op == "next":
+                    return dict(tok=8, consumed=True)
+                return dict(ok=True)
+
+            e.call = reply
+            body = dict(CHAT_BODY, max_tokens=3)
+            if ephemeral:
+                body["messages"] = [{"role": "system", "content": "Title generator"}]
+            event = sse_events(post_chat(dict(body, stream=True), model))[-1]
+            self.assertEqual(e.last_spec, (3, 0, 5))
+            self.assertEqual(event["timings"]["draft_rounds"], 2)
+            self.assertEqual(event["timings"]["draft_n_accepted"], 0)
+
+            e.spec_k = 0
+            raw = post_chat(body, model)
+            self.assertNotIn("draft_rounds", json.loads(split_response(raw)[1])["timings"])
+            self.assertEqual(e.last_draft_rounds, 0)
+        totals = self.scrape()
+        self.assertEqual(totals["shifter_requests_total"], 4)
+        self.assertEqual(totals["shifter_draft_rounds_total"], 4)
+        self.assertEqual(totals["shifter_draft_n_total"], 10)
+
+    def test_rates_and_counts_across_endpoints(self):
+        self.assertTrue(all(v == 0 for v in self.scrape().values()))
+        model = make_model()
+        model.tok = types.SimpleNamespace(encode=lambda *a, **kw: types.SimpleNamespace(ids=[1, 2]))
+        post_chat({"prompt": "hello"}, model, "/v1/completions")
+        post_chat({"input": "hello", "stream": True}, model, "/v1/responses")
+        raw = post_chat(CHAT_BODY, model)
+        totals = self.scrape()
+        timings = json.loads(split_response(raw)[1])["timings"]
+        for field in ("prompt_per_second", "predicted_per_second"):
+            self.assertEqual(totals["shifter_" + field], timings[field])
+        self.assertEqual(totals["shifter_prompt_n_total"], 6)
+        self.assertEqual(totals["shifter_predicted_n_total"], 3)
+        self.assertEqual(totals["shifter_prompt_ms_total"], 30)
+
+    def test_failure_and_disconnect_release_in_flight(self):
+        model = make_model()
+        observed = []
+
+        def disconnect(*args, **kwargs):
+            observed.append(self.scrape()["shifter_in_flight"])
+            raise ClientGone
+
+        model.run = disconnect
+        post_chat(CHAT_BODY, model)
+        post_chat({}, path="/v1/completions")
+        self.assertEqual(observed, [1])
+        totals = self.scrape()
+        self.assertEqual(totals["shifter_in_flight"], 0)
+        self.assertEqual(totals["shifter_errors_total"], 1)
+        self.assertEqual(totals["shifter_disconnects_total"], 1)
+        self.assertEqual(totals["shifter_requests_total"], 2)
+        self.assertEqual(totals["shifter_prompt_n_total"], 0)
 
 
 if __name__ == "__main__":

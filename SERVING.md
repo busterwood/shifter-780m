@@ -188,6 +188,33 @@ Client notes:
 
 ---
 
+## Timings and metrics
+
+Read `timings` from the chat or text completion object, or from the final chat
+SSE chunk. Prompt speed counts the newly evaluated tokens (`prompt_n`). Cached
+tokens are reported separately in `cache_n`. Decode speed counts
+`max(predicted_n - 1, 0)` steps because the first token uses prefill logits.
+
+When the worker proposes tokens, `draft_n` counts proposals, `draft_n_accepted`
+counts accepted proposals and `draft_rounds` counts calls that proposed at least
+one token. A rejected proposal still counts. A target-only fallback adds no round.
+
+`GET /metrics` returns Prometheus text format 0.0.4. Metrics are shared by all
+clients of this server process and reset when it restarts. They contain no
+prompts, generated text or per-request labels.
+
+- `shifter_requests_total` and `shifter_in_flight` count POSTs received and currently
+  active, including time queued. Errors (including preemptions) and detected
+  disconnects are tracked in `shifter_errors_total` and `shifter_disconnects_total`.
+- Completed generations on chat, text and Responses endpoints add to
+  `shifter_<field>_total` for `cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`,
+  `predicted_ms` and the three draft fields. This work counts even if the final
+  write fails. The Responses API keeps its existing response format.
+- `shifter_prompt_per_second` and `shifter_predicted_per_second` show the latest
+  generation's rates. For accepted tokens per round, divide the increase in
+  `shifter_draft_n_accepted_total` by the increase in `shifter_draft_rounds_total`
+  over the same interval. Skip intervals with zero rounds or a process restart.
+
 ## Responses API (OpenAI `/v1/responses`)
 
 `POST /v1/responses` (and the un-prefixed `POST /responses`) speaks the OpenAI **Responses API**. `serve.py` converts the request into the same chat-completions body handled by `/v1/chat/completions`, runs the shared generation pipeline, and formats the result as a Responses object or its SSE event stream.
