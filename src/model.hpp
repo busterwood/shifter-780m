@@ -111,7 +111,16 @@ public:
   // Covers FA split-K (fa_splits is bounded by this), dense verify, and
   // QSA verify chunks = T*(qsaTop/32)+1 (max 8*8*129=1032 <= 1280).
   static constexpr uint32_t PartMaxTokens = 1280;
-  uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
+  // Qwen4: 5 (tok0 + 4 drafts), or up to MaxVerify with ENGINE_PROMPT_LOOKUP_WIDE = longest lookup draft.
+  static uint32_t qwen4_max_verify() {
+    static const uint32_t v = [] {
+      const char *e = std::getenv("ENGINE_PROMPT_LOOKUP_WIDE");
+      const int k = e ? std::atoi(e) : 0;
+      return k <= 4 ? 5u : (k + 1 >= int(MaxVerify) ? uint32_t(MaxVerify) : uint32_t(k) + 1u);
+    }();
+    return v;
+  }
+  uint32_t max_verify() const { return isInkling_ ? 8u : (isQwen4_ ? qwen4_max_verify() : 5u); }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
   void verify_forward(const std::vector<uint32_t> &tokens,

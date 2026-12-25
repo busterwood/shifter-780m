@@ -123,6 +123,7 @@ int serve_stdio(Model &m) {
     hist = PromptLookup(uint32_t(std::atoi(e)), mn && std::atoi(mn) > 0 ? uint32_t(std::atoi(mn)) : 2u);
   }
   const bool lookupOn = hist.enabled();
+  bool lookStreak = false;   // the last round was a lookup draft of 4+ tokens, all accepted
   std::optional<ToolGrammar> grammar;   // the request's tool-call grammar (begin), if any
   ToolGrammar::State gst;               // its state after the committed tokens
   // The grammar's mask for the next token after state `st`; null when it allows everything.
@@ -384,7 +385,8 @@ int serve_stdio(Model &m) {
         // Lookup drafting needs no MTP head; it only needs a history that mirrors the KV.
         uint32_t lookK = 0;
         if (lookupOn && m.position() > 0 && hist.size() == m.position() && maxNew > 1 && remCap > 1)
-          lookK = std::min({m.max_verify() - 1, maxNew - 1, remCap - 1});
+          // More than 4 drafts only right after a lookup round that was accepted whole.
+          lookK = std::min({lookStreak ? m.max_verify() - 1 : std::min(4u, m.max_verify() - 1), maxNew - 1, remCap - 1});
         if (K == 0 && lookK == 0) {
           m.step(tok0);
           if (lookupOn)
@@ -553,6 +555,7 @@ int serve_stdio(Model &m) {
             pendingTok = bonus;
           }
         }
+        lookStreak = lookedUp && drafted >= 4 && accepted == drafted;
         gst = stAfter[keep - 1];   // the committed tokens: tok0 and the accepted drafts
         if (lookupOn)
           for (uint32_t i = 0; i < keep; ++i)

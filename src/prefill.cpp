@@ -568,7 +568,7 @@ void Model::prefill(const std::vector<uint32_t> &ids) {
   // small-batch verify path: batched GEMVs and split-K decode attention instead
   // of 128-row prefill tiles that are mostly padding. Same state, KV, MTP KV
   // and logits as the batched prefill (`--check-verify`).
-  if (mtpEnabled_ && !lpTargets_ && ids.size() <= max_verify() && !std::getenv("ENGINE_NO_VERIFY_FEED")) {
+  if (mtpEnabled_ && !lpTargets_ && ids.size() <= (isInkling_ ? max_verify() : 5u) && !std::getenv("ENGINE_NO_VERIFY_FEED")) {
     for (uint32_t token : ids)
       if (token >= c.vocab)
         throw sq::Error("token id out of range");
