@@ -42,6 +42,14 @@ test-grammar: $(BUILD)/tool_grammar_test
 $(BUILD)/engine: $(OBJS) $(ENGINE_DEPS)
 	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(ENGINE_LIBS)
 
+$(BUILD)/kv_layout_test: tests/kv_layout_test.cpp $(SRC)/kv_layout.hpp $(SRC)/checkpoint.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+.PHONY: test-kv-layout
+test-kv-layout: $(BUILD)/kv_layout_test
+	$(BUILD)/kv_layout_test
+
 $(BUILD)/bench_kvq8: bench/bench_kvq8.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 

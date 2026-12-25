@@ -247,7 +247,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     for (uint32_t j = 0; j < i; ++j)
       a += c.fullAttention[j];
     uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
-    uint64_t kc = kv_.address + uint64_t(a) * 2 * kvBytes, vc = kc + kvBytes;
+    uint64_t kc = kv_layer_address(a), vc = kc + kvBytes;
     const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256; // 9216 projection rows
     batch_proj(p + "attention.query", "xn", Tn, "big", QW);
     gpu_.barrier();
@@ -486,7 +486,7 @@ void Model::record_mtp_kv_batch(uint64_t embAddr, uint64_t hidAddr, uint32_t Tn,
   batch_linear("mtp.layers.0.attention.query", R("xn"), Tn, R("big"), QW);
   gpu_.barrier();
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
-  uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+  uint64_t kc = kv_layer_address(mtpKvLayer_), vc = kc + kvBytes;
   PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
               addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,
               c.heads, c.kvHeads, mtpPos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta};

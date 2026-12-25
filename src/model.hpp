@@ -3,6 +3,7 @@
 
 #include "checkpoint.hpp"
 #include "dspark.hpp"
+#include "kv_layout.hpp"
 #include "ple.hpp"
 #include "vision.hpp"
 #ifdef WITH_HSA
@@ -157,6 +158,13 @@ private:
   void record_mtp_kv_batch(uint64_t embAddr, uint64_t hidAddr, uint32_t Tn, uint32_t mtpPos0);
   void embed_token(uint32_t token, float *dst) const;
   uint32_t kv_slice_count() const;
+  uint64_t allocate_kv_banks(uint32_t layers);
+  void reset_kv_banks();
+  uint32_t kv_bank_count() const { return 1u + uint32_t(kvExtra_.size()); }
+  vk::Buffer &kv_bank(uint32_t bank) { return bank ? kvExtra_.at(bank - 1) : kv_; }
+  uint32_t kv_bank_slices(uint32_t bank) const;
+  uint64_t kv_layer_address(uint32_t layer);
+  void reserve_snapshot_kv(std::vector<vk::Buffer> &banks, uint32_t positions);
   void ensure_kv(uint32_t needPositions);
 public:
   // Give back the KV/QSA slabs above max(keepPositions, position) (rounded up to a slab).
@@ -280,6 +288,8 @@ private:
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
   vk::Buffer scratch_, state_, kv_, io_, batch_;
+  KvLayout kvLayout_;
+  std::vector<vk::Buffer> kvExtra_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   // GGML output head through gemm_iq: zeros (tile list / offsets) and per-T record counts (cnt[0] = T).
   vk::Buffer ggHeadZero_, ggHeadCnt_;
@@ -330,7 +340,7 @@ private:
   ProgressFn progressCb_;
   struct Snapshot {
     vk::Buffer state;
-    vk::Buffer kv;
+    std::vector<vk::Buffer> kv;
     vk::Buffer dsparkKv;
     vk::Buffer qsaRawK;
     vk::Buffer qsaPooledK;

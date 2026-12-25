@@ -50,6 +50,7 @@ struct Info {
   bool cooperativeMatrix = false;
   bool sparseBuffer = false;
   uint32_t maxPush = 0;
+  uint64_t maxBufferSize = 0, maxMemoryAllocationSize = 0;
 };
 
 class Gpu {

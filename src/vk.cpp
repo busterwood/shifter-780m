@@ -53,9 +53,13 @@ Gpu::Gpu(bool verbose) {
 
   VkPhysicalDeviceShaderIntegerDotProductProperties dotp{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES};
-  VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dotp};
+  VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, &dotp};
+  VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES, &m3};
+  VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m4};
   vkGetPhysicalDeviceProperties2(phys_, &props);
   info_.name = props.properties.deviceName;
+  info_.maxBufferSize = m4.maxBufferSize;
+  info_.maxMemoryAllocationSize = m3.maxMemoryAllocationSize;
   info_.maxPush = props.properties.limits.maxPushConstantsSize;
   info_.integerDot4x8Accelerated = dotp.integerDotProduct4x8BitPackedSignedAccelerated;
   tsPeriod_ = props.properties.limits.timestampPeriod;

@@ -210,25 +210,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   mtpKvLayer_ = attnLayers;
   uint32_t totalKvLayers = attnLayers + (mtpEnabled_ ? 1u : 0u);
   uint64_t gdnBytes = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
-  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2 * 2;
   state_ = gpu_.alloc(gdnLayers * gdnBytes, "gdn state");
-  uint64_t kvTotalBytes = totalKvLayers * kvBytes;
-  uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
-  if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
-    vk::Buffer sp = gpu_.alloc_sparse(kvTotalBytes, "kv cache");
-    if (sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 &&
-        (uint64_t(1024) * 512 % sp.sparseAlign) == 0) {
-      kv_ = std::move(sp);
-      kvCommitted_ = 0;
-    } else {
-      gpu_.free(sp);
-      kv_ = gpu_.alloc(kvTotalBytes, "kv cache");
-      kvCommitted_ = opt_.capacity;
-    }
-  } else {
-    kv_ = gpu_.alloc(kvTotalBytes, "kv cache");
-    kvCommitted_ = opt_.capacity;
-  }
+  const uint64_t kvTotalBytes = allocate_kv_banks(totalKvLayers);
   if (mtpEnabled_) {
     uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
     specState_ = gpu_.alloc(state_.size, "spec gdn backup");
@@ -258,13 +241,13 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     std::fprintf(stderr,
                  "model: %u layers, resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u positions%s)\n",
                  c.layers, gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
-                 kv_.size / 1048576.0, opt_.capacity, kv_.sparse ? ", sparse paged" : "");
+                 kvTotalBytes / 1048576.0, opt_.capacity, kv_.sparse ? ", sparse paged" : "");
 }
 
 Model::~Model() {
   for (auto &sn : snapshots_) {
     gpu_.free(sn.state);
-    gpu_.free(sn.kv);
+    for (auto &b : sn.kv) gpu_.free(b);
     gpu_.free(sn.dsparkKv);
     gpu_.free(sn.qsaRawK);
     gpu_.free(sn.qsaPooledK);
@@ -276,6 +259,7 @@ Model::~Model() {
   gpu_.free(scratch_);
   gpu_.free(state_);
   gpu_.free(kv_);
+  for (auto &b : kvExtra_) gpu_.free(b);
   gpu_.free(io_);
   gpu_.free(batch_);
   gpu_.free(mtpShortlist_);
@@ -522,8 +506,20 @@ void Model::ensure_kv(uint32_t needPositions) {
   if (target <= kvCommitted_)
     return;
   uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
-  gpu_.bind_sparse_slices(kv_, kv_slice_count(), sliceStride,
-                          uint64_t(kvCommitted_) * kvElemBytes_, uint64_t(target) * kvElemBytes_, "kv slab");
+  const uint64_t oldOff = uint64_t(kvCommitted_) * kvElemBytes_;
+  uint32_t bank = 0;
+  try {
+    for (; bank < kv_bank_count(); ++bank)
+      gpu_.bind_sparse_slices(kv_bank(bank), kv_bank_slices(bank), sliceStride,
+                              oldOff, uint64_t(target) * kvElemBytes_, "kv slab");
+  } catch (...) {
+    // Keep sparse ranges synchronized when a subsequent allocation fails.
+    while (bank > 0) {
+      --bank;
+      gpu_.unbind_sparse_tail(kv_bank(bank), kv_bank_slices(bank), sliceStride, oldOff);
+    }
+    throw;
+  }
   kvCommitted_ = target;
 }
 
@@ -534,7 +530,11 @@ uint32_t Model::trim_kv(uint32_t keepPositions) {
   {
     const uint32_t S = kvSlabTokens_;
     const uint64_t keepOff = uint64_t((keep + S - 1) / S) * S * kvElemBytes_;
-    const uint64_t left = gpu_.unbind_sparse_tail(kv_, kv_slice_count(), uint64_t(opt_.capacity) * kvElemBytes_, keepOff);
+    const uint64_t stride = uint64_t(opt_.capacity) * kvElemBytes_;
+    const uint64_t left = gpu_.unbind_sparse_tail(kv_, kv_bank_slices(0), stride, keepOff);
+    for (uint32_t bank = 1; bank < kv_bank_count(); ++bank)
+      if (gpu_.unbind_sparse_tail(kv_bank(bank), kv_bank_slices(bank), stride, keepOff) != left)
+        throw sq::Error("inconsistent KV bank ranges");
     kvCommitted_ = uint32_t(left / kvElemBytes_);
   }
   if (isQwen4_ && qsaRawK_.sparse) {
@@ -562,13 +562,7 @@ void Model::reset() {
   pos_ = 0;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
-  if (kv_.sparse) {
-    if (kvCommitted_ > 0)
-      gpu_.fill_zero_slices(kv_, kv_slice_count(), uint64_t(opt_.capacity) * kvElemBytes_,
-                            uint64_t(kvCommitted_) * kvElemBytes_);
-  } else {
-    gpu_.fill_zero(kv_);
-  }
+  reset_kv_banks();
 }
 
 // Final norm of the residual in scratch x, A8 + rotation, SQ6 head into the
@@ -739,7 +733,7 @@ void Model::record_layer(uint32_t i, bool normDone, uint64_t nextNormW) {
     for (uint32_t j = 0; j < i; ++j)
       a += c.fullAttention[j];
     uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
-    uint64_t kc = kv_.address + uint64_t(a) * 2 * kvBytes, vc = kc + kvBytes;
+    uint64_t kc = kv_layer_address(a), vc = kc + kvBytes;
     record_linear(p + "attention.query", R("xn"), R("big"), 0);
     gpu_.barrier();
     stamp("attn.in");
@@ -906,7 +900,7 @@ void Model::record_mtp_kv_single(uint64_t embAddr, uint64_t hidAddr, uint32_t mt
   record_linear("mtp.layers.0.attention.query", R("xn"), R("big"), 0);
   gpu_.barrier();
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
-  uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+  uint64_t kc = kv_layer_address(mtpKvLayer_), vc = kc + kvBytes;
   PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
               addr(ck_.param_tensor("mtp/layers/0/attention/key_norm")), R("q"), kc, vc, 0,
               c.heads, c.kvHeads, mtpPos, opt_.capacity, c.rotaryDim, 0, c.eps, c.ropeTheta};
@@ -956,7 +950,7 @@ void Model::mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidd
   stamp("mtp.in");
 
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
-  uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+  uint64_t kc = kv_layer_address(mtpKvLayer_), vc = kc + kvBytes;
   record_linear("mtp.layers.0.attention.query", R("xn"), R("big"), 0);
   gpu_.barrier();
   PrepPush pp{R("big"), addr(ck_.param_tensor("mtp/layers/0/attention/query_norm")),
@@ -1092,21 +1086,84 @@ uint32_t Model::mtp_draft_greedy(uint32_t token, uint32_t mtpPos, bool useChainH
   return doShort ? mtpVocabIds_[res.idx] : res.idx;
 }
 
+uint64_t Model::allocate_kv_banks(uint32_t layers) {
+  const auto &c = ck_.config();
+  // Both virtual buffers and dense snapshot allocations must fit.
+  const auto &info = gpu_.info();
+  const uint64_t sliceStride = uint64_t(opt_.capacity) * kv_row_bytes();
+  kvLayout_ = KvLayout::plan(layers, c.kvHeads, sliceStride,
+                             std::min(info.maxBufferSize, info.maxMemoryAllocationSize));
+  kvExtra_.resize(kvLayout_.count() - 1u);
+  bool sparse = gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV");
+  if (sparse) {
+    for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
+      auto &b = kv_bank(bank);
+      b = gpu_.alloc_sparse(kv_bank_slices(bank) * sliceStride, "kv cache");
+      if (!b.sparseAlign || sliceStride % b.sparseAlign ||
+          (uint64_t(kvSlabTokens_) * kv_row_bytes()) % b.sparseAlign) {
+        sparse = false;
+        break;
+      }
+    }
+  }
+  if (!sparse) {
+    for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
+      auto &b = kv_bank(bank);
+      gpu_.free(b);
+      b = gpu_.alloc(kv_bank_slices(bank) * sliceStride, "kv cache");
+    }
+    kvCommitted_ = opt_.capacity;
+  }
+  if (opt_.verbose && kv_bank_count() > 1)
+    std::fprintf(stderr, "%s: KV split into %u buffers, up to %u layers each\n",
+                 isQwen4_ ? "qwen4" : "model", kv_bank_count(), kvLayout_.layersPerBank);
+  return uint64_t(layers) * kvLayout_.layerBytes;
+}
+
+void Model::reset_kv_banks() {
+  for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
+    auto &b = kv_bank(bank);
+    if (b.sparse)
+      gpu_.fill_zero_slices(b, kv_bank_slices(bank), uint64_t(opt_.capacity) * kvElemBytes_,
+                            uint64_t(kvCommitted_) * kvElemBytes_);
+    else
+      gpu_.fill_zero(b);
+  }
+}
+
+uint64_t Model::kv_layer_address(uint32_t layer) {
+  if (kvExtra_.empty()) return kv_.address + uint64_t(layer) * kvLayout_.layerBytes;
+  return kv_bank(kvLayout_.bank(layer)).address + kvLayout_.offset(layer);
+}
+
+uint32_t Model::kv_bank_slices(uint32_t bank) const {
+  // Inkling uses its own single-buffer layout and shares snapshot code.
+  return kvExtra_.empty() ? kv_slice_count() : kvLayout_.slices(bank);
+}
+
+void Model::reserve_snapshot_kv(std::vector<vk::Buffer> &banks, uint32_t positions) {
+  banks.resize(kv_bank_count());
+  for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
+    const uint64_t need = uint64_t(kv_bank_slices(bank)) * positions * kvElemBytes_;
+    auto &b = banks[bank];
+    if (b.size < need) {
+      gpu_.free(b);
+      b = gpu_.alloc(need, "snapshot kv");
+    }
+  }
+}
+
 void Model::snapshot(uint32_t slot, bool saveKv) {
   if (slot >= snapshots_.size())
     snapshots_.resize(slot + 1);
   auto &sn = snapshots_[slot];
+  sn.valid = false; // Growing or filling a later bank can fail after earlier banks changed.
   if (!sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
-  const uint32_t nSlices = kv_slice_count();
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   const uint64_t sliceBytes = uint64_t(pos_) * kvElemBytes_;
   if (saveKv && pos_ > 0) {
-    uint64_t need = uint64_t(nSlices) * sliceBytes;
-    if (sn.kv.size < need) {
-      gpu_.free(sn.kv);
-      sn.kv = gpu_.alloc(need, "snapshot kv");
-    }
+    reserve_snapshot_kv(sn.kv, pos_);
     if (dspark_) {
       uint64_t dNeed = dspark_->kv_snapshot_bytes(pos_);
       if (sn.dsparkKv.size < dNeed) {
@@ -1132,8 +1189,11 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   gpu_.begin();
   gpu_.copy(state_, 0, sn.state, 0, state_.size);
   if (saveKv && pos_ > 0) {
-    for (uint32_t s = 0; s < nSlices; ++s)
-      gpu_.copy(kv_, uint64_t(s) * sliceStride, sn.kv, uint64_t(s) * sliceBytes, sliceBytes);
+    for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
+      const uint32_t slices = kv_bank_slices(bank);
+      for (uint32_t s = 0; s < slices; ++s)
+        gpu_.copy(kv_bank(bank), uint64_t(s) * sliceStride, sn.kv[bank], uint64_t(s) * sliceBytes, sliceBytes);
+    }
     if (dspark_)
       dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
@@ -1176,7 +1236,6 @@ bool Model::restore(uint32_t slot) {
   if (slot >= snapshots_.size() || !snapshots_[slot].valid)
     return false;
   auto &sn = snapshots_[slot];
-  const uint32_t nSlices = kv_slice_count();
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   const uint64_t sliceBytes = uint64_t(sn.pos) * kvElemBytes_;
   const uint32_t H = ck_.config().hidden;
@@ -1188,8 +1247,11 @@ bool Model::restore(uint32_t slot) {
   gpu_.begin();
   gpu_.copy(sn.state, 0, state_, 0, state_.size);
   if (sn.hasKv && sn.pos > 0) {
-    for (uint32_t s = 0; s < nSlices; ++s)
-      gpu_.copy(sn.kv, uint64_t(s) * sliceBytes, kv_, uint64_t(s) * sliceStride, sliceBytes);
+    for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
+      const uint32_t slices = kv_bank_slices(bank);
+      for (uint32_t s = 0; s < slices; ++s)
+        gpu_.copy(sn.kv[bank], uint64_t(s) * sliceBytes, kv_bank(bank), uint64_t(s) * sliceStride, sliceBytes);
+    }
     if (dspark_ && sn.dsparkKv.buffer)
       dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
@@ -1229,7 +1291,8 @@ void Model::free_snapshot(uint32_t slot) {
     return;
   auto &sn = snapshots_[slot];
   gpu_.free(sn.state);
-  gpu_.free(sn.kv);
+  for (auto &b : sn.kv) gpu_.free(b);
+  sn.kv.clear();
   gpu_.free(sn.dsparkKv);
   gpu_.free(sn.qsaRawK);
   gpu_.free(sn.qsaPooledK);
@@ -1269,7 +1332,7 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
   auto &sn = snapshots_[slot];
   const uint32_t nSlices = kv_slice_count();
   const uint64_t kvBytes = uint64_t(nSlices) * sn.pos * kvElemBytes_;
-  if (sn.kv.size < kvBytes)
+  if (sn.kv.size() != kv_bank_count())
     return false;
 
   std::error_code ec;
@@ -1304,7 +1367,14 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
     }
     return true;
   };
-  if (!write_buf(sn.state, state_.size) || !write_buf(sn.kv, kvBytes)) {
+  // Serialize consecutive layer ranges without per-bank padding. The
+  // snapshot stays compatible with a different context capacity on load.
+  bool written = write_buf(sn.state, state_.size);
+  for (uint32_t bank = 0; written && bank < kv_bank_count(); ++bank) {
+    const uint64_t bytes = uint64_t(kv_bank_slices(bank)) * sn.pos * kvElemBytes_;
+    written = sn.kv[bank].size >= bytes && write_buf(sn.kv[bank], bytes);
+  }
+  if (!written) {
     out.close();
     std::filesystem::remove(tmp, ec);
     return false;
@@ -1387,12 +1457,10 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   if (slot >= snapshots_.size())
     snapshots_.resize(slot + 1);
   auto &sn = snapshots_[slot];
+  sn.valid = false; // Growing or filling a later bank can fail after earlier banks changed.
   if (!sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
-  if (sn.kv.size < hdr.kvBytes) {
-    gpu_.free(sn.kv);
-    sn.kv = gpu_.alloc(hdr.kvBytes, "snapshot kv");
-  }
+  reserve_snapshot_kv(sn.kv, hdr.pos);
   if (dsBytes > 0 && sn.dsparkKv.size < dsBytes) {
     gpu_.free(sn.dsparkKv);
     sn.dsparkKv = gpu_.alloc(dsBytes, "snapshot dspark kv");
@@ -1418,8 +1486,11 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     }
     return true;
   };
-  if (!read_buf(sn.state, hdr.stateBytes) || !read_buf(sn.kv, hdr.kvBytes))
+  if (!read_buf(sn.state, hdr.stateBytes))
     return false;
+  for (uint32_t bank = 0; bank < kv_bank_count(); ++bank)
+    if (!read_buf(sn.kv[bank], uint64_t(kv_bank_slices(bank)) * hdr.pos * kvElemBytes_))
+      return false;
   if (dsBytes > 0 && !read_buf(sn.dsparkKv, dsBytes))
     return false;
   if (qsaRawBytes > 0 && !read_buf(sn.qsaRawK, qsaRawBytes))

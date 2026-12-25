@@ -519,24 +519,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   state_ = gpu_.alloc(pleRingOff_ + pleRingBytes, "qwen4 state");
 
   // Attention KV cache (sparse virtual paged when supported)
-  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes() * 2;
-  uint64_t kvTotalBytes = uint64_t(qsaLayers_) * kvBytes;
-  uint64_t sliceStride = uint64_t(opt_.capacity) * kv_row_bytes();
-  if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
-    vk::Buffer sp = gpu_.alloc_sparse(kvTotalBytes, "kv cache");
-    if (sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 &&
-        (uint64_t(kvSlabTokens_) * kv_row_bytes() % sp.sparseAlign) == 0) {
-      kv_ = std::move(sp);
-      kvCommitted_ = 0;
-    } else {
-      gpu_.free(sp);
-      kv_ = gpu_.alloc(kvTotalBytes, "kv cache");
-      kvCommitted_ = opt_.capacity;
-    }
-  } else {
-    kv_ = gpu_.alloc(kvTotalBytes, "kv cache");
-    kvCommitted_ = opt_.capacity;
-  }
+  const uint64_t kvTotalBytes = allocate_kv_banks(qsaLayers_);
 
   // QSA Indexer rawK ([qsaLayers, capacity, 128] FP16) & pooledK ([qsaLayers, capacity/4, 128] FP16)
   uint64_t rawSliceStride = uint64_t(opt_.capacity) * 256u;
@@ -608,7 +591,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
                  " [init %.1f s, reset %.2f s]\n",
                  c.layers, gdnLayers, attnLayers, mtpEnabled_ ? " + MTP" : "",
                  gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
-                 (kv_.size + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
+                 (kvTotalBytes + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
                  kv_.sparse ? ", sparse paged" : "", initSec, resetSec);
 }
 
@@ -948,13 +931,7 @@ void Model::qwen4_reset() {
   pleTokenRing_[1] = ple::missing_token;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
-  if (kv_.sparse) {
-    if (kvCommitted_ > 0)
-      gpu_.fill_zero_slices(kv_, kv_slice_count(), uint64_t(opt_.capacity) * kvElemBytes_,
-                            uint64_t(kvCommitted_) * kvElemBytes_);
-  } else {
-    gpu_.fill_zero(kv_);
-  }
+  reset_kv_banks();
   if (qsaRawK_.sparse) {
     if (qsaCommitted_ > 0) {
       gpu_.fill_zero_slices(qsaRawK_, qsaLayers_, uint64_t(opt_.capacity) * 256u,
@@ -1192,7 +1169,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
 
   const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
   const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
-  const uint64_t kc = kv_.address + uint64_t(attnIdx) * 2 * kvBytes, vc = kc + kvBytes;
+  const uint64_t kc = kv_layer_address(attnIdx), vc = kc + kvBytes;
   const uint64_t rawK = qsaRawK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity / 4u) * 256u;
 
@@ -2262,7 +2239,7 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
   gpu_.barrier();
 
   const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
-  const uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+  const uint64_t kc = kv_layer_address(mtpKvLayer_), vc = kc + kvBytes;
   const uint64_t rawK = qsaRawK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity / 4u) * 256u;
   const uint64_t rpBuf = mropeActive_ ? ropePosBuf_.address : 0ull;
