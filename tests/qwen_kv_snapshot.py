@@ -9,6 +9,7 @@ bank boundaries across layers without submitting a full 256K prompt.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -20,7 +21,10 @@ def main():
     if not __debug__:
         raise RuntimeError("Run with Python assertions enabled")
     with tempfile.TemporaryDirectory() as td, subprocess.Popen(
-        [*sys.argv[1:], "--serve"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        [*sys.argv[1:], "--serve"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        # Random tokens can fail the confidence gate on every round. Exercise
+        # MTP verification across restores even on low-confidence prefixes.
+        env={**os.environ, "ENGINE_SPEC_CONF": "0"},
     ) as engine:
         def reply():
             while True:
