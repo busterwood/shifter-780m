@@ -68,6 +68,7 @@ DEFAULT_MAX_TOKENS = 0
 
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+    live_stats = None         # set to the Stats collector by main() for live dashboard telemetry
 
     def __init__(self, args):
         g = None
@@ -103,6 +104,13 @@ class Model:
             else:
                 tmpl_src = g.meta["tokenizer.chat_template"]
             default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
+        custom_tmpl = (getattr(args, "chat_template", "") or "").strip()
+        if custom_tmpl:
+            if not os.path.isfile(custom_tmpl):
+                raise ValueError(f"chat template not found: {custom_tmpl}")
+            with open(custom_tmpl, "r", encoding="utf-8") as f:
+                tmpl_src = f.read()
+            sys.stderr.write(f"chat: using custom template {custom_tmpl}\n")
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
         def raise_exception(msg):
@@ -157,12 +165,15 @@ class Model:
                              kv_budget=getattr(args, "kv_budget", 0),
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
-                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
+                             moe_k=args.moe_k, moe_calibration=args.moe_topk_norm_calibration,
+                             moe_dynamic=args.moe_dynamic)
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
         self._latest_convos: "OrderedDict[str, dict]" = OrderedDict()
+        self.live_stats = None   # set to the Stats collector by main() for live dashboard telemetry
         self._convo_rev = 0
         self._bg_candidate = None
         self._bg_promoted_info = None
@@ -897,26 +908,42 @@ class Model:
 
             def force_token():
                 return close_id if budget["active"] and budget["left"] <= 0 else None
+
+        def live_progress(msg):
+            """Mirror engine prefill progress into live stats for the dashboard."""
+            if self.live_stats:
+                self.live_stats.live_prefill_progress(msg.get("done", 0), msg.get("total", 0),
+                                                      msg.get("elapsed_s", 0.0))
+            if on_progress is not None:
+                on_progress(msg)
+
         with e.lock:
             t0 = time.time()
+            if self.live_stats:
+                self.live_stats.live_start()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
             if ephemeral:
                 fed = len(prompt_ids)
+                # Spec stays on even with stop sequences: the engine breaks
+                # drafting/verification on stop tokens inside the spec loop.
                 gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
-                                      allow_spec=not stops, progress_cb=on_progress, images=images)
+                                      progress_cb=live_progress, images=images)
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
                                 query_split=query_split, preuser_split=preuser_split,
-                                progress_cb=on_progress, images=images,
+                                progress_cb=live_progress, images=images,
                                 preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
                 t1 = time.time()
-                gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
+                if self.live_stats:
+                    self.live_stats.live_prefill_done(t1 - t0, fed)
+                gen = e.generate(limit, self.sampling(body),
                                  reasoning_budget=force_token if budget is not None else None,
                                  budget_active=(lambda: budget["active"]) if budget is not None else None,
                                  budget_left=(lambda: budget["left"]) if budget is not None else None,
                                  grammar=self.tool_grammar(body, prompt_ids))
             out, text, finish = [], "", "length"
+            decode_t0 = None  # first decode token timestamp, for live tok/s
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
             clean = False  # False => the consumer vanished mid-decode (client gone)
@@ -926,8 +953,10 @@ class Model:
                         finish = None  # superseded by a newer request; handler stops quietly
                         break
                     tok, consumed = item if budget is not None else (item, True)
-                    if t1 is None:
-                        t1 = time.time()
+                    if decode_t0 is None:
+                        decode_t0 = time.time()
+                        if self.live_stats:
+                            self.live_stats.live_decode_start(decode_t0)
                     if tok in self.eos:
                         finish = "stop"
                         clean = True
@@ -935,6 +964,8 @@ class Model:
                     if not consumed:
                         break
                     out.append(tok)
+                    if self.live_stats:
+                        self.live_stats.live_token()
                     canonical_close = budget is not None and budget["active"] and tok == close_id
                     if budget is not None and budget["active"] and not canonical_close:
                         budget["left"] -= 1
@@ -967,6 +998,8 @@ class Model:
                     clean = True
             finally:
                 gen.close()
+                if self.live_stats:
+                    self.live_stats.live_end()
                 if not clean and not ephemeral:
                     # Rewind past the discarded partial answer so the live prefix
                     # cache still matches the next request for this conversation.

@@ -64,10 +64,12 @@ class TestReasoningBudget(unittest.TestCase):
                                  ("next", None), ("next", None)])
         self.assertEqual(tokens, [1, 2, 3])
 
-    def test_stop_strings_keep_plain_next(self):
+    def test_stop_strings_keep_spec_active(self):
+        # Stop sequences no longer disable speculation: the engine breaks
+        # drafting/verification on stop tokens inside the spec loop.
         calls, tokens = self.run_budget([1, 3, 0], stop=["zzz"])
         self.assertEqual(calls, [("begin", None), ("next", None), ("next", 2),
-                                 ("next", None), ("next", None)])
+                                 ("next_spec", None), ("next_spec", None)])
         self.assertEqual(tokens, [1, 2, 3])
 
     def test_max_tokens_is_shared_across_the_switch(self):

@@ -15,6 +15,7 @@ from compaction import (
     DEFAULT_START_TOKENS,
     DEFAULT_TARGET_TOKENS,
 )
+from shifter_serve.dashboard import Stats
 from shifter_serve.engine import DEFAULT_CACHE_DIR, FEED_CHUNK
 from shifter_serve import generation
 from shifter_serve.generation import Model
@@ -85,6 +86,12 @@ def main():
                          "at ~650 tok/s), while each extra feed call costs ~5-10%% prefill throughput "
                          "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
                          "common than cancels")
+    ap.add_argument("--moe-dynamic", action="store_true",
+                    help="Qwen4 EXL3/GGUF: choose 8/12/16 experts per token and layer; implies token_alpha")
+    ap.add_argument("--moe-k", type=int, default=0,
+                    help="Routed experts per token (1..16; default uses checkpoint topK)")
+    ap.add_argument("--moe-topk-norm-calibration", choices=("none", "token_alpha"), default="none",
+                    help="Calibrate routed weights against checkpoint topK probability mass (reductions and increases)")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
@@ -113,6 +120,10 @@ def main():
                     help="Minimum MemAvailable MiB required for background candidate state (default: 4096)")
     ap.add_argument("--report-effective-usage", action="store_true",
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
+    ap.add_argument("--stats-log", default=os.path.join(DEFAULT_CACHE_DIR, "stats.jsonl"),
+                    help="Append per-request stats here for cross-restart history (empty to disable)")
+    ap.add_argument("--chat-template", default="",
+                    help="Path to a chat_template.jinja overriding the model's built-in chat template")
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
@@ -126,9 +137,12 @@ def main():
     sys.stderr.flush()
     tLoad = time.time()
     Handler.model = Model(args)
+    Handler.stats_rec = Stats(Handler.model.name, args.capacity,
+                              log_path=args.stats_log or "")
+    Handler.model.live_stats = Handler.stats_rec
     loadSec = time.time() - tLoad
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     url = _http_url(args.host, srv.server_address[1])
-    sys.stderr.write(f"serving {Handler.model.name} on {url} (port {srv.server_address[1]}) in {loadSec:.1f} s\n")
+    sys.stderr.write(f"serving {Handler.model.name} on {url} (dashboard: {url}/) in {loadSec:.1f} s\n")
     sys.stderr.flush()
     srv.serve_forever()

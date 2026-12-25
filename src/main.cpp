@@ -81,6 +81,13 @@ int main(int argc, char **argv) try {
       probeVisOut = next();
     }
     else if (a == "--spec-k") { o.specK = uint32_t(std::stoul(next())); if (o.specK) o.mtp = true; }
+    else if (a == "--moe-dynamic") o.moeDynamic = true;
+    else if (a == "--moe-k") o.moeK = uint32_t(std::stoul(next()));
+    else if (a == "--moe-topk-norm-calibration") {
+      std::string mode = next();
+      if (mode == "token_alpha") o.moeTokenAlpha = true;
+      else if (mode != "none") throw std::runtime_error("--moe-topk-norm-calibration must be none or token_alpha");
+    }
     else if (a == "--mtp-vocab") { o.mtpVocab = uint32_t(std::stoul(next())); o.mtpVocabSet = true; }
     else if (a == "--check-mtp") { checkMtp = true; o.mtp = true; }
     else if (a == "--check-verify") { checkVerify = true; o.mtp = true; }

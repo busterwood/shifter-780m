@@ -44,8 +44,20 @@ Key `serve.py` flags:
 - `--temperature`, `--top-p`, `--top-k` (defaults for requests that omit them: `0.6`, `0.95`, `20`), `--max-tokens N` (reply limit for requests without `max_tokens`, like llama-server `-n`; default `0` = to the end of the context)
 - `--mtp-file PATH` (standalone MTP safetensors that replaces the checkpoint's MTP module)
 - `/chat/completions`, `/completions` and `/models` are also served without the `/v1` prefix, for clients that call the base URL the way llama-server allows.
+- `--stats-log ~/.cache/shifter-780m/stats.jsonl` (append per-request telemetry here for cross-restart history; set empty `""` to disable)
 
 Only one request runs at a time; ephemeral background utility prompts (such as title generation) run without clobbering the live KV cache. If a client disconnects mid-stream, the engine rewinds to the end of the prompt, so the abandoned partial answer never poisons the prefix cache; an edited resend of the last message reuses a checkpoint taken just before it. With `--preempt`, a newer chat request also **preempts** the one in flight: the stale generation stops within one decode round (or one 4096-token prefill chunk), the engine rewinds to the longest consistent snapshot, and the stopped request gets a `request_superseded` error (HTTP 409, or an SSE error event once streaming). Use it for a single interactive user whose client does not close abandoned streams; leave it off when several clients share the server, since without it requests queue as before.
+
+---
+
+## Dashboard, chat UI, and statistics
+
+`serve.py` serves a built-in statistics dashboard and a minimal chat interface (no extra dependencies, single self-contained HTML pages):
+
+- **`GET /`** — live dashboard: session totals (requests, tokens in/out, average decode and prefill tok/s, cache hit rate, speculative acceptance, uptime), GPU utilization (via sysfs), a decode/prefill speed chart over the last 100 requests, and a recent-requests table.
+- **`GET /chat`** — ultra-basic chat UI (think OpenWebUI stripped to the bone): one streaming chat window against `/v1/chat/completions`, live prefill progress and tok/s, collapsible reasoning blocks, a stop button, and a clear button. Conversation lives only in the page (no history, no projects, no tools); reloading starts fresh.
+- **`GET /stats`** — the same data as JSON: `{model, capacity, uptime_s, gpu_busy_percent, requests, totals, cache_hits, finishes, recent[]}` where each recent record has `t`, `n`, `finish`, `prompt_tokens`, `completion_tokens`, `cached_tokens`, `prefilled`, `prefill_s`, `decode_s`, `prefill_tok_s`, `tok_s`, `spec_rounds/accepted/drafted`, and `cache` (`live`/`active`/`pinned`/`disk`/`miss`).
+- **`--stats-log`** — every finished request is also appended as one JSON line to `~/.cache/shifter-780m/stats.jsonl` (default), so history survives server restarts. Only metadata is recorded — never prompt or response text.
 
 ---
 

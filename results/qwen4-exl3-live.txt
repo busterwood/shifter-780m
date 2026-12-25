@@ -1,0 +1,6 @@
+# qwen4-exl3-live: serve.py @ :8096  (2026-12-08T17:15:51+01:00)
+"prefill 1017 tokens 1.188 s (856 tok/s)"
+"prefill 4019 tokens 3.998 s (1005 tok/s)"
+"decode after 1500-token prompt: 18.3 ms/token (54.5 tok/s, 3.69 tok/round, 96.91% accept)"
+
+result for rebuilt eval.sh since the original could not find promt.txt. Here for statistical reasons only.

@@ -7,7 +7,8 @@
                             --draft models/inkling2/Inkling-2-Mini-DSpark.gguf
 
 Endpoints: GET /v1/models (max_model_len gives --capacity), POST /v1/chat/completions (stream or not),
-POST /v1/completions (raw prompt). The tokenizer and chat template are the
+POST /v1/completions (raw prompt), GET /stats (JSON telemetry), GET / (dashboard UI), GET /chat (minimal chat UI).
+The tokenizer and chat template are the
 ones embedded in the checkpoint. One request runs at a time; the engine keeps
 the last prompt's state, so a follow-up turn only prefills its new tokens.
 """

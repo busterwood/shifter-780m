@@ -309,7 +309,8 @@ class TestUsageContract(unittest.TestCase):
         self.assertTrue(head.startswith(b"HTTP/1.1 200"))
         payload = json.loads(body)
         self.assertEqual(payload["choices"][0]["text"], "hi")
-        self.assertEqual(payload["usage"], {"prompt_tokens": 3, "completion_tokens": 5})
+        self.assertEqual(payload["usage"], {"prompt_tokens": 3, "completion_tokens": 5,
+                                            "prompt_tokens_details": {"cached_tokens": 0}})
         # Same timings object as chat responses; the stub stats carry no
         # prefill/decode durations, so the rate fields stay zero.
         self.assertEqual(payload["timings"], {

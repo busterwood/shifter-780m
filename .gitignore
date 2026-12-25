@@ -8,3 +8,4 @@ probes/wmma/*.hsaco
 experiments/exl3/bench_exl3
 experiments/exl3/bench_layout
 experiments/exl3/spv/
+*.bak

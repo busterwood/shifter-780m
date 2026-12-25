@@ -17,12 +17,23 @@ class TestEngineCaps(unittest.TestCase):
         self.model = f.name
         self.addCleanup(os.unlink, f.name)
 
-    def start(self, hello):
+    def start(self, hello, **options):
         """Build an Engine against a fake worker that answers with `hello`."""
         self.proc = mock.Mock()
         with mock.patch.object(serve_engine.subprocess, "Popen", return_value=self.proc), \
                 mock.patch.object(serve_engine.Engine, "read", return_value=hello):
-            return serve_engine.Engine(self.model, 128, "build/engine")
+            return serve_engine.Engine(self.model, 128, "build/engine", **options)
+
+    def test_dynamic_routing_worker_and_cache_identity(self):
+        hello = self.hello(caps={"force_token": True})
+        dynamic = self.start(hello, moe_dynamic=True)
+        fixed = self.start(hello, moe_k=16, moe_calibration="token_alpha")
+        self.assertIn("--moe-dynamic", dynamic.cmd)
+        self.assertIn("token_alpha", dynamic.cmd)
+        self.assertNotIn("--moe-dynamic", fixed.cmd)
+        self.assertNotEqual(dynamic.model_fp, fixed.model_fp)
+        with self.assertRaises(ValueError):
+            self.start(hello, moe_dynamic=True, moe_k=8)
 
     @staticmethod
     def hello(**extra):

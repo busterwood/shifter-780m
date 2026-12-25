@@ -62,6 +62,7 @@ void main() {
   uint nbWave = nb0 + nWave * TILES_W;
   uint slot = gl_WorkGroupID.y;
   uint expert = (p.sel != uint64_t(0)) ? U32(p.sel).v[slot] : 0u;
+  if (expert == 0xffffffffu) return; // uniform across the workgroup
 
   uint KT = p.K >> 4u;
   uint NT = p.N >> 4u;

@@ -10,6 +10,8 @@ from shifter_serve.engine import ClientGone, Preempted
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.output import InklingParser, parse_tool_calls
 from shifter_serve import responses as responses_api
+from shifter_serve.chat import chat_html
+from shifter_serve.dashboard import dashboard_html
 
 
 def _think_close_index(held):
@@ -72,6 +74,7 @@ def api_path(path):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     model: Model = None
+    stats_rec = None       # shifter_serve.dashboard.Stats, set by app.main()
     _stream_started = False
     _stream_done = False
     _stream_open = False   # a chunked response is in progress
@@ -119,7 +122,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"object": "list", "data": [
                 {"id": self.model.name, "object": "model", "owned_by": "local",
                  "max_model_len": self.model.engine.capacity}]})
-        elif api_path(self.path) in ("/health", ""):
+        elif api_path(self.path) == "/stats":
+            snap = self.stats_rec.snapshot()
+            try:
+                snap["context_len"] = len(self.model.engine.tokens)
+            except Exception:
+                snap["context_len"] = None
+            self.send_json(200, snap)
+        elif api_path(self.path) == "":
+            data = dashboard_html().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif api_path(self.path) == "/chat":
+            data = chat_html().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif api_path(self.path) == "/health":
             self.send_json(200, {"status": "ok"})
         else:
             self.send_json(404, {"error": {"message": "not found"}})
@@ -129,6 +153,9 @@ class Handler(BaseHTTPRequestHandler):
         self._stream_done = False
         self._stream_open = False
         self._responded = False
+        busy = self.stats_rec is not None  # dashboard "generating" state (set by app.main)
+        if busy:
+            self.stats_rec.begin()
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -156,6 +183,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(400, str(e), "invalid_request_error")
         except Exception as e:  # engine failure or any other server fault
             self._send_error(500, str(e), "server_error")
+        finally:
+            if busy:
+                self.stats_rec.end()
 
     def sse(self, obj):
         data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
@@ -346,6 +376,8 @@ class Handler(BaseHTTPRequestHandler):
             usage = self._build_usage(m, stats, reasoning)
             sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
                              "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % stats)
+            if Handler.stats_rec is not None:
+                Handler.stats_rec.record(stats, finish, ephemeral=ephemeral)
             return {"reasoning": reasoning, "content": content, "calls": calls,
                     "finish": finish, "usage": usage, "stats": stats}
         text, in_think, held, sent_content = "", thinking, "", ""
@@ -408,6 +440,8 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write(("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
                           "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)" % stats)
                          + comp_note + "\n")
+        if Handler.stats_rec is not None:
+            Handler.stats_rec.record(stats, finish, ephemeral=ephemeral)
         if on_delta is not None:
             if held and not in_think and not calls:
                 if not sent_content:
@@ -551,5 +585,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",
                              "created": int(time.time()), "model": m.name,
                              "choices": [{"index": 0, "text": text, "finish_reason": finish}],
-                             "usage": {"prompt_tokens": len(ids), "completion_tokens": stats["completion_tokens"]},
+                             "usage": {"prompt_tokens": len(ids), "completion_tokens": stats["completion_tokens"],
+                                       "prompt_tokens_details": {"cached_tokens": max(0, len(ids) - stats["prefilled"])}},
                              "timings": self._build_timings(stats)})
+        if Handler.stats_rec is not None:
+            Handler.stats_rec.record(stats, finish)

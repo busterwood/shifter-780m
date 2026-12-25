@@ -1,0 +1,1 @@
+# qwen4-exl3: /home/richi/Progetti/shifter-780m/models/qwen4-exl3-4.17bpw   (2026-12-09T18:54:02+01:00)
