@@ -1,5 +1,8 @@
 # Performance (Radeon 780M, Ryzen 7 8745HS, RADV, current numbers only)
 
+For driver checks, long contexts and reproducible A/B tests, see the
+[Radeon 780M profiling guide](docs/radeon-780m.md).
+
 Same machine, same model. Baseline: llama.cpp Vulkan build (`llama-bench -ngl 99 -fa 1`)
 with unsloth `Qwen3.6-35B-A3B-UD-Q4_K_M` (20.6 GiB), `-p 1000,4000,8000` and
 decode `-n 128` (`-d 8000` for the long context). shifter-780m: `build/engine --prefill`
