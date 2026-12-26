@@ -147,6 +147,21 @@ int main(int argc, char **argv) {
             r2 += ref * ref;
           }
         report("gemv_iq", mx, r2, uint64_t(E) * N, 1e-4);
+
+        // Dynamic routing leaves the inactive suffix untouched, even with a full dispatch.
+        sel[E - 1] = 0xffffffffu;
+        gpu.upload(S, 0, sel, sizeof sel);
+        std::vector<float> masked(got.size(), -12345.f);
+        gpu.upload(O, 0, masked.data(), masked.size() * 4);
+        gpu.begin();
+        gpu.dispatch(pp, p, N / (4 * (32 / lanes) * 4), E);
+        gpu.submit_wait();
+        gpu.download(O, 0, masked.data(), masked.size() * 4);
+        std::fill(got.end() - N, got.end(), -12345.f);
+        if (masked != got) {
+          std::fprintf(stderr, "%s K %u gemv_iq dynamic mask FAIL\n", in.name, K);
+          ++fails;
+        }
       }
       { // gemm_iq, verify mode: actExp = {0..3}, 3 records per expert (records 0..11 in expert order)
         vk::Pipeline pp = gpu.pipeline("build/spv/gemm_iq.spv", sizeof(GemmIqPush), {lanes, t, 0u, 8u});

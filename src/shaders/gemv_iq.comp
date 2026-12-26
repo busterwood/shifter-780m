@@ -43,6 +43,9 @@ float sub_dot(uint64_t row, uint ib, uvec4 x0, uvec4 x1) {
 }
 
 void main() {
+  uint slot = gl_WorkGroupID.y;
+  uint expert = p.sel != 0 ? U32(p.sel).v[slot] : slot;
+  if (expert == 0xffffffffu) return; // inactive dynamic slot, uniform across the workgroup
   grid_load(gl_LocalInvocationID.x, 128u);
   barrier();
 
@@ -51,8 +54,6 @@ void main() {
   for (uint rep = 0; rep < REP; ++rep) {
     uint r = ((gl_WorkGroupID.x * REP + rep) * 4 + gl_SubgroupID) * (32 / LANES) + sub;
     if (r >= p.rowsPerExpert) return;
-    uint slot = gl_WorkGroupID.y;
-    uint expert = p.sel != 0 ? U32(p.sel).v[slot] : slot;
     uint64_t row = p.w + (uint64_t(expert) * p.rowsPerExpert + r) * p.rowBytes;
     uint64_t a8 = p.a8 + uint64_t(slot) * p.a8Stride;
     V4 X4 = V4(a8 + A8_CODES);

@@ -35,6 +35,9 @@ struct Options {
   uint32_t layersPerSubmit = 4; // prefill layers per GPU submission (4 measured ~+3.8% prefill vs 2, same RAM/outputs)
   bool mtp = false;             // load MTP/DSpark weights and maintain draft KV cache
   uint32_t specK = 0;           // speculative draft tokens per step (0 = off; >0 enables mtp)
+  uint32_t moeK = 0;            // routed experts per token; 0 uses checkpoint topK (up to 16)
+  bool moeDynamic = false;      // Qwen4 EXL3/GGUF: choose 8/12/16 per token and layer
+  bool moeTokenAlpha = false;   // calibrate routed weights against checkpoint topK
   uint32_t mtpVocab = 32768;    // MTP draft shortlist size (0 = full vocab)
   bool mtpVocabSet = false;
   std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
@@ -59,6 +62,7 @@ public:
   ~Model();
 
   const sq::Config &config() const { return ck_.config(); }
+  uint32_t routed_top_k() const { return opt_.moeK ? opt_.moeK : ck_.config().topK; }
   const sq::Checkpoint &checkpoint() const { return ck_; }
   uint32_t position() const { return pos_; }
   uint32_t capacity() const { return opt_.capacity; }
@@ -292,7 +296,7 @@ private:
 #endif
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
-  vk::Buffer scratch_, state_, kv_, io_, batch_;
+  vk::Buffer scratch_, state_, kv_, io_, batch_, moeStats_;
   KvLayout kvLayout_;
   std::vector<vk::Buffer> kvExtra_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;

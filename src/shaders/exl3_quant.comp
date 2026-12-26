@@ -38,6 +38,7 @@ void main() {
 
   uint xRow = (p.tok != uint64_t(0)) ? U32(p.tok).v[slot] : (p.xStride != 0u ? slot : 0u);
   uint expert = (p.sel != uint64_t(0)) ? U32(p.sel).v[slot] : 0u;
+  if (expert == 0xffffffffu) return;
 
   vec4 v;
   if (SWIGLU != 0u) {

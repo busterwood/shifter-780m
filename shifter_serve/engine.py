@@ -140,7 +140,8 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, device=""):
+                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, device="",
+                 moe_k=0, moe_calibration="none", moe_dynamic=False):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
@@ -156,6 +157,15 @@ class Engine:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
             if mtp_file:
                 cmd += ["--mtp-file", mtp_file]
+        if moe_dynamic:
+            if moe_k not in (0, 16):
+                raise ValueError("--moe-dynamic requires --moe-k 0 or 16")
+            cmd.append("--moe-dynamic")
+            moe_k, moe_calibration = 16, "token_alpha"
+        if moe_k:
+            cmd += ["--moe-k", str(moe_k)]
+        if moe_calibration != "none":
+            cmd += ["--moe-topk-norm-calibration", moe_calibration]
         self.cmd = cmd  # a replacement worker reuses the exact original argv
         self.p = None
         self.generation = 0  # advances on every worker retirement
@@ -166,6 +176,9 @@ class Engine:
         self.vision = False
         self.eos = tuple(eos)
         self.model_fp = model_fingerprint(model)
+        if moe_k or moe_calibration != "none":
+            routing = "dynamic-v1" if moe_dynamic else f"{moe_k}:{moe_calibration}"
+            self.model_fp = hashlib.sha256(f"{self.model_fp}:moe{routing}".encode()).hexdigest()[:32]
         if draft:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(draft)).encode()).hexdigest()[:32]
         if engram:

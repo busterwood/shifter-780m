@@ -24,7 +24,7 @@ struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n0, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
-struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain, pad; uint64_t stats; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
 struct CombinePush { uint64_t x, y, wts; uint32_t n, K; };
 struct CombineNormPush { uint64_t x, add, w, y; uint32_t n, offset; float eps; };
@@ -47,7 +47,7 @@ std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
 
 void Model::alloc_batch() {
   const auto &c = ck_.config();
-  const uint64_t B = opt_.chunk, H = c.hidden, E = c.topK, F = c.expertFf;
+  const uint64_t B = opt_.chunk, H = c.hidden, E = routed_top_k(), F = c.expertFf;
   uint64_t at = 0;
   auto region = [&](const char *name, uint64_t bytes) {
     boff_[name] = at;
@@ -204,7 +204,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   const auto &c = ck_.config();
   const uint64_t BA = batch_.address;
   auto R = [&](const char *n) { return BA + boff_[n]; };
-  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK;
+  const uint32_t H = c.hidden, F = c.expertFf, E = routed_top_k();
   std::string p = T(i);
 
   if (i == 0) {
@@ -340,7 +340,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   }
   gpu_.barrier();
   stamp("router.gemm");
-  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   if (sgFast) {
     for (uint32_t s = 0; s < uint32_t(sgw.segments.size()); ++s) {
@@ -801,7 +801,7 @@ void Model::a4_linear(const std::string &name, const char *in, uint32_t Tn, cons
 void Model::a4_experts(const sq::Weight &w, const char *in, uint32_t inStride, bool gather, uint32_t Tn,
                        const char *y) {
   const auto &c = ck_.config();
-  const uint32_t K = uint32_t(w.k), rows = uint32_t(w.n / c.experts), recs = Tn * c.topK;
+  const uint32_t K = uint32_t(w.k), rows = uint32_t(w.n / c.experts), recs = Tn * routed_top_k();
   ActArgs aa{reinterpret_cast<const float *>(bh(in)), gather ? reinterpret_cast<const uint32_t *>(bh("rtok")) : nullptr,
              reinterpret_cast<const uint32_t *>(bh("rexp")), static_cast<const uint32_t *>(scaleMapHsa_.at(w.name)),
              reinterpret_cast<const uint16_t *>(hsa(w.signs)), reinterpret_cast<const uint16_t *>(hsa(w.inputScale)),
@@ -933,7 +933,7 @@ void Model::vk_a4_experts(const sq::Weight &w, const char *in, uint32_t inStride
   auto R = [&](const char *n) { return BA + boff_.at(n); };
   ActPush ap{R(in), gather ? R("rtok") : 0, R("rexp"), scale_map(w), addr(w.signs), addr(w.inputScale),
              R("a4a"), R("a4u"), R("a4z"), R("a4s"), R("a4g"), K, inStride, 0};
-  gpu_.dispatch(pipe_["act_a4"], ap, Tn * c.topK);
+  gpu_.dispatch(pipe_["act_a4"], ap, Tn * routed_top_k());
   gpu_.barrier();
   GemmA4Push g{addr(w.core), addr(w.corrections), addr(w.core + ".qs"), addr(w.core + ".wsc"), addr(w.outputScale),
                R("a4a"), R("a4u"), R("a4z"), R("a4s"), R("a4g"), R(y), R("cnt"), R("off"),

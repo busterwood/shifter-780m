@@ -18,7 +18,7 @@ struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, pos0, capacity, chunks; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
-struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
+struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K, KTrain, pad; uint64_t stats; };
 struct CombineNormPush { uint64_t x, add, w, y; uint32_t n, offset; float eps; };
 struct CombineMoeNormPush { uint64_t x, yd, ys, wts, pos, normW, yn; uint32_t n, K; float eps; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
@@ -76,7 +76,7 @@ void Model::verify_layer(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx
   const auto &c = ck_.config();
   const uint64_t BA = batch_.address;
   auto R = [&](const char *n) { return BA + boff_[n]; };
-  const uint32_t H = c.hidden, F = c.expertFf, E = c.topK;
+  const uint32_t H = c.hidden, F = c.expertFf, E = routed_top_k();
   std::string p = T(i);
 
   if (i == 0) {
@@ -173,7 +173,7 @@ void Model::verify_layer(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx
     gpu_.dispatch(pipe_["h512_rot"], hr, Tn);
   }
   gpu_.barrier();
-  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
+  TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E, opt_.moeTokenAlpha ? c.topK : E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   gpu_.barrier();
   const uint32_t gxGu = (2 * F) / 4; // K=2048, LANES=32 -> 4 rows/WG

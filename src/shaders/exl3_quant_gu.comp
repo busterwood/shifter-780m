@@ -107,6 +107,7 @@ void main() {
     for (uint j = 0u; j < p.E; ++j) {
       uint idx = t * p.E + j;
       uint expert = U32(p.sel).v[idx];
+      if (expert == 0xffffffffu) break; // token-major inactive suffix
       uint dst = (p.pos_or_tok != uint64_t(0)) ? U32(p.pos_or_tok).v[idx] : idx;
       uint64_t suhOff = uint64_t(expert) * uint64_t(p.K) * 2u;
       uint64_t dstOff = uint64_t(dst) * uint64_t(p.outStride);
@@ -115,8 +116,9 @@ void main() {
     }
   } else {
     uint slot = gl_WorkGroupID.x;
-    uint xRow = (p.pos_or_tok != uint64_t(0)) ? U32(p.pos_or_tok).v[slot] : 0u;
     uint expert = U32(p.sel).v[slot];
+    if (expert == 0xffffffffu) return;
+    uint xRow = (p.pos_or_tok != uint64_t(0)) ? U32(p.pos_or_tok).v[slot] : 0u;
     uint64_t xBase = p.x + uint64_t(xRow) * uint64_t(p.xStride) * (IN_FP16 != 0u ? 2u : 4u);
     vec4 x0[4];
     [[unroll]] for (uint b = 0u; b < 4u; ++b) {

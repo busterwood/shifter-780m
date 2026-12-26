@@ -54,12 +54,14 @@ void main() {
     if (p.pos != 0u) {
       U32 POS = U32(p.pos + uint64_t(t) * p.K * 4u);
       for (uint k = 0u; k < p.K; ++k) {
+        if (WTS.v[k] == 0.0) break; // inactive suffix: POS and yd are unwritten
         uint row = POS.v[k];
         acc += load_vec4(p.yd, uint64_t(row) * H, tid) * WTS.v[k];
       }
       acc += load_vec4(p.ys, uint64_t(t) * H, tid) * WTS.v[p.K];
     } else {
       for (uint k = 0u; k < p.K; ++k) {
+        if (WTS.v[k] == 0.0) break;
         acc += load_vec4(p.yd, uint64_t(k) * H, tid) * WTS.v[k];
       }
       uint64_t ysBase = (p.ys != 0u) ? p.ys : (p.yd + uint64_t(p.K) * H * (IN_FP16 != 0u ? 2u : 4u));

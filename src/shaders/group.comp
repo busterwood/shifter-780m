@@ -10,13 +10,16 @@ layout(push_constant, scalar) uniform P {
   uint64_t sel, cnt, off, tok, exp_, pos, ind, tiles;
   uint T, K, E, gxGu, gxDn, tm;
 } p;
-shared uint c[256], o[256], cur[256];
+shared uint c[256], o[256], cur[256], live;
 void main() {
   uint t = gl_LocalInvocationID.x;
   c[t] = 0u;
   barrier();
   uint n = p.T * p.K;
-  for (uint a = t; a < n; a += 256u) atomicAdd(c[U32(p.sel).v[a]], 1u);
+  for (uint a = t; a < n; a += 256u) {
+    uint e = U32(p.sel).v[a];
+    if (e < p.E) atomicAdd(c[e], 1u);
+  }
   barrier();
   if (t == 0u) {
     uint s = 0u, mx = 0u, totalTiles = 0u;
@@ -31,6 +34,7 @@ void main() {
           U32(p.tiles).v[totalTiles++] = (e << 16) | ti;
       }
     }
+    live = s;
     if (p.ind != 0) {
       if (p.tiles != 0) {
         U32(p.ind).v[0] = p.gxGu;
@@ -51,12 +55,15 @@ void main() {
     }
   }
   barrier();
+  // Slot-parallel quantizers still launch T*K groups. Mark their unused tail.
+  for (uint r = live + t; r < n; r += 256u) U32(p.exp_).v[r] = 0xffffffffu;
   cur[t] = o[t];
   U32(p.cnt).v[t] = c[t];
   U32(p.off).v[t] = o[t];
   barrier();
   for (uint a = t; a < n; a += 256u) {
     uint e = U32(p.sel).v[a];
+    if (e >= p.E) continue;
     uint r = atomicAdd(cur[e], 1u);
     U32(p.tok).v[r] = a / p.K;
     U32(p.exp_).v[r] = e;
