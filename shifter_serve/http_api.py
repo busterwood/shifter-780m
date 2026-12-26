@@ -1,12 +1,21 @@
 """HTTP request handling for the shifter-780m server."""
 
 import json
+import os
 import sys
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler
 
-from shifter_serve.engine import ClientGone, Preempted
+from shifter_serve.engine import (
+    ClientGone,
+    Preempted,
+    SlotBusy,
+    SlotRestoreError,
+    SlotSaveError,
+    WorkerFailure,
+)
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.output import InklingParser, parse_tool_calls
 from shifter_serve import responses as responses_api
@@ -28,6 +37,38 @@ def _think_close_index(held):
             return i
         i = held.find(THINK_CLOSE_TAG, i + 1)
     return None
+
+
+def _is_slots_request(path):
+    """True for the /slots endpoint, with or without a query string."""
+    return path.split("?", 1)[0].rstrip("/") == "/slots"
+
+
+_SLOT_FILENAME_FORBIDDEN = frozenset(':*?"<>|/\\')
+_SLOT_FILENAME_SPECIAL = frozenset((0xFF0E, 0x2215, 0x2216, 0xFFFD, 0xFEFF))
+
+
+def valid_slot_filename(name):
+    """True when `name` is safe as one filename component, mirroring llama.cpp's
+    fs_validate_filename (no subdirectories): non-empty, at most 255 bytes, no
+    control characters, no path separators or shell-illegal characters, no
+    Unicode look-alikes of them, no leading/trailing space, no trailing dot and
+    no ".." anywhere. ("." is covered by the trailing-dot rule.)"""
+    if not isinstance(name, str) or not name:
+        return False
+    try:
+        if len(name.encode("utf-8")) > 255:
+            return False
+    except UnicodeEncodeError:
+        return False  # lone surrogates
+    for c in name:
+        o = ord(c)
+        if (o <= 0x1F or o == 0x7F or 0x80 <= o <= 0x9F or
+                o in _SLOT_FILENAME_SPECIAL or c in _SLOT_FILENAME_FORBIDDEN):
+            return False
+    if name.startswith(" ") or name.endswith((" ", ".")):
+        return False
+    return ".." not in name
 
 
 def is_ephemeral_request(body):
@@ -80,6 +121,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
 
+    def log_request(self, code='-', size='-'):
+        if _is_slots_request(self.path):
+            return  # /slots is polled often; its access log would drown real traffic
+        super().log_request(code, size)
+
     def send_json(self, code, obj):
         data = json.dumps(obj).encode()
         self.send_response(code)
@@ -121,6 +167,28 @@ class Handler(BaseHTTPRequestHandler):
                  "max_model_len": self.model.engine.capacity}]})
         elif api_path(self.path) in ("/health", ""):
             self.send_json(200, {"status": "ok"})
+        elif _is_slots_request(self.path):
+            # llama.cpp-compatible slots endpoint. shifter runs one sequence at
+            # a time, so this is always a single slot.
+            # ?fail_on_no_slot=<any non-empty value> answers 503 while the slot
+            # is busy (a load gate), matching llama.cpp's non-empty check. Busy
+            # means the foreground counter or any in-flight run (live_stats),
+            # so raw /v1/completions and ephemeral runs close the gate too.
+            if not self.model.endpoint_slots:
+                self.send_json(501, {"error": {"code": 501,
+                                               "message": "This server does not support slots endpoint. Start it with `--slots`",
+                                               "type": "not_supported_error"}})
+                return
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            params = urllib.parse.parse_qs(qs, keep_blank_values=True)
+            if (params.get("fail_on_no_slot", [""])[0] != ""
+                    and (self.model.engine.fg_waiting > 0
+                         or self.model.live_stats is not None)):
+                self.send_json(503, {"error": {"code": 503,
+                                               "message": "no slot available",
+                                               "type": "unavailable_error"}})
+            else:
+                self.send_json(200, self.model.slots_payload())
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 
@@ -139,6 +207,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.completion(body)
             elif path in ("/v1/responses", "/responses"):
                 self.responses_post(body)
+            elif path.startswith("/slots/"):
+                self.slots_post(body, path)
             else:
                 self.send_json(404, {"error": {"message": "not found"}})
         except Preempted:
@@ -156,6 +226,69 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(400, str(e), "invalid_request_error")
         except Exception as e:  # engine failure or any other server fault
             self._send_error(500, str(e), "server_error")
+
+    def slots_post(self, body, path):
+        """POST /slots/:id_slot?action=save|restore|erase — llama.cpp-compatible
+        slot actions on the single slot (id 0).
+
+        Deviations from llama.cpp, all deliberate: a busy slot answers 503
+        instead of deferring the task (shifter has no task queue); the save
+        file is shifter-internal (.kv snapshot + .json meta), so saves and
+        restores interoperate only between shifter servers of the same model;
+        saving an empty slot fails (the worker refuses empty snapshots).
+        """
+        def err(code, message, type_):
+            self.send_json(code, {"error": {"code": code, "message": message, "type": type_}})
+
+        m = self.model
+        if not m.slot_save_path:
+            err(501, "This server does not support slots action. Start it with `--slot-save-path`",
+                "not_supported_error")
+            return
+        try:
+            id_slot = int(path.split("/slots/", 1)[1])
+        except ValueError:
+            id_slot = -1
+        if id_slot != 0:
+            err(400, "Invalid slot ID", "invalid_request_error")
+            return
+        qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+        action = urllib.parse.parse_qs(qs, keep_blank_values=True).get("action", [""])[0]
+        if action not in ("save", "restore", "erase"):
+            err(400, "Invalid action", "invalid_request_error")
+            return
+        filename = body.get("filename") if isinstance(body, dict) else None
+        if action != "erase" and not valid_slot_filename(filename):
+            err(400, "Invalid filename", "invalid_request_error")
+            return
+        if m.engine.fg_waiting > 0 or m.live_stats is not None:
+            err(503, "no slot available", "unavailable_error")
+            return
+        t0 = time.monotonic()
+        try:
+            if action == "save":
+                kv_path = os.path.join(m.slot_save_path, filename)
+                n_saved, n_written = m.engine.save_slot_state(kv_path)
+                self.send_json(200, {"id_slot": 0, "filename": filename, "n_saved": n_saved,
+                                     "n_written": n_written,
+                                     "timings": {"save_ms": (time.monotonic() - t0) * 1000.0}})
+            elif action == "restore":
+                kv_path = os.path.join(m.slot_save_path, filename)
+                n_restored, n_read = m.engine.restore_slot_state(kv_path)
+                self.send_json(200, {"id_slot": 0, "filename": filename, "n_restored": n_restored,
+                                     "n_read": n_read,
+                                     "timings": {"restore_ms": (time.monotonic() - t0) * 1000.0}})
+            else:
+                self.send_json(200, {"id_slot": 0, "n_erased": m.engine.erase_slot_state()})
+        except SlotBusy:
+            err(503, "no slot available", "unavailable_error")
+        except SlotSaveError as e:
+            err(500, "Unable to save slot" + (": " + str(e) if e.args and e.args[0] else ""),
+                "server_error")
+        except SlotRestoreError as e:
+            err(400, "Unable to restore slot: " + str(e), "invalid_request_error")
+        except (WorkerFailure, OSError) as e:
+            err(500, str(e), "server_error")
 
     def sse(self, obj):
         data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
@@ -326,7 +459,7 @@ class Handler(BaseHTTPRequestHandler):
                                     query_split=query_split, preuser_split=preuser_split,
                                     serial=serial, ephemeral=ephemeral,
                                     on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                    stats_out=stats):
+                                    stats_out=stats, prompt_text=prompt):
                 if fin:
                     finish = fin
                 if delta:
@@ -353,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
                                 query_split=query_split, preuser_split=preuser_split,
                                 serial=serial, ephemeral=ephemeral,
                                 on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                reasoning_budget=budget, stats_out=stats):
+                                reasoning_budget=budget, stats_out=stats, prompt_text=prompt):
             text += delta
             if fin:
                 finish = fin
@@ -545,7 +678,8 @@ class Handler(BaseHTTPRequestHandler):
         ids = m.tok.encode(prompt, add_special_tokens=False).ids
         stats = {}
         text, finish = "", None
-        for delta, fin in m.run(ids, body, skip_special_tokens=True, stats_out=stats):
+        for delta, fin in m.run(ids, body, skip_special_tokens=True, stats_out=stats,
+                                prompt_text=prompt):
             text += delta
             finish = fin or finish
         self.send_json(200, {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion",

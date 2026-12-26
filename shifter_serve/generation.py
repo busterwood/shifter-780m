@@ -68,6 +68,10 @@ DEFAULT_MAX_TOKENS = 0
 
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+    # Per-run task identifier published as /slots id_task (llama.cpp's task id
+    # analogue); run() increments it, so a class default keeps partial Model
+    # instances (tests) working without an explicit __init__.
+    task_seq = 0
 
     def __init__(self, args):
         g = None
@@ -150,6 +154,10 @@ class Model:
         )
         self.compactor = CompactionManager(self.compaction_config, text_tok_fn=self._count_text_tokens)
         self._compaction_lock = threading.Lock()
+        # llama.cpp-compatible slots surface: GET /slots can be turned off with
+        # --no-slots; POST /slots actions need --slot-save-path (empty = off).
+        self.endpoint_slots = bool(getattr(args, "slots", True))
+        self.slot_save_path = str(getattr(args, "slot_save_path", "") or "")
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
@@ -159,6 +167,13 @@ class Model:
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
+        # Counters of the most recently completed run (written at the end of
+        # run(), read by GET /slots); None until the first request completes.
+        self.last_stats = None
+        # Counters of the run currently in flight, published by run() for GET
+        # /slots while it executes (every generation path, not just foreground
+        # ones); None when no run is active.
+        self.live_stats = None
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -874,17 +889,21 @@ class Model:
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
             skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
-            reasoning_budget=None, serial=None, preuser_split=None, *, stats_out=None):
+            reasoning_budget=None, serial=None, preuser_split=None, *, stats_out=None,
+            prompt_text=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout.
 
         reasoning_budget is None or (remaining_tokens, close_token_id); while it is
         active, consumed samples are charged and the close token is forced at zero.
-        stats_out, when given, receives the completed run's counters once under the lock."""
+        stats_out, when given, receives the completed run's counters once under the lock.
+        prompt_text, when given, is the rendered prompt text published to GET /slots
+        as the slot's prompt (llama.cpp detokenizes its prompt tokens instead)."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
         # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS or self.engine.capacity)
+        limitless = not (body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS)
         stops = body.get("stop") or []
         if isinstance(stops, str):
             stops = [stops]
@@ -900,26 +919,52 @@ class Model:
         with e.lock:
             t0 = time.time()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
-            if ephemeral:
-                fed = len(prompt_ids)
-                gen = e.run_ephemeral(prompt_ids, limit, self.sampling(body),
-                                      allow_spec=not stops, progress_cb=on_progress, images=images)
-                t1 = None
-            else:
-                fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
-                                query_split=query_split, preuser_split=preuser_split,
-                                progress_cb=on_progress, images=images,
-                                preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
-                t1 = time.time()
-                gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
-                                 reasoning_budget=force_token if budget is not None else None,
-                                 budget_active=(lambda: budget["active"]) if budget is not None else None,
-                                 budget_left=(lambda: budget["left"]) if budget is not None else None,
-                                 grammar=self.tool_grammar(body, prompt_ids))
+            self.task_seq += 1
+            task_id = self.task_seq
+            params = self.sampling(body)
+            # Live counters for GET /slots, published for the whole run and
+            # cleared on every exit path; the prefill progress callback keeps
+            # them current while the engine feeds the prompt.
+            live = {"prompt_tokens": len(prompt_ids), "prefilled": 0,
+                    "cached_tokens": 0 if ephemeral else None, "decoded": 0,
+                    "id_task": task_id, "params": params,
+                    "prompt": prompt_text or "", "generated": "",
+                    "limit": None if limitless else limit}
+
+            def live_progress(info):
+                live["prefilled"] = info["done"]
+                live["cached_tokens"] = info["cached_tokens"]
+                if on_progress is not None:
+                    on_progress(info)
+
+            self.live_stats = live
+            try:
+                if ephemeral:
+                    fed = len(prompt_ids)
+                    gen = e.run_ephemeral(prompt_ids, limit, params,
+                                          allow_spec=not stops, progress_cb=live_progress, images=images)
+                    t1 = None
+                else:
+                    fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
+                                    query_split=query_split, preuser_split=preuser_split,
+                                    progress_cb=live_progress, images=images,
+                                    preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
+                    live["prefilled"] = fed
+                    live["cached_tokens"] = max(0, len(prompt_ids) - fed)
+                    t1 = time.time()
+                    gen = e.generate(limit, params, allow_spec=not stops,
+                                     reasoning_budget=force_token if budget is not None else None,
+                                     budget_active=(lambda: budget["active"]) if budget is not None else None,
+                                     budget_left=(lambda: budget["left"]) if budget is not None else None,
+                                     grammar=self.tool_grammar(body, prompt_ids))
+            except BaseException:
+                self.live_stats = None
+                raise
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
             clean = False  # False => the consumer vanished mid-decode (client gone)
+            stop_word = False  # True => a full stop sequence ended the run
             try:
                 for item in gen:
                     if serial is not None and e.fg_serial != serial:
@@ -935,6 +980,7 @@ class Model:
                     if not consumed:
                         break
                     out.append(tok)
+                    live["decoded"] = len(out)
                     canonical_close = budget is not None and budget["active"] and tok == close_id
                     if budget is not None and budget["active"] and not canonical_close:
                         budget["left"] -= 1
@@ -954,18 +1000,23 @@ class Model:
                     full = text + delta
                     cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
                     if cut >= 0:
+                        live["generated"] = full[:cut]
                         yield full[len(text):cut], None
+                        text = full[:cut]
                         finish = "stop"
+                        stop_word = True
                         clean = True
                         break
                     if budget is not None and budget["active"] and (
                             close_text in full[max(0, len(text) - len(close_text) + 1):]):
                         budget["active"] = False
+                    live["generated"] = full
                     yield delta, None
                     text = full
                 else:
                     clean = True
             finally:
+                self.live_stats = None
                 gen.close()
                 if not clean and not ephemeral:
                     # Rewind past the discarded partial answer so the live prefix
@@ -1009,7 +1060,89 @@ class Model:
                      "tok_s": len(out) / decode_s if len(out) else 0.0,
                      "spec_str": spec_str,
                      "spec_rounds": rounds, "spec_accepted": acc, "spec_drafted": dr,
-                     "compaction": comp_meta}
-            if stats_out is not None and finish is not None:
-                stats_out.update(stats)
+                     "compaction": comp_meta,
+                     # GET /slots task fields (llama.cpp's task/task_prev shape).
+                     "id_task": task_id,
+                     "params": params,
+                     "prompt": prompt_text or "",
+                     "generated": text,
+                     "has_next_token": finish != "length" and not stop_word,
+                     "has_new_line": "\n" in text,
+                     "n_remain": -1 if limitless else limit - len(out)}
+            if finish is not None:
+                self.last_stats = stats
+                if stats_out is not None:
+                    stats_out.update(stats)
             yield "", finish
+
+    def slots_payload(self):
+        """Build the GET /slots response body: a one-element array.
+
+        llama.cpp returns one slot object per parallel sampling slot; shifter
+        runs a single sequence at a time, so there is exactly one. The idle
+        fields are always present. The task fields follow llama.cpp's
+        task/task_prev behavior: live while a run() is in flight
+        (self.live_stats, published by every generation path:
+        n_prompt_tokens_processed grows during prefill, next_token[0].n_decoded
+        during decode) and describing the most recently completed request
+        (self.last_stats) when idle. n_prompt_tokens_cache may be absent during
+        the first moments of a prefill, until the engine reports the cache-hit
+        count. is_processing is true while any run() is in flight: the
+        foreground counter (bracketed by the chat and Responses endpoints) or
+        live_stats (published by every generation path, including raw
+        /v1/completions and ephemeral runs).
+
+        prompt and generated carry the conversation text (the rendered prompt
+        and the generated answer), as llama.cpp's detokenized prompt does, so
+        /slots exposes request content and must be treated as sensitive.
+        params is the request's sampling parameters. has_next_token is false
+        when the run ended on the token limit or a full stop sequence;
+        n_remain is -1 when the request has no token limit.
+        The payload carries only fields llama.cpp defines
+        for a slot -- no timings: llama.cpp reports throughput in the OAI
+        responses' `timings` and via /metrics, not in /slots.
+        """
+        e = self.engine
+        live = self.live_stats
+        slot = {
+            "id": 0,
+            "n_ctx": e.capacity,
+            "speculative": e.spec_k > 0,
+            "is_processing": e.fg_waiting > 0 or live is not None,
+        }
+        if live is not None:
+            slot.update({
+                "id_task": live["id_task"],
+                "n_prompt_tokens": live["prompt_tokens"],
+                "n_prompt_tokens_processed": live["prefilled"],
+                "params": live["params"],
+                "next_token": [{
+                    "has_next_token": True,
+                    "has_new_line": "\n" in live["generated"],
+                    "n_remain": -1 if live["limit"] is None else live["limit"] - live["decoded"],
+                    "n_decoded": live["decoded"],
+                }],
+                "prompt": live["prompt"],
+                "generated": live["generated"],
+            })
+            if live["cached_tokens"] is not None:
+                slot["n_prompt_tokens_cache"] = live["cached_tokens"]
+            return [slot]
+        stats = self.last_stats
+        if stats is not None:
+            slot.update({
+                "id_task": stats["id_task"],
+                "n_prompt_tokens": stats["prompt_tokens"],
+                "n_prompt_tokens_processed": stats["prefilled"],
+                "n_prompt_tokens_cache": stats["cached_tokens"],
+                "params": stats["params"],
+                "next_token": [{
+                    "has_next_token": stats["has_next_token"],
+                    "has_new_line": stats["has_new_line"],
+                    "n_remain": stats["n_remain"],
+                    "n_decoded": stats["completion_tokens"],
+                }],
+                "prompt": stats["prompt"],
+                "generated": stats["generated"],
+            })
+        return [slot]
