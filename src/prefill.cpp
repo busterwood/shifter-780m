@@ -5,6 +5,7 @@
 // state and last-token logits of the same tokens fed one at a time with
 // step(), up to floating-point summation order.
 #include "model.hpp"
+#include "fa_slice.hpp"
 
 #include <cstdlib>
 #include <algorithm>
@@ -32,12 +33,6 @@ struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
 struct CombineMoePush { uint64_t x, yd, ys, wts, pos; uint32_t n, K; };
 struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, xStride; float eps; };
-struct FaPush {
-  uint64_t qh, kcache, vcache, gate, out;
-  uint32_t nh, nkv, pos0, capacity, T, gateStride;
-  uint64_t part = 0;    // split-K partials (attn_fa_s)
-  uint32_t kbPer = 0, pad = 0;
-};
 struct FaMergePush { uint64_t part, gate, out; uint32_t splits, T, nh, gateStride; };
 struct Bf16BPush { uint64_t w, x, y; uint32_t K, rows, T; };
 struct LogprobPush { uint64_t logits, out; uint32_t n, target, slot; };
@@ -72,7 +67,9 @@ void Model::alloc_batch() {
   region("gdn_o", B * 4096 * 4);
   region("gated", B * 4096 * 4);
   region("q", B * c.heads * 256 * 4);
-  region("qh", B * c.heads * 256 * 2);
+  // WMMA loads a whole 16-query group even when the last group has
+  // fewer valid rows. Pad before the adjacent split-K scratch buffer.
+  region("qh", ((uint64_t(B) + 15) & ~uint64_t(15)) * c.heads * 256 * 2);
   region("part", uint64_t(PartMaxTokens) * c.heads * 258 * 4);
   region("attn_o", B * c.heads * 256 * 4);
   region("tmp", B * H * 4);
@@ -285,7 +282,22 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
         FaMergePush mg{R("part"), gate, R("attn_o"), splits, Tn, c.heads, QW};
         gpu_.dispatch(pipe_["attn_fa_merge_h"], mg, Tn, c.heads);
       } else {
-        gpu_.dispatch(pipe_["attn_fa_h"], fa, (Tn + 15) / 16, c.kvHeads);
+        // A long, unsplit attention dispatch can trip the queue watchdog.
+        // Keep the GEMM chunk and all keys intact. Split only independent
+        // query rows and bound each slice in a separate submission.
+        const uint32_t step = fa_slice_step(fa, std::getenv("QWEN36_FA_SLICE"));
+        for (uint32_t t = 0; t < Tn; t += step) {
+          if (step < Tn) {
+            stamp(t ? "attn.core" : "attn.prep");
+            gpu_.submit_wait();
+            collect_timing();
+            gpu_.begin();
+            stamp("start");
+            gpu_.barrier();
+          }
+          const auto tile = fa_query_tile(fa, t, step);
+          gpu_.dispatch(pipe_["attn_fa_h"], tile, (tile.T + 15) / 16, c.kvHeads);
+        }
       }
       gpu_.barrier();
     }
