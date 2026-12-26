@@ -27,7 +27,7 @@ Pure Vulkan has **zero performance penalty** on [`hif1000/Qwen3.6-35B-A3B-SQ4-GG
 The repo also includes experimental SHI4 / native INT4 WMMA (`v_wmma_i32_16x16x16_iu4`) tooling documented in [`INT4.md`](INT4.md):
 
 - `--a4` runs SHI4 three-product activations on Vulkan INT8 WMMA (works in the default build).
-- `make WITH_HSA=1` and `make hip` (requiring `clang` + ROCr/ROCm) enable the experimental `--a4-hsa` path and HIP microbenchmarks (known to trigger MES resets on gfx1103).
+- `make WITH_HSA=1` and `make hip` enable the experimental `--a4-hsa` path and HIP microbenchmarks (known to trigger MES resets on gfx1103). The HIP toolchain is discovered via `hipconfig` and every knob (`HIPCONFIG`, `ROCM_PATH`, `HIPCXX`, `GPU_LIST`, `HIP_RPATH`, ...) is overridable; see [`probes/wmma/README.md`](probes/wmma/README.md) for building against a locally extracted ROCm.
 
 ---
 
