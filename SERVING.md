@@ -21,6 +21,7 @@ Key `serve.py` flags:
 - `--model PATH`, `--engram PATH`, `--mmproj PATH|none`, `--draft PATH`
 - `--host 127.0.0.1`, `--port 8000`, `--name MODEL_ID`
 - `--capacity 204800` (sparse virtual KV context limit reported as `max_model_len` in `/v1/models`)
+- `--device INDEX|NAME` (select a Vulkan device by zero-based index or case-insensitive name substring; default: automatic integrated/discrete GPU selection)
 - `--image-max-tokens 4096` (max visual tokens per image before `smart_resize` downscaling)
 - `--cache-dir ~/.cache/shifter-780m` (set empty `""` to disable disk prefix cache persistence)
 - `--spec-k N`, `--mtp-vocab V` (`--spec-k 0` disables speculative decoding)
@@ -487,7 +488,8 @@ build/engine --model models/inkling2/Inkling-2-Mini-SHI4.gguf --draft models/ink
 build/engine --model models/Qwen3.6-35B-A3B-SQ4.gguf --ids 760,6511,314,9338,369 --gen 32
 ```
 
-- Flags: `[--engram PATH] [--mmproj PATH] [--draft PATH] [--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
+- Flags: `[--engram PATH] [--mmproj PATH] [--draft PATH] [--device INDEX|NAME] [--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
+- Vulkan device selection: with multiple devices, use `build/engine --device 1 ...` for the second enumerated device, or `build/engine --device Radeon ...` for a unique case-insensitive name match. `serve.py --device INDEX|NAME ...` forwards the same value to its engine worker, including worker restarts. An unknown or ambiguous name fails at startup and lists the available `index:name` pairs; omit the flag to keep the automatic device choice.
 - Verification gates: `--check-decode`, `--check-mtp`, `--check-verify`, `--probe-vision`, `--trace`, `--layers`, `--probe`.
 - Queue priority: By default `build/engine` runs on a dedicated **async-compute** Vulkan queue at **`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`** (off the compositor's GFX ring, so the desktop stays responsive during prefill and decode; override with `ENGINE_GPU_QUEUE=gfx` or `ENGINE_GPU_PRIORITY=medium`). Prefill defaults to `--chunk 4096` (clamped to `--capacity`) and `--layers-per-submit 2`.
 - Vision encode: every image prints `vision: encoding WxH (P patches, U tokens, layers/submit=...)` before the ViT work and `vision: encoded in N ms` after it, so a crash inside image encode is obvious in the log. The ViT is submitted one layer at a time by default, which keeps each submission far below the amdgpu ring watchdog. `ENGINE_VIT_LAYERS_PER_SUBMIT=N` submits it in N-layer chunks instead, and `ENGINE_VIT_LAYERS_PER_SUBMIT=0` submits the whole encoder at once; unset, empty or garbage keeps one layer per submission.

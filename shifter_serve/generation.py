@@ -159,6 +159,7 @@ class Model:
         self.endpoint_slots = bool(getattr(args, "slots", True))
         self.slot_save_path = str(getattr(args, "slot_save_path", "") or "")
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
+                             device=getattr(args, "device", ""),
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,

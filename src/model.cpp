@@ -52,7 +52,7 @@ std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
 } // namespace
 
 Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv, Options o)
-    : ck_(gguf), modelPath_(gguf), opt_(o), gpu_(o.verbose) {
+    : ck_(gguf), modelPath_(gguf), opt_(o), gpu_(o.verbose, o.device) {
   if (opt_.chunk > opt_.capacity)
     opt_.chunk = opt_.capacity;
   // Standalone MTP override file (e.g. mtp4.safetensors): load/replace the MTP

@@ -24,6 +24,7 @@ namespace eng {
 struct Options {
   uint32_t capacity = 204800; // KV positions (200K sparse paged by default)
   bool verbose = false;
+  std::string device;
   bool timing = false; // per-stage GPU timestamps
   bool trace = false;  // keep the residual after every layer (last_trace)
   bool a4 = false;     // prefill SHI4 projections with A4 activations (3-product profile)

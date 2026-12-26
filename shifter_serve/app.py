@@ -42,6 +42,8 @@ def main():
     ap.add_argument("--image-max-tokens", type=int, default=DEFAULT_IMAGE_MAX_TOKENS,
                     help="Max visual tokens per image before resizing (default: 4096)")
     ap.add_argument("--engine", default=os.path.join(HERE, "build/engine"))
+    ap.add_argument("--device", default="",
+                    help="Vulkan device index (0-based) or name substring (default: automatic)")
     ap.add_argument("--name", default=None,
                     help="Model id reported by /v1/models (default: inferred from checkpoint)")
     ap.add_argument("--host", default="127.0.0.1")

@@ -39,6 +39,12 @@ $(BUILD)/tool_grammar_test: tests/tool_grammar_test.cpp $(BUILD)/tool_grammar.o 
 test-grammar: $(BUILD)/tool_grammar_test
 	$(BUILD)/tool_grammar_test
 
+$(BUILD)/vk_device_test: tests/vk_device_test.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+
+test-device: $(BUILD)/vk_device_test
+	$(BUILD)/vk_device_test
+
 $(BUILD)/engine: $(OBJS) $(ENGINE_DEPS)
 	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(ENGINE_LIBS)
 
@@ -80,7 +86,7 @@ $(BUILD)/spv/.stamp: $(SHADERS)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean hip test-grammar
+.PHONY: all clean hip test-grammar test-device
 
 $(BUILD)/hip/%.hsaco: hip/%.hip hip/hipmini.h
 	@mkdir -p $(BUILD)/hip
