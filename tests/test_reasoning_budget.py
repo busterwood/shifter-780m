@@ -64,11 +64,36 @@ class TestReasoningBudget(unittest.TestCase):
                                  ("next", None), ("next", None)])
         self.assertEqual(tokens, [1, 2, 3])
 
-    def test_stop_strings_keep_plain_next(self):
+    def test_stop_strings_keep_spec_active(self):
         calls, tokens = self.run_budget([1, 3, 0], stop=["zzz"])
         self.assertEqual(calls, [("begin", None), ("next", None), ("next", 2),
-                                 ("next", None), ("next", None)])
+                                 ("next_spec", None), ("next_spec", None)])
         self.assertEqual(tokens, [1, 2, 3])
+
+    def test_stop_spans_tokens_in_middle_of_spec_round(self):
+        engine = Engine.__new__(Engine)
+        engine.eos, engine.spec_k, engine.capacity = {0}, 4, 32
+        engine.lock, engine.tokens = threading.RLock(), []
+        engine.last_cached_tokens, engine.last_cache = 0, 'miss'
+        engine.prepare = lambda *args, **kwargs: 0
+        engine.rollback_to_prompt = engine.tokens.clear
+
+        def call(op, **kwargs):
+            if op == 'begin':
+                return {}
+            self.assertEqual(op, 'next_spec')
+            return {'toks': [1, 2, 3], 'consumed': [True] * 3}
+
+        engine.call = call
+        model = Model.__new__(Model)
+        model.engine, model.eos = engine, engine.eos
+        model.is_inkling, model.is_qwen4 = False, True
+        model.sampling = lambda body: {}
+        pieces = ['', 'hello ST', 'OP', 'discard']
+        model.tok = SimpleNamespace(decode=lambda ids, **kw: ''.join(pieces[t] for t in ids))
+        output = list(model.run([], {'stop': ['STOP']}))
+        self.assertEqual(output, [('hello ', None), ('', 'stop')])
+        self.assertEqual(engine.tokens, [])
 
     def test_max_tokens_is_shared_across_the_switch(self):
         calls = []
