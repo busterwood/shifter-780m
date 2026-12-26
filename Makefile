@@ -45,6 +45,12 @@ $(BUILD)/vk_device_test: tests/vk_device_test.cpp $(BUILD)/vk.o
 test-device: $(BUILD)/vk_device_test
 	$(BUILD)/vk_device_test
 
+$(BUILD)/sampler_test: tests/sampler_test.cpp $(BUILD)/sampler.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/sampler.o -o $@
+
+test-sampler: $(BUILD)/sampler_test
+	$(BUILD)/sampler_test
+
 $(BUILD)/engine: $(OBJS) $(ENGINE_DEPS)
 	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(ENGINE_LIBS)
 
@@ -86,7 +92,7 @@ $(BUILD)/spv/.stamp: $(SHADERS)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean hip test-grammar test-device
+.PHONY: all clean hip test-grammar test-device test-sampler
 
 $(BUILD)/hip/%.hsaco: hip/%.hip hip/hipmini.h
 	@mkdir -p $(BUILD)/hip
