@@ -1,8 +1,5 @@
 CXX ?= c++
 CXXFLAGS ?= -O2 -g -Wall -Wextra -Wshadow -Wno-missing-field-initializers
-# Snapshot the user/environment/default CXXFLAGS before appending the host-only
-# -std=c++20; the HIP device flags inherit this base (see HIP_FLAGS below).
-CXXFLAGS_BASE := $(CXXFLAGS)
 CXXFLAGS += -std=c++20
 LDFLAGS ?=
 WITH_HSA ?= 0
@@ -44,12 +41,11 @@ endif
 
 GPU_LIST  ?= gfx1103
 
-# Device flags. We inherit the CXXFLAGS base snapshotted at the top of this file
-# (CXXFLAGS_BASE: the environment's value, or the default) and then always force
-# the amdgcn flags that device compilation requires. The optimization level is
-# deliberately NOT forced: it comes from the base (default -O2).
-HIP_FLAGS := $(CXXFLAGS_BASE) \
-             -x hip $(addprefix --offload-arch=,$(GPU_LIST)) \
+# Device flags, same pattern as CXXFLAGS above: any user/environment value
+# comes first (so it can add defines or other knobs), then the flags device
+# compilation always requires. -O3 is forced last so it always wins, matching
+# the pre-hipconfig build.
+HIP_FLAGS += -O3 -x hip $(addprefix --offload-arch=,$(GPU_LIST)) \
              --offload-device-only --no-gpu-bundle-output \
              -nogpulib -nogpuinc -std=c++17
 
