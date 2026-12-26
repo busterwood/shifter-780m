@@ -55,6 +55,31 @@ Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.86 GiB` resident with 65K 
 
 ---
 
+### Optional long-context QSA selection
+
+Set `QWEN4_QSA_WINDOW=1` before starting the engine to try the windowed top-512
+selector. It uses a 1,024-thread workgroup and only runs when the largest row
+in the batch has 2,049–65,536 pools and the score stride is a multiple of four.
+Other shapes and the default configuration keep the existing selector.
+
+The first pass bins common score exponents. A cutoff in a clipped edge bin
+triggers full-width radix refinement. Output preserves the order used by sparse
+attention, with higher scores first in pool order followed by the earliest ties.
+The flag changes selection only. Scoring and attention kernels stay the same.
+
+To compare both shaders with a CPU reference without loading weights, run the
+following from the repository root on a Wave32 device.
+
+```sh
+make build/vk.o build/spv/.stamp
+c++ -std=c++20 -O2 -Isrc tests/qwen4_qsa_window.cpp build/vk.o -lvulkan -o build/qsa_check
+build/qsa_check build/spv --bench
+```
+
+Omit `--bench` to check correctness only. The reported medians cover selector
+dispatches including submission and synchronization. End-to-end generation
+also depends on score computation, attention and the rest of the model.
+
 ## Native EXL3 (`mul1` trellis) support
 
 `shifter-780m` loads [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) safetensors directories directly (`src/exl3_loader.cpp` + `src/shaders/exl3_*.comp`) in pure Vulkan with **zero conversion step** and **0 VGPR/SGPR spills across all EXL3 pipelines**.
