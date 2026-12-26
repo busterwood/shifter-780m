@@ -24,9 +24,9 @@ Same machine (**AMD Radeon 780M, Ryzen 7 8745HS, DDR5-5600, RADV**) vs. `llama.c
 
 | Workload | `llama.cpp` Vulkan (Q4_K_M) | `shifter-780m` Vulkan (SQ4) | Speedup |
 |---|---:|---:|---:|
-| **Prefill, 1,000 tokens** | 435 tok/s | **1,002 tok/s** (`1.00 s`) | **2.30×** |
-| **Prefill, 4,000 tokens** | 427 tok/s | **1,202 – 1,205 tok/s** (`3.32 s`) | **2.82×** |
-| **Prefill, 8,000 tokens** | 342 tok/s | **1,168 tok/s** (`6.85 s`) | **3.42×** |
+| **Prefill, 1,000 tokens** | 435 tok/s | **1,030 tok/s** (`0.97 s`) | **2.37×** |
+| **Prefill, 4,000 tokens** | 427 tok/s | **1,260 tok/s** (`3.18 s`) | **2.95×** |
+| **Prefill, 8,000 tokens** | 342 tok/s | **1,218 tok/s** (`6.57 s`) | **3.56×** |
 | **Decode, short context (1-tok)** | 24.6 tok/s | **27.4 tok/s** (`36.4 ms`) | **1.11×** |
 | **Decode, 8,000-token context (1-tok)** | 20.1 tok/s | **25.8 tok/s** (`38.8 ms`) | **1.28×** |
 | **Decode + lossless MTP (`K=3`), coding / 1K** | 24.6 tok/s | **49.7 – 54.9 tok/s** | **2.02 – 2.23×** |

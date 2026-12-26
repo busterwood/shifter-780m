@@ -203,6 +203,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   }
   pipe_["quant_swiglu_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 0u, 512u, 4u});
   pipe_["quant_swiglu_h_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 1u, 512u, 4u});
+  pipe_["quant_swiglu_p_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 0u, 512u, 4u, 1u});
   pipe_["h512_rot"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 0u});
   pipe_["h512_rot_h"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 1u});
   pipe_["h512_rot_hh"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 1u, 512u, 1u});
@@ -328,6 +329,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["outlier_union"] = mk("outlier_union", 24, {Rec4k});
   pipe_["outlier_union_8k"] = mk("outlier_union", 24, {Rec8k});
   pipe_["outlier_gather"] = mk("outlier_gather", 40);
+  pipe_["permute_gu"] = mk("permute_gu", 24);
   if (hasCoop) {
     pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u, Rec4k});
     pipe_["gemm_i8_128_h"] = mk("gemm_i8", sizeof(GemmPush), {2u, 1u, Rec4k});
@@ -338,8 +340,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["gemm14_16"] = mk("gemm", sizeof(GemmPush), {14u, 16u, 0u, Rec4k});
     pipe_["gemm14_32"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 0u, Rec4k});
     pipe_["gemm14_32_h"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 1u, Rec4k});
+    pipe_["gemm14_32_hs"] = mk("gemm", sizeof(GemmPush), {14u, 32u, 1u, Rec4k, 1u});
     pipe_["gemm128_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 0u});
     pipe_["gemm128_h_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u});
+    pipe_["gemm128_hs_14"] = mk("gemm_sq128", sizeof(GemmPush), {14u, 1u, 1u});
   } else {
     // RDNA2: one Wave32 dp4a kernel (TN = 128, TM = 64) serves both the 128-wide
     // and the 32-row-format call sites; SW only affects L2 tile locality.
@@ -802,6 +806,34 @@ void Model::qwen4_upload_weights() {
 
   auto tCopy = std::chrono::steady_clock::now();
   uint64_t copiedBytes = 0;
+  // Optional 16-row interleaved gate/up permutation (§4.2) performed in-place on GPU arenas.
+  std::vector<std::string> permTensors;
+  permGateUp_ = false;
+  if (gpu_.info().cooperativeMatrix && !m.is_exl3() && (m.config().expertFf % 16u == 0u) &&
+      (m.config().expertFf <= 512u) && !std::getenv("ENGINE_NO_FUSE_SWIGLU")) {
+    bool allShi4 = true;
+    for (uint32_t i = 0; i < m.config().layers && allShi4; ++i)
+      if (m.weight(T4(i) + "moe.experts.0.gate").codec != sq::Codec::SHI4P)
+        allShi4 = false;
+    if (allShi4 && mtpEnabled_ &&
+        m.weight("mtp.layers.0.moe.experts.0.gate").codec != sq::Codec::SHI4P)
+      allShi4 = false;
+    if (allShi4) {
+      permGateUp_ = true;
+      for (uint32_t i = 0; i < m.config().layers; ++i) {
+        const auto &gw = m.weight(T4(i) + "moe.experts.0.gate");
+        if (!gw.core.empty()) permTensors.push_back(gw.core);
+        if (!gw.outputScale.empty()) permTensors.push_back(gw.outputScale);
+        if (!gw.corrections.empty()) permTensors.push_back(gw.corrections);
+      }
+      if (mtpEnabled_) {
+        const auto &gw = m.weight("mtp.layers.0.moe.experts.0.gate");
+        if (!gw.core.empty()) permTensors.push_back(gw.core);
+        if (!gw.outputScale.empty()) permTensors.push_back(gw.outputScale);
+        if (!gw.corrections.empty()) permTensors.push_back(gw.corrections);
+      }
+    }
+  }
   // Source mmapped EXL3 shard bytes via pread(): minor-fault page-in through
   // the mmap benchmarks ~2.4x slower than pread on this machine (~200 vs ~680
   // MB/s), and this loop faults in the bulk of the 13.7 GiB checkpoint.
@@ -831,6 +863,25 @@ void Model::qwen4_upload_weights() {
     }
   }
   gpu_.upload_flush(); // one submit per staging fill; all arena writes land before any dispatch
+  if (permGateUp_ && !permTensors.empty()) {
+    auto tPerm = std::chrono::steady_clock::now();
+    const uint32_t nExp = m.config().experts, twoF = 2u * m.config().expertFf, nBlks = m.config().expertFf / 16u;
+    struct PermPush { uint64_t base; uint32_t nExp, nBlks, blkBytes; };
+    gpu_.begin();
+    for (const auto &tn : permTensors) {
+      const Placed &pl = weights_.at(tn);
+      if (pl.size % (uint64_t(nExp) * twoF) != 0) continue;
+      const uint32_t blkBytes = uint32_t(16u * (pl.size / (uint64_t(nExp) * twoF)));
+      if (blkBytes == 0u || (blkBytes & 15u) != 0u) continue;
+      PermPush pp{arenas_[pl.arena].address + pl.off, nExp, nBlks, blkBytes};
+      gpu_.dispatch(pipe_["permute_gu"], pp, ((blkBytes >> 4) + 255u) / 256u, nExp);
+    }
+    gpu_.barrier();
+    gpu_.submit_wait();
+    if (opt_.verbose)
+      std::fprintf(stderr, "qwen4 upload: in-place GPU gate/up permute in %.3f s\n",
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - tPerm).count());
+  }
   double copySec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tCopy).count();
   uint64_t stageCpuNs = 0, stageGpuNs = 0, stageDirectNs = 0;
   uint32_t stageFlushes = 0;
@@ -1605,7 +1656,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
 
     QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), scale_map(dw), 0,
                  R("a8"), F, 2 * F, 0, 0, Rec4k};
-    gpu_.dispatch(pipe_["quant_swiglu_512"], q2, E);
+    gpu_.dispatch(pipe_[permGateUp_ ? "quant_swiglu_p_512" : "quant_swiglu_512"], q2, E);
     QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
                   0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
     gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);
@@ -1855,9 +1906,10 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     gpu_.barrier();
     stamp("moe.quant1");
 
-    const std::string gpGu = use128 ? "gemm128_h_14" : "gemm14_32_h";
+    const std::string gpGu = use128 ? (permGateUp_ ? "gemm128_hs_14" : "gemm128_h_14")
+                                    : (permGateUp_ ? "gemm14_32_hs" : "gemm14_32_h");
     GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"),
-                addr(gw.corrections), R("tiles"), H, 2 * F, 2 * F, 0, Tn * E, 2 * F, 0, 0, 0};
+                addr(gw.corrections), R("tiles"), H, 2 * F, 2 * F, 0, Tn * E, permGateUp_ ? F : 2 * F, 0, 0, 0};
     gpu_.dispatch_indirect(pipe_.at(gpGu), gu, batch_, boff_["ind"]);
     {
       const bool sg128 = gpu_.info().cooperativeMatrix && (Tn >= 128u);
@@ -1870,8 +1922,8 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     stamp("moe.gateup");
 
     QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
-                 R("rece"), F, 2 * F, 0, 0, Rec4k};
-    gpu_.dispatch(pipe_["quant_swiglu_h_512"], q2, Tn * E);
+                 R("rece"), F, permGateUp_ ? F : 2 * F, 0, 0, Rec4k};
+    gpu_.dispatch(pipe_[permGateUp_ ? "quant_h_512" : "quant_swiglu_h_512"], q2, Tn * E);
     QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
     gpu_.dispatch(pipe_["quant_swiglu_h_512"], qsd, Tn);
     gpu_.barrier();
@@ -2119,7 +2171,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
 
     QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
                  R("rece"), F, 2 * F, 0, 0, Rec4k};
-    gpu_.dispatch(pipe_["quant_swiglu_512"], q2, Tn * E);
+    gpu_.dispatch(pipe_[permGateUp_ ? "quant_swiglu_p_512" : "quant_swiglu_512"], q2, Tn * E);
     QuantPush qsd{R("gus"), sdw.rotated ? addr(sdw.signs) : 0ull, sdSi, 0, 0, 0, R("recd"), F, 2 * F, 0, 0, Rec4k};
     gpu_.dispatch(pipe_["quant_swiglu_512"], qsd, Tn);
     gpu_.barrier();
@@ -2436,7 +2488,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
     gpu_.barrier();
     QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), scale_map(dw), 0,
                  R("a8"), F, 2 * F, 0, 0, Rec4k};
-    gpu_.dispatch(pipe_["quant_swiglu_512"], q2, E);
+    gpu_.dispatch(pipe_[permGateUp_ ? "quant_swiglu_p_512" : "quant_swiglu_512"], q2, E);
     QuantPush q2s{R("gu") + uint64_t(E) * 2 * F * 4, 0, unitInScale_.count(sd.name) ? 0ull : addr(sd.inputScale),
                   0, 0, 0, R("a8") + uint64_t(E) * Rec4k, F, 2 * F, 0, 0, Rec4k};
     gpu_.dispatch(pipe_["quant_swiglu_512"], q2s, 1);

@@ -88,6 +88,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   }
   pipe_["quant_swiglu_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 0u});
   pipe_["quant_swiglu_h_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 1u});
+  pipe_["quant_swiglu_p_512"] = mk("quant", sizeof(QuantPush), {512u / 16, 1u, 0u, 512u, 1u, 1u});
   pipe_["h512_rot"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 0u});
   pipe_["h512_rot_h"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 1u});
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push));
@@ -134,8 +135,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
             mk("gemm", sizeof(GemmPush), {codec, rps, 0u});
     for (uint32_t codec : {4u, 5u, 6u, 14u}) {
       pipe_["gemm" + std::to_string(codec) + "_32_h"] = mk("gemm", sizeof(GemmPush), {codec, 32u, 1u});
+      pipe_["gemm" + std::to_string(codec) + "_32_hs"] = mk("gemm", sizeof(GemmPush), {codec, 32u, 1u, 4608u, 1u});
       pipe_["gemm128_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 0u});
       pipe_["gemm128_h_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 1u});
+      pipe_["gemm128_hs_" + std::to_string(codec)] = mk("gemm_sq128", sizeof(GemmPush), {codec, 1u, 1u});
     }
     pipe_["gemm8_32_h"] = mk("gemm", sizeof(GemmPush), {8u, 32u, 1u});
     pipe_["gemm_i8_128"] = mk("gemm_i8", sizeof(GemmPush), {2u, 0u});
@@ -161,12 +164,15 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     pipe_["gemm_a4"] = mk("gemm_a4", 128);
   pipe_["outlier_union"] = mk("outlier_union", 24);
   pipe_["outlier_gather"] = mk("outlier_gather", 40);
+  pipe_["permute_gu"] = mk("permute_gu", 24);
 
   if (c.linKeyDim != 128 || c.linValueDim != 128 || c.headDim != 256 || c.experts != 256 ||
       c.hidden % 512 || c.topK + 1 > A8Slots)
     throw sq::Error("model geometry differs from the kernels' assumptions");
 
   mtpEnabled_ = (opt_.mtp || opt_.specK > 0) && ck_.has_mtp();
+  permGateUp_ = hasCoop && !opt_.a4 && (c.expertFf % 16u == 0u) && (c.expertFf <= 512u) &&
+                !std::getenv("ENGINE_NO_FUSE_SWIGLU");
   upload_weights();
 
   // Scratch regions.
@@ -428,12 +434,43 @@ void Model::upload_weights() {
   for (std::size_t a = 0; a < used.size(); ++a)
     arenas_.push_back(opt_.a4 ? gpu_.alloc_exportable(used[a], "weight arena")
                               : gpu_.alloc(used[a], "weight arena"));
+  // Optional 16-row interleaved gate/up permutation (§4.2) performed in-place on GPU arenas.
+  std::vector<std::string> permTensors;
+  if (permGateUp_) {
+    for (uint32_t i = 0; i < m.config().layers; ++i) {
+      const auto &gw = m.weight(T(i) + "moe.experts.0.gate");
+      if (!gw.core.empty()) permTensors.push_back(gw.core);
+      if (!gw.outputScale.empty()) permTensors.push_back(gw.outputScale);
+      if (!gw.corrections.empty()) permTensors.push_back(gw.corrections);
+    }
+    if (mtpEnabled_) {
+      const auto &gw = m.weight("mtp.layers.0.moe.experts.0.gate");
+      if (!gw.core.empty()) permTensors.push_back(gw.core);
+      if (!gw.outputScale.empty()) permTensors.push_back(gw.outputScale);
+      if (!gw.corrections.empty()) permTensors.push_back(gw.corrections);
+    }
+  }
   for (auto &n : names) {
     if (!ck_.has_tensor(n))
       continue; // derived A4 plane, filled on the GPU
     auto b = m.tensor(n);
     const Placed &pl = weights_[n];
     gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
+  }
+  if (permGateUp_ && !permTensors.empty()) {
+    const uint32_t nExp = m.config().experts, twoF = 2u * m.config().expertFf, nBlks = m.config().expertFf / 16u;
+    struct PermPush { uint64_t base; uint32_t nExp, nBlks, blkBytes; };
+    gpu_.begin();
+    for (const auto &tn : permTensors) {
+      const Placed &pl = weights_.at(tn);
+      if (pl.size % (uint64_t(nExp) * twoF) != 0) continue;
+      const uint32_t blkBytes = uint32_t(16u * (pl.size / (uint64_t(nExp) * twoF)));
+      if (blkBytes == 0u || (blkBytes & 15u) != 0u) continue;
+      PermPush pp{arenas_[pl.arena].address + pl.off, nExp, nBlks, blkBytes};
+      gpu_.dispatch(pipe_["permute_gu"], pp, ((blkBytes >> 4) + 255u) / 256u, nExp);
+    }
+    gpu_.barrier();
+    gpu_.submit_wait();
   }
 }
 
@@ -791,8 +828,9 @@ void Model::record_layer(uint32_t i, bool normDone, uint64_t nextNormW) {
   record_linear_gemv(sg, R("gu") + uint64_t(E) * 2 * F * 4, E);
   gpu_.barrier();
   stamp("moe.gateup");
-  record_quant(R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), F, 2 * F, 0, 0, E,
-               scale_map(dw), true);
+  QuantPush q2r{R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), scale_map(dw), 0,
+                scratch_.address + off_["a8"], F, 2 * F, 0, 1, A8Stride};
+  gpu_.dispatch(permGateUp_ ? pipe_["quant_swiglu_p_512"] : quant_pipe(F, true), q2r, E);
   record_linear_quant(sd, R("gu") + uint64_t(E) * 2 * F * 4, E, true);
   gpu_.barrier();
   stamp("moe.quant2");
@@ -1004,8 +1042,9 @@ void Model::mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidd
   record_linear_gemv(sg, R("gu") + uint64_t(E) * 2 * F * 4, E);
   gpu_.barrier();
   stamp("mtp.moe_gu");
-  record_quant(R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), F, 2 * F, 0, 0, E,
-               scale_map(dw), true);
+  QuantPush q2r{R("gu"), addr(dw.signs), addr(dw.inputScale), R("sel"), scale_map(dw), 0,
+                scratch_.address + off_["a8"], F, 2 * F, 0, 1, A8Stride};
+  gpu_.dispatch(permGateUp_ ? pipe_["quant_swiglu_p_512"] : quant_pipe(F, true), q2r, E);
   record_linear_quant(sd, R("gu") + uint64_t(E) * 2 * F * 4, E, true);
   gpu_.barrier();
   stamp("mtp.moe_q2");

@@ -202,7 +202,7 @@ void Model::verify_layer(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t gdnIdx
   // SwiGLU + quant for routed down & shared down.
   QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
                R("rece"), F, 2 * F, 0, 0, Rec};
-  gpu_.dispatch(quant_pipe(F, true), q2, Tn * E);
+  gpu_.dispatch(permGateUp_ ? pipe_["quant_swiglu_p_512"] : quant_pipe(F, true), q2, Tn * E);
   verify_linear(p + "moe.shared.down", R("gus"), Tn, R("ys"), H, 0, 0, 0, true, 2 * F);
   gpu_.barrier();
   stamp("moe.quant2");

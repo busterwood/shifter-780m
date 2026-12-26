@@ -308,6 +308,7 @@ private:
   bool kvQ8_ = false;              // ENGINE_KV_Q8=1: Qwen4 KV rows = 256 int8 + 8 fp16 block maxima (272 B)
   uint32_t kvSlabTokens_ = 1024;   // sparse KV commit granularity (4096 for Q8 rows: 4096 * 272 = 17 * 64 KiB)
   bool mtpEnabled_ = false;
+  bool permGateUp_ = false; // 16-row interleaved gate/up experts for fused SwiGLU epilogue
   uint32_t mtpKvLayer_ = 0;
   uint32_t gdnLayers_ = 0;
   uint32_t kvCommitted_ = 0;

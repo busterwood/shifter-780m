@@ -356,11 +356,11 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   stamp("router");
 
   const bool fp16Moe = !a4g && !a4d && sdFast;
-  auto gemmName = [&](const sq::Weight &w, bool fp16Out) {
+  auto gemmName = [&](const sq::Weight &w, bool fp16Out, bool fuseSwiglu = false) {
     std::string cd = std::to_string(w.codec == sq::Codec::SHI4P ? 14 : sq::codec_bits(w.codec));
     if (moeTm == 128u)
-      return (fp16Out ? "gemm128_h_" : "gemm128_") + cd;
-    return "gemm" + cd + (fp16Out ? "_32_h" : "_32");
+      return (fuseSwiglu ? "gemm128_hs_" : (fp16Out ? "gemm128_h_" : "gemm128_")) + cd;
+    return "gemm" + cd + (fuseSwiglu ? "_32_hs" : (fp16Out ? "_32_h" : "_32"));
   };
   auto corrOf = [&](const sq::Weight &w) { return w.codec == sq::Codec::SHI4P ? addr(w.corrections) : 0; };
   auto dispatchSharedI8 = [&](const sq::Weight &w, uint64_t dst, uint32_t ldy, bool outFp16 = false) {
@@ -377,6 +377,7 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
                       (Tn + 63) / 64, 1);
     }
   };
+  const bool fuseGuSwiglu = fp16Moe && permGateUp_;
   if (a4g && !opt_.a4hsa) {
     vk_a4_experts(gw, "xn", H, true, Tn, "gu");
   } else if (a4g) {
@@ -390,8 +391,8 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
     gpu_.barrier();
     stamp("moe.quant1");
     GemmPush gu{addr(gw.core), R("rece"), addr(gw.outputScale), R("gu"), R("cnt"), R("off"), corrOf(gw), R("tiles"),
-                H, 2 * F, 2 * F, 0, Tn, 2 * F, 0};
-    gpu_.dispatch_indirect(pipe_[gemmName(gw, fp16Moe)], gu, batch_, boff_["ind"]);
+                H, 2 * F, 2 * F, 0, Tn, fuseGuSwiglu ? F : 2 * F, 0};
+    gpu_.dispatch_indirect(pipe_[gemmName(gw, fp16Moe, fuseGuSwiglu)], gu, batch_, boff_["ind"]);
   }
   if (sgFast)
     dispatchSharedI8(sgw, R("gus"), 2 * F, fp16Moe);
@@ -402,8 +403,10 @@ void Model::batch_layer(uint32_t i, uint32_t Tn, uint32_t pos0) {
   if (!a4d && sdFast) {
     // Fused SwiGLU + quant for both routed experts (FP16 gu when fp16Moe) and shared expert.
     QuantPush q2{R("gu"), addr(dw.signs), addr(dw.inputScale), R("rexp"), scale_map(dw), 0,
-                 R("rece"), F, 2 * F, 0, 0, Rec};
-    gpu_.dispatch(fp16Moe ? pipe_["quant_swiglu_h_512"] : quant_pipe(F, true), q2, Tn * E);
+                 R("rece"), F, fuseGuSwiglu ? F : 2 * F, 0, 0, Rec};
+    gpu_.dispatch(fuseGuSwiglu ? pipe_["quant_h_512"]
+                               : (fp16Moe ? pipe_["quant_swiglu_h_512"] : quant_pipe(F, true)),
+                  q2, Tn * E);
     QuantPush sq2{R("gus"), sdw.rotated ? addr(sdw.signs) : 0, addr(sdw.inputScale), 0, 0, 0,
                   R("recd"), uint32_t(sdw.k), 2 * F, sdw.segments[0].scaleIndex, 0, Rec};
     gpu_.dispatch(quant_pipe(uint32_t(sdw.k), true, fp16Moe), sq2, Tn);
