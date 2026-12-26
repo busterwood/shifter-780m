@@ -44,6 +44,8 @@ def main():
     ap.add_argument("--engine", default=os.path.join(HERE, "build/engine"))
     ap.add_argument("--device", default="",
                     help="Vulkan device index (0-based) or name substring (default: automatic)")
+    ap.add_argument("--chat-template", default="", metavar="PATH",
+                    help="Override the model's chat template with a UTF-8 Jinja file")
     ap.add_argument("--name", default=None,
                     help="Model id reported by /v1/models (default: inferred from checkpoint)")
     ap.add_argument("--host", default="127.0.0.1")
