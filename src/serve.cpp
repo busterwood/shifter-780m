@@ -14,6 +14,7 @@
 //    chat template's Qwen XML form (tool_grammar.hpp) in every sampled, drafted and verified token.
 #include "serve.hpp"
 
+#include "prompt_lookup.hpp"
 #include "sampler.hpp"
 #include "tool_grammar.hpp"
 
@@ -22,9 +23,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -110,6 +113,16 @@ int serve_stdio(Model &m) {
   std::unordered_set<uint32_t> stop, seen;
   std::optional<uint32_t> pendingTok;
   TokenBytes tokenBytes;
+  // Prompt-lookup drafting (ENGINE_PROMPT_LOOKUP = max n-gram length). `hist` mirrors the KV
+  // positions; it is only trusted while its size equals m.position(). A wrong history costs
+  // acceptance, never correctness: drafts are verified.
+  PromptLookup hist;
+  std::unordered_map<uint32_t, std::vector<uint32_t>> histSlots;
+  if (const char *e = std::getenv("ENGINE_PROMPT_LOOKUP"); e && std::atoi(e) > 0) {
+    const char *mn = std::getenv("ENGINE_PROMPT_LOOKUP_MIN");
+    hist = PromptLookup(uint32_t(std::atoi(e)), mn && std::atoi(mn) > 0 ? uint32_t(std::atoi(mn)) : 2u);
+  }
+  const bool lookupOn = hist.enabled();
   std::optional<ToolGrammar> grammar;   // the request's tool-call grammar (begin), if any
   ToolGrammar::State gst;               // its state after the committed tokens
   // The grammar's mask for the next token after state `st`; null when it allows everything.
@@ -144,23 +157,39 @@ int serve_stdio(Model &m) {
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
+        hist.clear();
         reply({{"pos", m.position()}});
       } else if (op == "snapshot") {
         bool kv = r.value("kv", false);
         m.snapshot(r.value("slot", 0u), kv);
+        if (lookupOn) {
+          if (hist.size() == m.position())
+            histSlots[r.value("slot", 0u)] = hist.history();
+          else
+            histSlots.erase(r.value("slot", 0u));
+        }
         reply({{"ok", true}, {"pos", m.position()}, {"kv", kv}});
       } else if (op == "restore") {
         bool ok = m.restore(r.value("slot", 0u));
         pendingTok.reset();
+        if (lookupOn && ok) {
+          auto it = histSlots.find(r.value("slot", 0u));
+          if (it != histSlots.end() && it->second.size() == m.position())
+            hist.assign(it->second);
+          else
+            hist.clear();
+        }
         reply({{"ok", ok}, {"pos", m.position()}});
       } else if (op == "save_snapshot") {
         bool ok = m.save_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
         reply({{"ok", ok}});
       } else if (op == "load_snapshot") {
         bool ok = m.load_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
+        histSlots.erase(r.value("slot", 0u));
         reply({{"ok", ok}});
       } else if (op == "free_snapshot") {
         m.free_snapshot(r.value("slot", 0u));
+        histSlots.erase(r.value("slot", 0u));
         reply({{"ok", true}});
       } else if (op == "trim_kv") {
         uint32_t left = m.trim_kv(r.value("keep", 0u));
@@ -214,6 +243,9 @@ int serve_stdio(Model &m) {
         } else {
           m.prefill(ids);
         }
+        if (lookupOn)
+          for (uint32_t t : ids)
+            hist.append(t);
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (auto tm = m.last_timing(); !tm.empty()) {
           std::fprintf(stderr, "feed %zu tokens @%u: %.1f ms wall\n", ids.size(),
@@ -314,6 +346,8 @@ int serve_stdio(Model &m) {
         if (!stop.count(tok) && m.position() < m.capacity()) {
           m.step(tok);
           consumed = true;
+          if (lookupOn)
+            hist.append(tok);
           gst = after(gst, tok);
         }
         reply({{"tok", tok}, {"consumed", consumed}, {"pos", m.position()}});
@@ -347,8 +381,14 @@ int serve_stdio(Model &m) {
         uint32_t K = 0;
         if (m.spec_k() > 0 && m.position() > 0 && maxNew > 1 && remCap > 1)
           K = std::min({m.spec_k(), m.max_verify() - 1, maxNew - 1, remCap - 1});
-        if (K == 0) {
+        // Lookup drafting needs no MTP head; it only needs a history that mirrors the KV.
+        uint32_t lookK = 0;
+        if (lookupOn && m.position() > 0 && hist.size() == m.position() && maxNew > 1 && remCap > 1)
+          lookK = std::min({m.max_verify() - 1, maxNew - 1, remCap - 1});
+        if (K == 0 && lookK == 0) {
           m.step(tok0);
+          if (lookupOn)
+            hist.append(tok0);
           gst = stAfter[0];
           reply({{"toks", {tok0}}, {"consumed", {true}},
                  {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
@@ -369,7 +409,25 @@ int serve_stdio(Model &m) {
         const auto specConf = spec_conf_thresholds();
         const bool useConf = specConf[0] > 0.f || specConf[1] > 0.f || specConf[2] > 0.f;
         float cumConf = 1.0f;
-        if (m.dspark_enabled()) {
+        bool lookedUp = false;   // no MTP pass ran, so the commit must write the MTP KV row of tok0 too
+        if (lookK > 0) {
+          for (uint32_t dtok : hist.propose(tok0, lookK)) {
+            ToolGrammar::State next = stAfter.back();
+            if (grammar && !grammar->advance(next, dtok))
+              break;
+            stAfter.push_back(std::move(next));
+            SparseDist q;
+            q.items.emplace_back(dtok, 1.0);
+            draftDists.push_back(std::move(q));
+            batch.push_back(dtok);
+            draftSeen.insert(dtok);
+            if (stop.count(dtok)) break;
+          }
+          lookedUp = batch.size() > 1;
+        }
+        if (lookedUp) {
+        } else if (K == 0) {
+        } else if (m.dspark_enabled()) {
           auto props = m.dspark_draft_block(tok0, K);
           for (uint32_t dtok : props) {
             ToolGrammar::State next = stAfter.back();
@@ -434,6 +492,8 @@ int serve_stdio(Model &m) {
         const uint32_t drafted = uint32_t(batch.size() - 1);
         if (drafted == 0) {
           m.step(tok0);
+          if (lookupOn)
+            hist.append(tok0);
           gst = stAfter[0];
           reply({{"toks", {tok0}}, {"consumed", {true}},
                  {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
@@ -461,7 +521,7 @@ int serve_stdio(Model &m) {
           uint32_t emit = ok ? batch[d + 1] : corr;
           seen.insert(emit);
           if (stop.count(emit)) {
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
             outToks.push_back(emit);
             outConsumed.push_back(false);
             done = true;
@@ -474,7 +534,7 @@ int serve_stdio(Model &m) {
             outConsumed.push_back(true);
           } else {
             m.ple_prefetch_after_commit(batch, keep, emit);
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
             pendingTok = emit;
             done = true;
             break;
@@ -484,7 +544,7 @@ int serve_stdio(Model &m) {
           auto allowB = allowAt(stAfter[keep - 1]);
           uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen, ptr(allowB)); // before the commit (no rng use there)
           m.ple_prefetch_after_commit(batch, keep, bonus);
-          m.verify_commit(batch, keep, tlogits[keep - 1], true);
+          m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
           seen.insert(bonus);
           if (stop.count(bonus) && outToks.size() < maxNew) {
             outToks.push_back(bonus);
@@ -494,12 +554,17 @@ int serve_stdio(Model &m) {
           }
         }
         gst = stAfter[keep - 1];   // the committed tokens: tok0 and the accepted drafts
+        if (lookupOn)
+          for (uint32_t i = 0; i < keep; ++i)
+            hist.append(batch[i]);
         reply({{"toks", outToks}, {"consumed", outConsumed},
-               {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted}});
+               {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted},
+               {"lookup", lookedUp ? 1 : 0}});
       } else {
         reply({{"error", "unknown op " + op}});
       }
     } catch (const std::exception &e) {
+      hist.clear();   // a failed op may have moved the KV position
       reply({{"error", e.what()}});
     }
   }
