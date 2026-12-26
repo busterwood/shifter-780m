@@ -23,8 +23,25 @@ SHADERS := $(wildcard $(SRC)/shaders/*.comp $(SRC)/shaders/*.glsl)
 # (No inline "#" comments on the assignments: make keeps the whitespace before a
 #  comment as part of the value, which would corrupt the paths.)
 HIPCONFIG ?= hipconfig
-ROCM_PATH ?= $(shell $(HIPCONFIG) -R)
-HIPCXX    ?= $(shell $(HIPCONFIG) -l)/clang
+
+# The hipconfig queries below are lazy: they only run when ROCM_PATH/HIPCXX are
+# actually expanded, which happens only for the HSA-enabled engine (WITH_HSA=1)
+# or the HIP targets (make hip). A plain build never touches hipconfig, so
+# machines without ROCm see no errors. The probe itself is silent: command -v
+# prints nothing when the command is missing, and stderr is discarded.
+HAVE_HIPCONFIG := $(shell command -v $(HIPCONFIG) 2>/dev/null)
+
+ifeq ($(HAVE_HIPCONFIG),)
+  # No hipconfig: the toolchain is only usable through manual overrides. Fail
+  # cleanly at the point of use instead of letting empty/garbage paths leak
+  # into compile and link commands.
+  ROCM_PATH ?= $(error '$(HIPCONFIG)' not found in PATH: install ROCm, or set ROCM_PATH and HIPCXX manually)
+  HIPCXX    ?= $(error '$(HIPCONFIG)' not found in PATH: install ROCm, or set ROCM_PATH and HIPCXX manually)
+else
+  ROCM_PATH ?= $(shell $(HIPCONFIG) -R)
+  HIPCXX    ?= $(shell $(HIPCONFIG) -l)/clang
+endif
+
 GPU_LIST  ?= gfx1103
 
 # Device flags. We inherit the CXXFLAGS base snapshotted at the top of this file
