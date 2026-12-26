@@ -62,7 +62,7 @@ public:
   const sq::Checkpoint &checkpoint() const { return ck_; }
   uint32_t position() const { return pos_; }
   uint32_t capacity() const { return opt_.capacity; }
-  uint64_t kv_row_size() const { return kv_row_bytes(); }  // bytes per KV row and head (512 FP16, 272 Q8)
+  uint64_t kv_row_size() const { return kv_row_bytes(); }  // bytes per KV row and head (512 FP16, 272 Q8, 144 Q4)
   void reset();
   // Prefix reuse: save / restore the recurrent state and position (and the
   // logits of the last step) in a GPU-side slot. When saveKv is true, also
@@ -77,7 +77,7 @@ public:
   void prefill_multimodal(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> &images);
   VisionModel *vision() { return vision_.get(); }
   bool vision_enabled() const { return vision_ != nullptr; }
-  uint64_t kv_row_bytes() const { return kvQ8_ ? kvElemBytes_ : 512u; }
+  uint64_t kv_row_bytes() const { return (kvQ8_ || kvQ4_) ? kvElemBytes_ : 512u; }
   using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
   void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
@@ -321,7 +321,8 @@ private:
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
   bool kvQ8_ = false;              // ENGINE_KV_Q8=1: Qwen4 KV rows = 256 int8 + 8 fp16 block maxima (272 B)
-  uint32_t kvSlabTokens_ = 1024;   // sparse KV commit granularity (4096 for Q8 rows: 4096 * 272 = 17 * 64 KiB)
+  bool kvQ4_ = false;              // ENGINE_KV_Q4=1: Qwen4 KV rows = 256 int4 + 8 fp16 block maxima (144 B)
+  uint32_t kvSlabTokens_ = 1024;   // sparse KV commit granularity (4096 for Q8/Q4 keeps 64 KiB-aligned binds)
   bool mtpEnabled_ = false;
   bool permGateUp_ = false; // 16-row interleaved gate/up experts for fused SwiGLU epilogue
   uint32_t mtpKvLayer_ = 0;

@@ -206,7 +206,7 @@ class Engine:
         self.token_table = None  # {"bytes_b64", "special"}: resent to every replacement worker
         self._spawn()
         if self.kv_row_bytes != 512:
-            # A snapshot only loads into an engine with the KV format that wrote it (ENGINE_KV_Q8).
+            # A snapshot only loads into an engine with the KV format that wrote it (Q8 or Q4).
             self.model_fp = hashlib.sha256(f"{self.model_fp}:kv{self.kv_row_bytes}".encode()).hexdigest()[:32]
         if self.stall_timeout > 0:
             threading.Thread(target=self._stall_watchdog, daemon=True).start()

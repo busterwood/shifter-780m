@@ -297,6 +297,13 @@ class KvFormatTest(unittest.TestCase):
         self.assertEqual(fp16, old)   # FP16 caches written before this change stay valid
         self.assertNotEqual(q8, fp16)
 
+    def test_q4_engine_gets_its_own_fingerprint(self):
+        fp16 = make_engine([SimWorker()]).model_fp
+        q4 = make_engine([SimWorker(kv_row_bytes=144)]).model_fp
+        q8 = make_engine([SimWorker(kv_row_bytes=272)]).model_fp
+        self.assertNotEqual(q4, fp16)
+        self.assertNotEqual(q4, q8)
+
     def test_model_fingerprint_ignores_path_and_mtime_and_detects_file_edit(self):
         with tempfile.TemporaryDirectory() as tmp:
             a = os.path.join(tmp, "a.gguf")

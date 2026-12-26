@@ -200,18 +200,27 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   };
   // Pipelines built from cooperative-matrix/WMMA shaders (RDNA3 only).
   const bool hasCoop = gpu_.info().cooperativeMatrix;
-  if (const char *e = std::getenv("ENGINE_KV_Q8"); e && *e && std::string(e) != "0") {
-    if (!hasCoop) {
-      std::fprintf(stderr,
-                   "kv cache: ENGINE_KV_Q8=1 is not yet supported without cooperativeMatrix (RDNA2); using FP16 KV\n");
-    } else {
-      kvQ8_ = true;
-      kvElemBytes_ = 272;    // 256 int8 codes + 8 fp16 block maxima per KV head per position
-      kvSlabTokens_ = 4096;  // keeps sparse slab binds 64 KiB-aligned
-      std::fprintf(stderr, "kv cache: Q8 rows (%u B per head per position instead of 512)\n", kvElemBytes_);
-    }
+  auto kvEnv = [](const char *name) {
+    const char *e = std::getenv(name);
+    return e && *e && std::string(e) != "0";
+  };
+  const bool kvQ8 = kvEnv("ENGINE_KV_Q8"), kvQ4 = kvEnv("ENGINE_KV_Q4");
+  if ((kvQ8 || kvQ4) && !hasCoop) {
+    std::fprintf(stderr,
+                 "kv cache: ENGINE_KV_Q4/Q8=1 requires cooperativeMatrix (RDNA3); using FP16 KV\n");
+  } else if (kvQ8) {
+    if (kvQ4) std::fprintf(stderr, "kv cache: both Q4 and Q8 requested; using Q8 for compatibility\n");
+    kvQ8_ = true;
+    kvElemBytes_ = 272;    // 256 int8 codes + 8 fp16 block maxima per KV head per position
+    kvSlabTokens_ = 4096;  // 4096 * 272 = 17 * 64 KiB; keeps sparse slab binds aligned
+    std::fprintf(stderr, "kv cache: Q8 rows (%u B per head per position instead of 512)\n", kvElemBytes_);
+  } else if (kvQ4) {
+    kvQ4_ = true;
+    kvElemBytes_ = 144;    // 128 packed int4 bytes + 8 fp16 block maxima per KV head per position
+    kvSlabTokens_ = 4096;  // 4096 * 144 = 9 * 64 KiB; keeps sparse slab binds aligned
+    std::fprintf(stderr, "kv cache: Q4 rows (%u B per head per position instead of 512)\n", kvElemBytes_);
   }
-  const uint32_t kq = kvQ8_ ? 1u : 0u; // KVQ8 specialization constant of the KV shaders
+  const uint32_t kq = kvQ8_ ? 1u : kvQ4_ ? 2u : 0u; // KVFMT specialization constant of the KV shaders
 
   // Quantization pipelines: K = 256 (H128 C=2), 512, 2048, 4096, 8192
   pipe_["quant_256"] = mk("quant", sizeof(QuantPush), {32u, 0u, 0u, 128u, 2u});
