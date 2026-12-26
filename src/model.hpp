@@ -106,6 +106,10 @@ public:
   // snapshots GDN state, runs all tokens in one GPU submission, returns all T
   // full-vocab logit vectors without advancing pos_. Follow with verify_commit.
   static constexpr uint32_t MaxVerify = 8;
+  // Max (split * token) row-slots of the 258-float attention partial buffer.
+  // Covers FA split-K (fa_splits is bounded by this), dense verify, and
+  // QSA verify chunks = T*(qsaTop/32)+1 (max 8*8*129=1032 <= 1280).
+  static constexpr uint32_t PartMaxTokens = 1280;
   uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }

@@ -53,7 +53,6 @@ std::string T(uint32_t i) { return "text.layers." + std::to_string(i) + "."; }
 void Model::alloc_batch() {
   const auto &c = ck_.config();
   const uint64_t B = opt_.chunk, H = c.hidden, E = c.topK, F = c.expertFf;
-  const uint32_t maxChunks = (opt_.capacity + 255) / 256;
   uint64_t at = 0;
   auto region = [&](const char *name, uint64_t bytes) {
     boff_[name] = at;
@@ -74,7 +73,7 @@ void Model::alloc_batch() {
   region("gated", B * 4096 * 4);
   region("q", B * c.heads * 256 * 4);
   region("qh", B * c.heads * 256 * 2);
-  region("part", uint64_t(AttnGroup) * c.heads * maxChunks * 258 * 4);
+  region("part", uint64_t(PartMaxTokens) * c.heads * 258 * 4);
   region("attn_o", B * c.heads * 256 * 4);
   region("tmp", B * H * 4);
   region("rlog", B * (c.experts + 1) * 4);
@@ -511,7 +510,7 @@ uint32_t Model::fa_splits(uint32_t Tn, uint32_t pos0, uint32_t &kbPer) const {
   const uint32_t nkb = (pos0 + Tn - 1) / 64 + 1;
   if (base >= target)
     return 1;
-  const uint64_t partFloats = uint64_t(AttnGroup) * c.heads * ((opt_.capacity + 255) / 256) * 258;
+  const uint64_t partFloats = uint64_t(PartMaxTokens) * c.heads * 258;
   uint32_t s = std::min<uint64_t>({(target + base - 1) / base, nkb / 8,
                                    partFloats / (uint64_t(Tn) * c.heads * 258)});
   if (s < 2)
