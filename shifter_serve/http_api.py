@@ -18,6 +18,7 @@ from shifter_serve.engine import (
 )
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.metrics import Metrics
+from shifter_serve.ui import page
 from shifter_serve.output import InklingParser, parse_tool_calls
 from shifter_serve import responses as responses_api
 
@@ -161,7 +162,21 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("chat: error after the response was already sent\n")
 
     def do_GET(self):
-        if api_path(self.path) == "/metrics":
+        path = api_path(self.path)
+        if path in ("/chat", "/dashboard"):
+            payload = page(path[1:]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        elif path == "/stats":
+            run = self.model.live_stats
+            snap = self.model.dashboard.snapshot(run)
+            snap["busy"] = run is not None or self.model.engine.fg_waiting > 0
+            snap["context_len"] = len(self.model.engine.tokens)
+            self.send_json(200, snap)
+        elif path == "/metrics":
             payload = self.metrics.exposition()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")

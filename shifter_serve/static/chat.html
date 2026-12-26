@@ -1,0 +1,47 @@
+<div class="toolbar row">
+  <button id="history" title="Local history" aria-label="Local history"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h7M12 7v5l4 2"/></svg></button>
+  <strong id="model">Loading model…</strong>
+  <button class="push" id="new">New chat</button>
+  <button id="settings" title="Generation settings" aria-label="Generation settings"><svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg></button>
+</div>
+<main id="main">
+  <div id="welcome"><h1>What are you working on?</h1><p>Local inference · History off by default</p></div>
+  <div id="thread"></div>
+</main>
+<footer>
+  <button id="jump" hidden>↓ Latest</button>
+  <div id="notice" role="status"></div>
+  <div class="composer">
+    <div id="files" class="row"></div>
+    <textarea id="input" aria-label="Message" rows="1" placeholder="Message Shifter…"></textarea>
+    <div class="row">
+      <input id="file" type="file" multiple hidden>
+      <button id="attach" aria-label="Attach images or text" title="Attach images or text"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></button>
+      <select id="thinking" aria-label="Thinking"><option value="">Thinking: auto</option><option value="on">Thinking: on</option><option value="off">Thinking: off</option></select>
+      <small id="context" class="push" title="Context after the last completed response"></small>
+      <button id="send" class="primary" aria-label="Send" title="Send (Enter)"><svg viewBox="0 0 24 24"><path d="M12 21V3m-8 8 8-8 8 8"/></svg></button>
+      <button id="stop" class="error" hidden>Stop</button>
+    </div>
+  </div>
+  <small id="hint">Enter to send · Shift + Enter for a new line</small>
+</footer>
+<dialog id="options">
+  <form id="params" method="dialog">
+    <h2>Generation settings</h2><p class="muted">Blank values use server defaults. Applies to the next message.</p>
+    <div class="fields">
+      <label>Temperature<input name="temperature" type="number" min="0" step="any"></label>
+      <label>Top P<input name="top_p" type="number" min="0" max="1" step="any"></label>
+      <label>Top K<input name="top_k" type="number" min="0"></label>
+      <label>Max tokens<input name="max_tokens" type="number" min="1"></label>
+      <label>Seed<input name="seed" type="number" min="0" max="4294967295"></label>
+    </div>
+    <label>System prompt<textarea name="system" rows="4"></textarea></label>
+    <div class="row"><button type="reset">Restore defaults</button><button class="push primary">Apply</button></div>
+  </form>
+</dialog>
+<dialog id="library">
+  <div class="row"><h2>Local history</h2><button class="push" id="close">Close</button></div>
+  <p class="muted">Save this conversation, including files and reasoning, in this browser. Saved chats update after each reply. New chats start private.</p>
+  <button id="save">Save current chat</button>
+  <div id="saved"></div>
+</dialog>

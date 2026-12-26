@@ -67,6 +67,7 @@ DEFAULT_MAX_TOKENS = 0
 
 
 class Model:
+    dashboard = None
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
     # Per-run task identifier published as /slots id_task (llama.cpp's task id
     # analogue); run() increments it, so a class default keeps partial Model
@@ -926,7 +927,7 @@ class Model:
             # Live counters for GET /slots, published for the whole run and
             # cleared on every exit path; the prefill progress callback keeps
             # them current while the engine feeds the prompt.
-            live = {"prompt_tokens": len(prompt_ids), "prefilled": 0,
+            live = {"t0": t0, "prompt_tokens": len(prompt_ids), "prefilled": 0,
                     "cached_tokens": 0 if ephemeral else None, "decoded": 0,
                     "id_task": task_id, "params": params,
                     "prompt": prompt_text or "", "generated": "",
@@ -980,6 +981,10 @@ class Model:
                         break
                     if not consumed:
                         break
+                    if not out:
+                        live["decode_start"] = time.time()
+                        live["prefilled"] = fed
+                        live["prefill_s"] = t1 - t0
                     out.append(tok)
                     live["decoded"] = len(out)
                     canonical_close = budget is not None and budget["active"] and tok == close_id
@@ -1058,6 +1063,7 @@ class Model:
                      "cache": e.last_cache,
                      "completion_tokens": len(out), "prefill_s": t1 - t0,
                      "decode_s": decode_s,
+                     "ttft_s": round(live["decode_start"] - t0, 4) if out else None,
                      "tok_s": len(out) / decode_s if len(out) else 0.0,
                      "spec_str": spec_str,
                      "draft_rounds": getattr(e, "last_draft_rounds", 0),
@@ -1073,6 +1079,8 @@ class Model:
                      "n_remain": -1 if limitless else limit - len(out)}
             if finish is not None:
                 self.last_stats = stats
+                if self.dashboard is not None:
+                    self.dashboard.record(stats, finish, ephemeral)
                 if stats_out is not None:
                     stats_out.update(stats)
             yield "", finish

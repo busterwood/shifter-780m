@@ -51,6 +51,18 @@ Only one request runs at a time; ephemeral background utility prompts (such as t
 
 ---
 
+## Dashboard, chat UI, and statistics
+
+`serve.py` serves two self-contained pages. Assets in `shifter_serve/static/` are assembled on first use and cached until restart. No build, external requests or additional runtime packages are needed.
+
+- **`GET /dashboard`** — live dashboard (`GET /` and `/health` remain JSON health checks): session totals, speculative acceptance, GPU utilization, cache reuse, separate decode and prefill charts with P50/P95 over 25/50/100 requests (nonzero rates), and filterable request details. Click a timestamp to expand. Polling pauses in hidden tabs and slows down when idle. Temperature and average power are optional sysfs readings; on APUs power can include the CPU. Live tok/J is an estimate, not a dedicated GPU energy measurement.
+- **`GET /chat`** — streaming chat with basic Markdown (no raw HTML), code highlighting, collapsible reasoning, file attachments, retry, stop and generation settings. Blank parameters use server defaults. The final decode rate uses completion tokens and decode time, not SSE chunk counts. Chat TTFT is browser time to the first content or reasoning delta; dashboard TTFT (`ttft_s`) is engine time from starting prompt preparation under the worker lock to the first token, excluding queueing and HTTP overhead.
+- **Local history** — new chats are in memory only. Use History → Save current chat to opt into IndexedDB storage for that conversation, including attachments and reasoning. Subsequent replies update the saved copy. History is local to the browser profile and origin, not encrypted by the app. New chat does not delete saved copies; use Delete in History. Settings and drafts are not part of saved messages.
+- **`GET /stats`** — the same data as JSON: `{model, capacity, uptime_s, gpu_busy_percent, temperature_c, power_w, requests, totals, cache_hits, finishes, recent[]}` where each recent record has `t`, `n`, `finish`, `prompt_tokens`, `completion_tokens`, `cached_tokens`, `prefilled`, `prefill_s`, `decode_s`, `ttft_s`, `prefill_tok_s`, `tok_s`, `spec_rounds/accepted/drafted`, and `cache` (`live`/`active`/`pinned`/`disk`/`miss`).
+- **`--stats-log PATH`** — optionally append one JSON line per completed generation to a file. Disabled by default. Dashboard history is in memory and resets on restart. Only metadata is recorded — never prompt or response text.
+
+---
+
 ## Thinking and sampling parameters
 
 - **Qwen4-35B-A3B** ([`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)) supports both binary `enable_thinking` (`true`/`false`) and OpenAI `reasoning_effort` (`"none"`/`"off"`/`"disabled"` → `"off"`, `"minimal"`/`"low"` → `"low"`, `"medium"`/`"high"` → `"high"`, `"xhigh"`/`"max"` → `"xhigh"`), top-level or inside `chat_template_kwargs` / `reasoning.effort`.
