@@ -126,10 +126,15 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0):
+                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, engine_chunk=None):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
+        if engine_chunk is not None:
+            chunk = int(engine_chunk)
+            if chunk < 128 or chunk > 65536:
+                raise ValueError(f"engine chunk must be in [128, 65536], got {chunk}")
+            cmd += ["--chunk", str(chunk)]
         if draft:
             cmd += ["--draft", draft]
         if engram:
