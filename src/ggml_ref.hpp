@@ -15,7 +15,7 @@ namespace ggml_ref {
 enum Type : uint32_t {
   F32 = 0, F16 = 1, Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13,
   Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, BF16 = 30,
-  MXFP4 = 39
+  MXFP4 = 39, Q2_0 = 42
 };
 
 struct Info {
@@ -50,6 +50,7 @@ inline Info info(uint32_t t) {
   case IQ1_S: return {256, 50, "IQ1_S", true};
   case IQ1_M: return {256, 56, "IQ1_M", true};
   case MXFP4: return {32, 17, "MXFP4", true};
+  case Q2_0: return {64, 18, "Q2_0", true};
   default: return {};
   }
 }
@@ -83,6 +84,11 @@ inline float sgn(uint8_t signs, int j) { return (signs >> j) & 1 ? -1.f : 1.f; }
 inline void dequant_block(uint32_t t, const uint8_t *x, float *y) {
   using namespace ggml_tables;
   switch (t) {
+  case Q2_0: {
+    const float d = h2f(x);
+    for (int j = 0; j < 64; ++j) y[j] = d * (((x[2 + j / 4] >> (2 * (j % 4))) & 3) - 1);
+    return;
+  }
   case Q4_0: {
     const float d = h2f(x);
     for (int j = 0; j < 16; ++j) { y[j] = d * ((x[2 + j] & 15) - 8); y[j + 16] = d * ((x[2 + j] >> 4) - 8); }

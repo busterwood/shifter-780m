@@ -8,11 +8,11 @@
 // grid_load() fills the shared lookup table (i-quant grids, 4-bit value tables) before use.
 #include "iq_tables.glsl"
 
-const uint QK = (TYPE == 2u || TYPE == 3u || TYPE == 6u || TYPE == 7u || TYPE == 8u || TYPE == 20u || TYPE == 39u) ? 32u : 256u;
+const uint QK = (TYPE == 2u || TYPE == 3u || TYPE == 6u || TYPE == 7u || TYPE == 8u || TYPE == 20u || TYPE == 39u) ? 32u : TYPE == 42u ? 64u : 256u;
 const uint BLK = TYPE == 2u ? 18u : TYPE == 3u ? 20u : TYPE == 6u ? 22u : TYPE == 7u ? 24u : TYPE == 8u ? 34u :
                  TYPE == 10u ? 84u : TYPE == 11u ? 110u : TYPE == 12u ? 144u : TYPE == 13u ? 176u : TYPE == 14u ? 210u :
                  TYPE == 16u ? 66u : TYPE == 17u ? 74u : TYPE == 18u ? 98u : TYPE == 20u ? 18u : TYPE == 21u ? 110u :
-                 TYPE == 22u ? 82u : TYPE == 23u ? 136u : TYPE == 39u ? 17u : TYPE == 19u ? 50u : TYPE == 29u ? 56u : 0u;
+                 TYPE == 22u ? 82u : TYPE == 23u ? 136u : TYPE == 39u ? 17u : TYPE == 19u ? 50u : TYPE == 29u ? 56u : TYPE == 42u ? 18u : 0u;
 const uint SPB = QK / 32u; // 32-weight sub-blocks per block
 const bool HAS_OFF = TYPE == 2u || TYPE == 3u || TYPE == 6u || TYPE == 7u || TYPE == 10u || TYPE == 11u ||
                      TYPE == 12u || TYPE == 13u || TYPE == 14u;
@@ -102,6 +102,15 @@ void dec32(uint64_t base, uint j, out uint wq[8], out float a0, out float a1, ou
       if (TYPE == 2u) m0 = m1 = 8.0 * d;
       else if (TYPE == 6u) m0 = m1 = 16.0 * d;
       else if (TYPE == 3u || TYPE == 7u) m0 = m1 = -ldh(base + 2u);
+    }
+  } else if (TYPE == 42u) { // Q2_0: d, qs[16], four consecutive weights per byte
+    a0 = a1 = ldh(base);
+    uint64_t q = base + 2u + 8u * j;
+    [[unroll]] for (uint i = 0; i < 8u; ++i) {
+      uint b = ld8(q + i);
+      uint v = (b & 3u) | ((b & 12u) << 6) | ((b & 48u) << 12) | ((b & 192u) << 18);
+      // Subtract one per byte without borrowing across lanes: 0..3 -> -1..2.
+      wq[i] = (v + 0x7F7F7F7Fu) ^ 0x80808080u;
     }
   } else if (TYPE == 10u) { // Q2_K: scales[16], qs[64], d, dmin
     uint n = j >> 2, jj = j & 3u;
