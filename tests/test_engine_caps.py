@@ -24,6 +24,17 @@ class TestEngineCaps(unittest.TestCase):
                 mock.patch.object(serve_engine.Engine, "read", return_value=hello):
             return serve_engine.Engine(self.model, 128, "build/engine", **kwargs)
 
+    def test_dynamic_routing_worker_and_cache_identity(self):
+        hello = self.hello(caps={"force_token": True})
+        dynamic = self.start(hello, moe_dynamic=True)
+        fixed = self.start(hello, moe_k=16, moe_calibration="token_alpha")
+        self.assertIn("--moe-dynamic", dynamic.cmd)
+        self.assertIn("token_alpha", dynamic.cmd)
+        self.assertNotIn("--moe-dynamic", fixed.cmd)
+        self.assertNotEqual(dynamic.model_fp, fixed.model_fp)
+        with self.assertRaises(ValueError):
+            self.start(hello, moe_dynamic=True, moe_k=8)
+
     @staticmethod
     def hello(**extra):
         reply = {"ready": True, "vocab": 100, "capacity": 128, "mtp": True,

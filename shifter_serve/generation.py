@@ -166,7 +166,10 @@ class Model:
                              kv_budget=getattr(args, "kv_budget", 0),
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
-                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK),
+                             moe_k=getattr(args, "moe_k", 0),
+                             moe_calibration=getattr(args, "moe_topk_norm_calibration", "none"),
+                             moe_dynamic=getattr(args, "moe_dynamic", False))
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
         # Counters of the most recently completed run (written at the end of
         # run(), read by GET /slots); None until the first request completes.
