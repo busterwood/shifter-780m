@@ -240,7 +240,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // Decode & verify linear/MoE GEMVs
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push), {32u});
   pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
-  for (uint32_t bt = 2; bt <= 5; ++bt) {
+  for (uint32_t bt = 2; bt <= max_verify(); ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i8_b" + std::to_string(bt) + "_s4"] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt, 4u});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
@@ -250,7 +250,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       pipe_["q4_qsa_attn_b" + std::to_string(bt)] = mk("qwen4_qsa_attn_b", sizeof(QsaAttnBPush), {bt, kq});
     }
   }
-  for (uint32_t bt = 1; bt <= 5; ++bt) {
+  for (uint32_t bt = 1; bt <= max_verify(); ++bt) {
     pipe_["q4_hc_up_mix_dec" + std::to_string(bt)] = mk("qwen4_hc_up_mix_dec", sizeof(HcUpMixDecPush), {bt, 1u, Rec256});
   }
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push));
@@ -332,7 +332,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       std::string sb = std::to_string(b);
       pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u});
       pipe_["exl3_gemv_" + sb + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u});
-      for (uint32_t ft : {2u, 3u, 4u, 5u}) {
+      for (uint32_t ft = 2; ft <= max_verify(); ++ft) {
         std::string sft = std::to_string(ft);
         uint32_t nwB = (ft >= 5u) ? 4u : 2u; // N_WAVES=2 gives exact 5 full-wave loads for T=2..4; 4 caps VGPRs at T=5!
         pipe_["exl3_gemv_bt" + sft + "_" + sb + "_r1"] =
