@@ -127,10 +127,27 @@ int serve_stdio(Model &m) {
       grammar->force(st, tok);
     return st;
   };
-  reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
-         {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
-         {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
-         {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+  {
+    const auto gm = m.gpu_memory();
+    reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
+           {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
+           {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
+           {"snapshot_bytes_per_token", m.snapshot_bytes_per_token()},
+           {"snapshot_state_bytes", m.snapshot_state_bytes()},
+           {"memory", {{"allocated_bytes", m.gpu_allocated()},
+                       {"allocated_device_bytes", gm.allocatedDevice},
+                       {"allocated_host_bytes", gm.allocatedHost},
+                       {"device_local_bytes", gm.deviceLocalBytes},
+                       {"device_local_budget", gm.deviceLocalBudget},
+                       {"device_local_usage", gm.deviceLocalUsage},
+                       {"host_bytes", gm.hostBytes},
+                       {"host_budget", gm.hostBudget},
+                       {"host_usage", gm.hostUsage},
+                       {"budget_query", gm.budgetQuery},
+                       {"kv_qsa_committed_bytes", m.kv_qsa_committed_bytes()},
+                       {"snapshot_bytes", m.snapshot_bytes()}}},
+           {"caps", {{"force_token", true}, {"tool_grammar", true}, {"mem_info_live", true}}}});
+  }
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -140,7 +157,12 @@ int serve_stdio(Model &m) {
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+               {"vision", m.vision_enabled()},
+               {"snapshot_bytes_per_token", m.snapshot_bytes_per_token()},
+               {"snapshot_state_bytes", m.snapshot_state_bytes()},
+               {"kv_qsa_committed_bytes", m.kv_qsa_committed_bytes()},
+               {"snapshot_bytes", m.snapshot_bytes()},
+               {"caps", {{"force_token", true}, {"tool_grammar", true}, {"mem_info_live", true}}}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
@@ -148,7 +170,7 @@ int serve_stdio(Model &m) {
       } else if (op == "snapshot") {
         bool kv = r.value("kv", false);
         m.snapshot(r.value("slot", 0u), kv);
-        reply({{"ok", true}, {"pos", m.position()}, {"kv", kv}});
+        reply({{"ok", true}, {"pos", m.position()}, {"kv", kv}, {"bytes", m.snapshot_bytes()}});
       } else if (op == "restore") {
         bool ok = m.restore(r.value("slot", 0u));
         pendingTok.reset();
@@ -161,17 +183,27 @@ int serve_stdio(Model &m) {
         reply({{"ok", ok}});
       } else if (op == "free_snapshot") {
         m.free_snapshot(r.value("slot", 0u));
-        reply({{"ok", true}});
+        reply({{"ok", true}, {"bytes", m.snapshot_bytes()}});
       } else if (op == "trim_kv") {
         uint32_t left = m.trim_kv(r.value("keep", 0u));
         reply({{"ok", true}, {"committed", left}, {"allocated_bytes", m.gpu_allocated()}});
       } else if (op == "mem_info") {
-        const auto &gi = m.gpu_info();
+        const auto gm = m.gpu_memory();
         reply({{"allocated_bytes", m.gpu_allocated()},
-               {"device_local_bytes", gi.deviceLocalBytes},
-               {"device_local_budget", gi.deviceLocalBudget},
-               {"host_bytes", gi.hostBytes},
-               {"host_budget", gi.hostBudget},
+               {"allocated_device_bytes", gm.allocatedDevice},
+               {"allocated_host_bytes", gm.allocatedHost},
+               {"device_local_bytes", gm.deviceLocalBytes},
+               {"device_local_budget", gm.deviceLocalBudget},
+               {"device_local_usage", gm.deviceLocalUsage},
+               {"host_bytes", gm.hostBytes},
+               {"host_budget", gm.hostBudget},
+               {"host_usage", gm.hostUsage},
+               {"budget_query", gm.budgetQuery},
+               {"kv_qsa_committed_bytes", m.kv_qsa_committed_bytes()},
+               {"snapshot_bytes", m.snapshot_bytes()},
+               {"snapshot_bytes_per_token", m.snapshot_bytes_per_token()},
+               {"snapshot_state_bytes", m.snapshot_state_bytes()},
+               {"capacity", m.capacity()},
                {"pos", m.position()}});
       } else if (op == "feed") {
         auto ids = r["ids"].get<std::vector<uint32_t>>();

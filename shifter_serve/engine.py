@@ -185,6 +185,7 @@ class Engine:
         self.stall_timeout = float(stall_timeout)
         self._busy_since = None  # monotonic time of the last worker output while a reply is awaited
         self.kv_row_bytes = 512
+        self.memory = {}
         self.caps = {}
         self.token_table = None  # {"bytes_b64", "special"}: resent to every replacement worker
         self._spawn()
@@ -211,6 +212,7 @@ class Engine:
             self.kv_pos_bytes = int(hello.get("kv_pos_bytes", 0))
             self.can_trim = self.kv_pos_bytes > 0
             self.kv_budget = self.kv_budget_arg if self.kv_budget_arg > 0 else self.capacity
+            self.memory = dict(hello.get("memory") or {})
             # Optional protocol features: a stale binary only loses what needs them.
             self.caps = dict(hello.get("caps") or {})
             if self.token_table is not None and self.caps.get("tool_grammar"):
@@ -319,6 +321,10 @@ class Engine:
         except WorkerInputError as e:
             self.caps["tool_grammar"] = False
             sys.stderr.write(f"engine: token table refused ({e}); tool calls are not constrained\n")
+
+    def memory_info(self):
+        with self.lock:
+            return self.call(op="mem_info")
 
     def grammar_ok(self):
         return bool(self.caps.get("tool_grammar")) and self.token_table is not None

@@ -591,6 +591,23 @@ uint64_t Model::kv_bytes_per_position() const {
   return b;
 }
 
+uint64_t Model::kv_qsa_committed_bytes() const {
+  uint64_t total = uint64_t(kvCommitted_) * kv_slice_count() * kvElemBytes_;
+  if (isQwen4_ && qsaLayers_ > 0) {
+    total += uint64_t(qsaCommitted_) * qsaLayers_ * 256u;
+    total += uint64_t(qsaCommitted_ / 4u) * qsaLayers_ * 256u;
+  }
+  return total;
+}
+
+uint64_t Model::snapshot_bytes() const {
+  uint64_t total = 0;
+  for (const auto &sn : snapshots_)
+    total += sn.state.size + sn.kv.size + sn.dsparkKv.size +
+             sn.qsaRawK.size + sn.qsaPooledK.size;
+  return total;
+}
+
 void Model::reset() {
   if (isQwen4_) {
     qwen4_reset();

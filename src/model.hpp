@@ -71,6 +71,11 @@ public:
   void free_snapshot(uint32_t slot);
   uint64_t gpu_allocated() const { return gpu_.allocated(); }
   const vk::Info &gpu_info() const { return gpu_.info(); }
+  vk::MemoryStats gpu_memory() const { return gpu_.memory_stats(); }
+  uint64_t kv_qsa_committed_bytes() const;
+  uint64_t snapshot_bytes_per_token() const { return kv_bytes_per_position(); }
+  uint64_t snapshot_state_bytes() const { return state_.size; }
+  uint64_t snapshot_bytes() const;
   void prefill(const std::vector<uint32_t> &ids);
   void prefill_multimodal(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> &images);
   VisionModel *vision() { return vision_.get(); }

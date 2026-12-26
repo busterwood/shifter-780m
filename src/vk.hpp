@@ -31,7 +31,10 @@ struct Buffer {
   uint32_t sparseTypeBits = 0;  // memoryTypeBits of the sparse resource (for GTT fallback)
   VkDeviceSize sparseAlign = 0;
   std::size_t sparseCommitted = 0;
+  uint64_t sparseDevCommitted = 0, sparseHostCommitted = 0;
+  bool devLocal = false; // non-sparse allocation: true if memory type is on a device-local heap
   std::vector<VkDeviceMemory> sparseSlabs;
+  std::vector<uint8_t> sparseDevSlabs; // per sparseSlabs entry: allocated from a device-local heap
   std::vector<std::pair<uint64_t, uint64_t>> sparseRanges;  // per slab: [oldOff, newOff) within each slice
 };
 
@@ -50,6 +53,16 @@ struct Info {
   bool cooperativeMatrix = false;
   bool sparseBuffer = false;
   uint32_t maxPush = 0;
+};
+
+// Live memory accounting for admission/logging. allocated* cover every buffer
+// and committed sparse slab owned by this Gpu; deviceLocalBudget/hostBudget are
+// freshly queried from VK_EXT_memory_budget (remaining heap budget, not total).
+struct MemoryStats {
+  uint64_t allocatedDevice = 0, allocatedHost = 0;
+  uint64_t deviceLocalBytes = 0, deviceLocalBudget = 0, deviceLocalUsage = 0;
+  uint64_t hostBytes = 0, hostBudget = 0, hostUsage = 0;
+  bool budgetQuery = false;
 };
 
 class Gpu {
@@ -80,6 +93,9 @@ public:
   uint64_t unbind_sparse_tail(Buffer &b, uint32_t nSlices, uint64_t sliceStride, uint64_t keepOff);
   void free(Buffer &b);
   uint64_t allocated() const { return allocated_; }
+  uint64_t allocatedDevice() const { return allocatedDevice_; }
+  uint64_t allocatedHost() const { return allocatedHost_; }
+  MemoryStats memory_stats() const;
 
   // Synchronous copies through a staging ring (blocking).
   void upload(const Buffer &dst, std::size_t offset, const void *src, std::size_t n);
@@ -152,6 +168,7 @@ private:
   bool canExport_ = false;
   PFN_vkGetMemoryFdKHR getMemoryFd_ = nullptr;
   bool hasExecProps_ = false;
+  bool hasBudgetExt_ = false;
   bool dumpStats_ = false;
   std::string dumpIsaFilter_;
   PFN_vkGetPipelineExecutablePropertiesKHR getExecProps_ = nullptr;
@@ -183,6 +200,7 @@ private:
   uint32_t stageFlushes_ = 0;
   bool recording_ = false;
   uint64_t allocated_ = 0;
+  uint64_t allocatedDevice_ = 0, allocatedHost_ = 0;
   Info info_;
   VkPipelineCache pipeCache_ = VK_NULL_HANDLE;
   std::filesystem::path pipeCachePath_;

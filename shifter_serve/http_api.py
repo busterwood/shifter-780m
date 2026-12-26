@@ -121,6 +121,11 @@ class Handler(BaseHTTPRequestHandler):
                  "max_model_len": self.model.engine.capacity}]})
         elif api_path(self.path) in ("/health", ""):
             self.send_json(200, {"status": "ok"})
+        elif api_path(self.path) == "/debug/memory":
+            try:
+                self.send_json(200, self.model.engine.memory_info())
+            except Exception as e:
+                self.send_json(503, {"error": {"message": str(e), "type": "worker_unavailable"}})
         else:
             self.send_json(404, {"error": {"message": "not found"}})
 
