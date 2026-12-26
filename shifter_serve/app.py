@@ -15,6 +15,7 @@ from compaction import (
     DEFAULT_START_TOKENS,
     DEFAULT_TARGET_TOKENS,
 )
+from shifter_serve.dashboard import Stats
 from shifter_serve.engine import DEFAULT_CACHE_DIR, FEED_CHUNK
 from shifter_serve import generation
 from shifter_serve.generation import Model
@@ -119,6 +120,8 @@ def main():
                     help="Serve the llama.cpp-compatible GET /slots monitoring endpoint (default: on)")
     ap.add_argument("--slot-save-path", default="",
                     help="Directory for POST /slots save/restore state files (empty: slot actions disabled)")
+    ap.add_argument("--stats-log", default="", metavar="PATH",
+                    help="Append request metadata to a JSONL file (disabled by default)")
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
@@ -132,9 +135,10 @@ def main():
     sys.stderr.flush()
     tLoad = time.time()
     Handler.model = Model(args)
+    Handler.model.dashboard = Stats(Handler.model.name, args.capacity, args.stats_log)
     loadSec = time.time() - tLoad
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     url = _http_url(args.host, srv.server_address[1])
-    sys.stderr.write(f"serving {Handler.model.name} on {url} (port {srv.server_address[1]}) in {loadSec:.1f} s\n")
+    sys.stderr.write(f"serving {Handler.model.name} on {url} (dashboard: {url}/dashboard) in {loadSec:.1f} s\n")
     sys.stderr.flush()
     srv.serve_forever()

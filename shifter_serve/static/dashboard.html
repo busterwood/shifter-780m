@@ -1,0 +1,28 @@
+<main>
+  <section class="overview">
+    <div class="row"><h1 id="model">Model</h1><span class="push muted" id="uptime"></span></div>
+    <div class="row"><span id="activity">Waiting for telemetry</span><span id="context" class="push"></span></div>
+    <div class="track"><div id="fill"></div></div>
+  </section>
+  <div class="cards">
+    <section><label>Decode · tok/s</label><strong id="decode">—</strong><small id="decodeNote"></small><canvas id="decodeSpark"></canvas></section>
+    <section><label>Prefill · tok/s</label><strong id="prefill">—</strong><small id="prefillNote"></small><canvas id="prefillSpark"></canvas></section>
+    <section><label>GPU load</label><strong id="gpu">—</strong><small id="hardware"></small><canvas id="gpuSpark"></canvas></section>
+    <section><label>Cache · token hit</label><strong id="cache">—</strong><small id="cached"></small><canvas id="cacheSpark"></canvas></section>
+  </div>
+  <section>
+    <div class="row"><h2>Throughput</h2><select class="push" id="window" aria-label="Request window"><option value="25">Last 25 requests</option><option value="50">Last 50 requests</option><option value="100" selected>Last 100 requests</option></select></div>
+    <div class="plots">
+      <div><h3 class="good">Decode <small id="decodeStats"></small></h3><canvas id="decodeChart"></canvas></div>
+      <div><h3>Prefill <small id="prefillStats"></small></h3><canvas id="prefillChart"></canvas></div>
+    </div>
+    <div class="muted" id="latency" title="Engine start to first generated token, including reasoning"></div>
+  </section>
+  <section class="row session"><h2>Session</h2><span id="requests"></span><span id="input"></span><span id="output"></span><span id="spec"></span></section>
+  <section>
+    <div class="row"><h2>Recent requests</h2><select class="push" id="filter" aria-label="Filter by finish reason"><option value="">All statuses</option></select></div>
+    <div class="scroll"><table><thead><tr><th>Time</th><th>Status</th><th>Fresh</th><th>Cached</th><th>Out</th><th>TTFT</th><th>Prefill t/s</th><th>Decode t/s</th><th>Cache</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <small id="empty">No requests yet</small>
+  </section>
+  <footer class="muted">Telemetry contains metadata only. Prompts and responses are not recorded here.</footer>
+</main>
