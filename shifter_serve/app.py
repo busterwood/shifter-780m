@@ -51,6 +51,14 @@ def main():
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
     ap.add_argument("--reasoning-budget", type=int, default=-1,
                     help="Limit generated reasoning tokens on Qwen4 chat requests (-1 is unlimited)")
+    ap.add_argument("--ram-checkpoints", action="store_true",
+                    help="Experimental Qwen4 text-only RAM checkpoints instead of GPU/disk snapshots")
+    ap.add_argument("--ram-checkpoint-budget-mib", type=int, default=1024,
+                    help="Combined RAM checkpoint buffer limit in MiB (default: 1024)")
+    ap.add_argument("--ram-checkpoint-reserve-mib", type=int, default=2048,
+                    help="Keep this much system memory available (default: 2048 MiB)")
+    ap.add_argument("--ram-checkpoint-min-tokens", type=int, default=512,
+                    help="Minimum prefix length for RAM checkpoints (default: 512)")
     ap.add_argument("--session-slots", type=int, default=0,
                     help="Conversations kept parked in GPU snapshots when another one takes over the engine, "
                          "so clients alternating between chats do not prefill them again (default 0: off)")
@@ -114,6 +122,12 @@ def main():
     ap.add_argument("--report-effective-usage", action="store_true",
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
     args = ap.parse_args()
+    if args.ram_checkpoints:
+        if args.session_slots or args.draft or args.compaction == "bg_mask":
+            ap.error("--ram-checkpoints conflicts with GPU sessions, draft models and bg_mask")
+        if (args.ram_checkpoint_budget_mib < 1 or args.ram_checkpoint_reserve_mib < 0
+                or args.ram_checkpoint_min_tokens < 1):
+            ap.error("RAM checkpoint budget and minimum must be positive; reserve must be nonnegative")
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
     generation.DEFAULT_SAMPLING.update(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)

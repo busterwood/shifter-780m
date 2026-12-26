@@ -282,6 +282,50 @@ Event order (skipped events omitted): `response.created` → `response.in_progre
 
 ---
 
+## Experimental RAM checkpoints
+
+For text-only Qwen4 on a GPU with limited allocation headroom, add these
+options to `serve.py` after rebuilding the worker:
+
+```text
+--mmproj none --ram-checkpoints --ram-checkpoint-budget-mib 1024
+--ram-checkpoint-reserve-mib 2048 --ram-checkpoint-min-tokens 512
+```
+
+Only `--ram-checkpoints` enables this mode. It replaces the regular foreground
+GPU snapshots and disk pins, including `--cache-dir` loading. The live GPU KV
+cache remains necessary. Do not combine with `--session-slots`, `--draft`,
+vision or `--compaction bg_mask`. Synchronous masking is supported.
+
+The worker holds one state-only point at the prompt boundary for edits and
+aborted decode, plus one full point when switching conversations or handling
+an ephemeral request. The latter includes the KV and QSA prefix and is consumed
+on restore. This is a single parked conversation, not an LRU: resuming A after
+B does not simultaneously park B. Only exact, strictly shorter token prefixes
+can resume generation. Replaying an identical prompt may require a cold prefill.
+Neither point survives worker replacement. No checkpoint is written to disk.
+
+The budget covers both worker byte buffers, excluding Python token lists and
+Vulkan staging. The existing Linux `MemAvailable` probe is used before saving.
+If the reserve cannot be verified or would be breached, a save may be skipped.
+An unavailable checkpoint falls back to prefill. On shared-memory GPUs, monitor
+total system memory as well as the GPU heap. The existing `--kv-budget` policy
+still applies to GPU KV positions. Host copies use only the separate MiB budget.
+Sparse workers release unused KV pages after shorter prompts; before restoring
+a parked prefix the server checks memory for slab growth and may discard the
+checkpoint to free RAM. Copying state adds latency; measure
+the cost of parking as well as resuming.
+
+Run `python -m unittest discover -s tests -p test_sessions.py` without a GPU.
+For a real worker, run `python bench/ram_checkpoints.py --model PATH --engram PATH`
+and repeat with `--ram`. Use the same model, chunk size and KV format. Run one
+worker at a time. The replay logs JSON lines with elapsed seconds, time to first
+token, cache labels and token IDs, and checks RAM resume against a cold greedy
+reference with identical feed boundaries. Use `--aligned` on the baseline
+to split its resume prefill at the same prefix boundary; feeding the entire
+prompt in one call can change greedy tokens. For long-context testing with Q8 KV,
+try `--capacity 65536 --length 54289 --budget-mib 1280` if memory permits.
+
 ## OpenCode configuration
 
 For **OpenCode** (v2.4+), put sampling parameters and `enable_thinking` / `reasoning_effort` under `"body"` (not `"settings"`, which `@ai-sdk/openai-compatible` drops from the HTTP payload) and set `"compatibility": {"reasoningField": "reasoning_content"}` so prior thinking blocks are sent back on follow-up turns and hit the live KV cache. Example `~/.config/opencode/opencode.json` covering all three served models:

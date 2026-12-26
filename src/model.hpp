@@ -66,6 +66,8 @@ public:
   // logits of the last step) in a GPU-side slot. When saveKv is true, also
   // saves kv_[0..pos) so the snapshot survives unrelated resets/overwrites.
   void snapshot(uint32_t slot, bool saveKv = false);
+  bool ram_point(bool restore, bool full, uint32_t expected, uint64_t budget, uint64_t available);
+  void drop_ram_points() { ram_[0] = {}; ram_[1] = {}; }
   bool save_snapshot(uint32_t slot, const std::filesystem::path &path);
   bool load_snapshot(uint32_t slot, const std::filesystem::path &path);
   void free_snapshot(uint32_t slot);
@@ -346,6 +348,12 @@ private:
     bool valid = false;
   };
   std::vector<Snapshot> snapshots_;
+  struct RamPoint {
+    std::vector<uint8_t> bytes;
+    uint32_t pos = 0;
+    int32_t ring[2] = {-1, -1};
+  };
+  RamPoint ram_[2];  // state-only, full
  public:
   std::vector<float> lastMixer_; // layer_once: attention/GDN output
  private:
