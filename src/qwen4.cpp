@@ -111,6 +111,7 @@ constexpr uint32_t AttnGroup = 32; // tokens per batched split-K attention dispa
 constexpr uint32_t QsaBatch = 128; // baseline score buffer capacity at max context
 constexpr uint32_t QsaMaxBatch = 512; // dynamic prefill sub-batch cap (up to 32 x 16-tok tiles)
 constexpr uint32_t QsaMaxUnion = 8192; // worst-case 16 * 512 union pools per 16-tok tile
+constexpr uint32_t QsaSubmitTokenBudget = 1024; // non-cooperative long-chunk within-layer QSA submit token budget
 constexpr uint32_t QsaTopPools = 512;
 constexpr uint32_t QsaDenseLimit = 2051; // 512 * 4 + 3
 constexpr uint64_t WuBytes = 12288ull * 2048;
@@ -1404,6 +1405,12 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
     const uint32_t scoreStride = std::max<uint32_t>(16u, (totalMaxPools + 3u) & ~3u);
     uint32_t maxBt = uint32_t(std::min<uint64_t>(QsaMaxBatch, qsaScoresBytes / (uint64_t(scoreStride) * 4u)));
     maxBt = std::max<uint32_t>(16u, maxBt & ~15u);
+    // Non-cooperative long-chunk guard: split a QSA layer's sparse sub-batches
+    // into multiple GPU submissions so no single submit approaches the amdgpu 2 s
+    // compute ring timeout. Semantics are unchanged (same dispatches/order).
+    // The capability gate matches the MTP tail-drain and src/vision.cpp:611.
+    const bool qsaSplit = !gpu_.info().cooperativeMatrix && batchMode && T > 2048 && !verifyMode;
+    uint32_t qsaSubmitTokens = 0;
     for (uint32_t t0 = denseT; t0 < T; t0 += maxBt) {
       const uint32_t bt = std::min(maxBt, T - t0);
       const uint32_t bPos0 = pos0 + t0;
@@ -1437,6 +1444,18 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
                    c.heads, c.kvHeads, bPos0, opt_.capacity, bt, QW, QsaMaxUnion};
       gpu_.dispatch(pipe_["q4_qsa_fa_h"], qf, numTiles, c.kvHeads);
       gpu_.barrier();
+      if (qsaSplit) {
+        qsaSubmitTokens += bt;
+        if (qsaSubmitTokens >= QsaSubmitTokenBudget && (t0 + bt) < T) {
+          stamp("attn.core");
+          gpu_.submit_wait();
+          collect_timing();
+          gpu_.begin();
+          stamps_.clear();
+          stamp("start");
+          qsaSubmitTokens = 0;
+        }
+      }
     }
   }
   stamp("attn.core");
@@ -2757,7 +2776,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
 
   timing_.clear();
   const uint64_t BA = batch_.address;
-  const uint32_t lps = std::max(1u, opt_.layersPerSubmit);
+  const uint32_t effLps = std::max(1u, opt_.layersPerSubmit);
   const uint64_t pleSlotBytes = uint64_t(opt_.chunk) * H * 4;
   const uint64_t pleSlotOff[2] = {ioEmbedOff_ + pleSlotBytes, ioEmbedOff_ + 2ull * pleSlotBytes};
 
@@ -2791,6 +2810,11 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     const uint32_t pos0 = pos_;
     const bool lastChunk = (c0 + Tn == nAll);
     const uint32_t slot = chunkIdx & 1u;
+    // Capability gate (matches the MTP tail-drain and src/vision.cpp:611):
+    // non-cooperative long chunks use one layer per submission; the local cap
+    // intentionally overrides opt_.layersPerSubmit for this chunk only.
+    const bool fixActive = !gpu_.info().cooperativeMatrix && Tn > 2048;
+    const uint32_t chunkLps = fixActive ? 1u : effLps;
 
     // 1. CPU embed runs concurrently with async NVMe PLE gather (parallelized for EXL3 ngram_codec!)
     float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
@@ -2853,7 +2877,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       // Restore batch res[0] (qwen4_mtp_kv with T=1 used scratch_["res"], not batch_["res"]!)
     }
 
-    // 3. Run all 40 layers in submissions of `lps` layers
+    // 3. Run all 40 layers in submissions of `chunkLps` layers
     uint32_t gdnIdx = 0, attnIdx = 0;
     bool normDone = false;
     for (uint32_t i = 0; i < c.layers; ++i) {
@@ -2870,7 +2894,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
         gpu_.copy(io_, pleSlotOff[slot], batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
         gpu_.barrier();
         pleUploaded = true;
-      } else if (i > 0 && (i % lps) == 0) {
+      } else if (i > 0 && (i % chunkLps) == 0) {
         gpu_.submit_wait();
         collect_timing();
         emit_prefill_progress(c0, Tn, nAll, i, c.layers);
