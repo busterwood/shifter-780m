@@ -18,9 +18,11 @@ types, so the SHI4 checkpoint path does not change.
 
 ## Supported tensor types
 
-`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
+`Q2_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
 `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `MXFP4` for the expert/head kernels, plus `F16`, `BF16`, `F32` for dense tensors.
 One GLSL decoder (`src/shaders/ggml_dec.glsl`, tables in `iq_tables.glsl`) serves all three kernels.
+
+Mixed-precision GGUFs such as [ISTA-DASLab GSQ-RCO Q3_K](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) use the type recorded on each tensor, not the filename. Their `Q2_0` experts (ggml type 42, 64 weights per 18-byte block) run directly on the GPU without requantization.
 
 They are checked bit-exact against ggml's reference dequantization:
 
