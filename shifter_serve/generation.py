@@ -943,7 +943,7 @@ class Model:
                 if ephemeral:
                     fed = len(prompt_ids)
                     gen = e.run_ephemeral(prompt_ids, limit, params,
-                                          allow_spec=not stops, progress_cb=live_progress, images=images)
+                                          progress_cb=live_progress, images=images)
                     t1 = None
                 else:
                     fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
@@ -953,7 +953,7 @@ class Model:
                     live["prefilled"] = fed
                     live["cached_tokens"] = max(0, len(prompt_ids) - fed)
                     t1 = time.time()
-                    gen = e.generate(limit, params, allow_spec=not stops,
+                    gen = e.generate(limit, params,
                                      reasoning_budget=force_token if budget is not None else None,
                                      budget_active=(lambda: budget["active"]) if budget is not None else None,
                                      budget_left=(lambda: budget["left"]) if budget is not None else None,
@@ -965,6 +965,7 @@ class Model:
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
             clean = False  # False => the consumer vanished mid-decode (client gone)
+            sent = 0  # Hold back any suffix that could start a multi-token stop.
             stop_word = False  # True => a full stop sequence ended the run
             try:
                 for item in gen:
@@ -1002,18 +1003,29 @@ class Model:
                     cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
                     if cut >= 0:
                         live["generated"] = full[:cut]
-                        yield full[len(text):cut], None
+                        if cut > sent:
+                            yield full[sent:cut], None
                         text = full[:cut]
                         finish = "stop"
                         stop_word = True
-                        clean = True
+                        # next_spec commits a whole round before yielding its first token.
+                        # Rewind if that round read ahead beyond the matched stop.
+                        clean = ephemeral or len(e.tokens) <= len(prompt_ids) + len(out)
                         break
                     if budget is not None and budget["active"] and (
                             close_text in full[max(0, len(text) - len(close_text) + 1):]):
                         budget["active"] = False
-                    live["generated"] = full
-                    yield delta, None
                     text = full
+                    end = len(text)
+                    for s in stops:
+                        for n in range(min(len(s) - 1, len(text)), 0, -1):
+                            if text.endswith(s[:n]):
+                                end = min(end, len(text) - n)
+                                break
+                    live["generated"] = text[:end]
+                    if end > sent:
+                        yield text[sent:end], None
+                        sent = end
                 else:
                     clean = True
             finally:
@@ -1026,6 +1038,8 @@ class Model:
                         e.rollback_to_prompt()
                     except Exception:
                         pass  # engine already failed; nothing sane to roll back to
+            if not stop_word and finish is not None and sent < len(text):
+                yield text[sent:], None
             if t1 is None:
                 t1 = time.time()
             decode_s = max(1e-6, time.time() - t1)
