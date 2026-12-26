@@ -1,6 +1,7 @@
 // Qwen4-35B-A3B (Hyper-Connections + GDN sigmoid + QSA Lightning Indexer +
 // SSD-backed PLE n-gram embeddings + built-in QSA/HC MTP) on Vulkan.
 #include "model.hpp"
+#include "gdn_split.hpp"
 #include "ggml_ref.hpp"
 
 #include <algorithm>
@@ -175,6 +176,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   if (c.hidden != 2048 || c.hcCount != 4 || c.hcLowrank != 256 || c.headDim != 256 ||
       c.linKeyDim != 128 || c.linValueDim != 128 || c.experts != 256 || c.topK + 1 > A8Slots)
     throw sq::Error("Qwen4 model geometry differs from kernels' assumptions");
+
+  gdnSpl_ = qwen4_gdn_split(std::getenv("ENGINE_GDN_SPL"));
 
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
@@ -361,7 +364,6 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
   pipe_["gdn_rec_q4"] = mk("gdn_rec", sizeof(RecPush), {1u});
   pipe_["gdn_rec_s_q4"] = mk("gdn_rec_s", sizeof(RecSPush), {1u});
-  gdnSpl_ = std::getenv("ENGINE_GDN_SPL") ? uint32_t(std::atoi(std::getenv("ENGINE_GDN_SPL"))) : 4u;
   pipe_["gdn_rec_s4_q4"] = mk("gdn_rec_s4", sizeof(RecSPush), {1u, gdnSpl_, 512u / gdnSpl_});
   pipe_["gdn_norm_gate_q4"] = mk("gdn_norm_gate", sizeof(RecSPush), {1u});
   if (hasCoop)

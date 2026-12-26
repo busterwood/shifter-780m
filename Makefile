@@ -51,6 +51,14 @@ $(BUILD)/sampler_test: tests/sampler_test.cpp $(BUILD)/sampler.o
 test-sampler: $(BUILD)/sampler_test
 	$(BUILD)/sampler_test
 
+$(BUILD)/gdn_split_test: tests/gdn_split_test.cpp $(SRC)/gdn_split.hpp $(SRC)/checkpoint.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+.PHONY: test-gdn-split
+test-gdn-split: $(BUILD)/gdn_split_test
+	$(BUILD)/gdn_split_test
+
 $(BUILD)/engine: $(OBJS) $(ENGINE_DEPS)
 	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(ENGINE_LIBS)
 

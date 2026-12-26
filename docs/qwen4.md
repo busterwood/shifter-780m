@@ -106,6 +106,22 @@ Qwen4 multimodal image input runs natively on Vulkan alongside text without re-q
 
 ---
 
+## Comparing Qwen4 kernels
+
+Batched INT8 projections already issue up to four independent weight loads per
+lane. The hyper-connection (HC) down projection during verification and GDN recurrence
+also use split kernels by default. These paths apply to native EXL3 as well
+as GGUF models when using the corresponding projections.
+
+- `ENGINE_GDN_SPL` sets workgroups per GDN head for decode, verification and
+  state replay. The default is `4`. Valid values are `1`, `2`, `4`, `8` and
+  `16`, the divisors of the 16 Wave32 subgroups covering each head.
+  A value of `1` still uses a separate normalization and gating dispatch
+  when producing output.
+- To compare against the original kernels, set `ENGINE_NO_GDN_SPLIT=1` or
+  `ENGINE_NO_HC_SPLIT=1` separately. Unset the variable to restore its
+  default. Both switches test for presence, so even `0` disables the split.
+
 ## Direct CLI and tools
 
 ```sh
