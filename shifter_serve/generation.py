@@ -66,6 +66,22 @@ DEFAULT_SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
 DEFAULT_MAX_TOKENS = 0
 
 
+def _chat_template(model, gguf, override=""):
+    if override:
+        with open(override, encoding="utf-8") as f:
+            return f.read()
+    if gguf is not None:
+        if "resources.text.chat_template.jinja" in gguf.table:
+            return bytes(gguf.raw("resources.text.chat_template.jinja")).decode()
+        return gguf.meta["tokenizer.chat_template"]
+    path = os.path.join(model, "chat_template.jinja")
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    with open(os.path.join(model, "tokenizer_config.json"), encoding="utf-8") as f:
+        return json.load(f)["chat_template"]
+
+
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
     # Per-run task identifier published as /slots id_task (llama.cpp's task id
@@ -87,13 +103,6 @@ class Model:
             if not os.path.isfile(tok_path):
                 raise RuntimeError(f"tokenizer.json not found in {args.model}")
             self.tok = Tokenizer.from_file(tok_path)
-            jinja_path = os.path.join(args.model, "chat_template.jinja")
-            if os.path.isfile(jinja_path):
-                with open(jinja_path, "r", encoding="utf-8") as f:
-                    tmpl_src = f.read()
-            else:
-                with open(os.path.join(args.model, "tokenizer_config.json"), "r", encoding="utf-8") as f:
-                    tmpl_src = json.load(f)["chat_template"]
             default_name = os.path.basename(os.path.abspath(args.model))
         else:
             g = sqref.Gguf(args.model)
@@ -102,11 +111,8 @@ class Model:
             self.is_qwen4 = (arch == "qwen4exp")
             self.eos = INKLING_EOS if self.is_inkling else QWEN_EOS
             self.tok = _load_tokenizer(g, args.model)
-            if "resources.text.chat_template.jinja" in g.table:
-                tmpl_src = bytes(g.raw("resources.text.chat_template.jinja")).decode()
-            else:
-                tmpl_src = g.meta["tokenizer.chat_template"]
             default_name = "inkling-2-mini" if self.is_inkling else ("qwen4-35b-a3b-shi4" if self.is_qwen4 else "qwen3.6-35b-a3b-sq4")
+        tmpl_src = _chat_template(args.model, g, getattr(args, "chat_template", ""))
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
         def raise_exception(msg):
