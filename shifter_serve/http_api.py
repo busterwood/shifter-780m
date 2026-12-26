@@ -17,6 +17,7 @@ from shifter_serve.engine import (
     WorkerFailure,
 )
 from shifter_serve.generation import Model, THINK_CLOSE_TAG
+from shifter_serve.metrics import Metrics
 from shifter_serve.output import InklingParser, parse_tool_calls
 from shifter_serve import responses as responses_api
 
@@ -113,6 +114,7 @@ def api_path(path):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     model: Model = None
+    metrics = Metrics()
     _stream_started = False
     _stream_done = False
     _stream_open = False   # a chunked response is in progress
@@ -159,7 +161,14 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("chat: error after the response was already sent\n")
 
     def do_GET(self):
-        if api_path(self.path) == "/v1/models":
+        if api_path(self.path) == "/metrics":
+            payload = self.metrics.exposition()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        elif api_path(self.path) == "/v1/models":
             # max_model_len (as vLLM gives it): the longest conversation the
             # server takes, its --capacity, so a client can size its own limit.
             self.send_json(200, {"object": "list", "data": [
@@ -197,6 +206,8 @@ class Handler(BaseHTTPRequestHandler):
         self._stream_done = False
         self._stream_open = False
         self._responded = False
+        self.metrics.begin()
+        failure = "errors"
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -211,6 +222,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.slots_post(body, path)
             else:
                 self.send_json(404, {"error": {"message": "not found"}})
+                return
+            failure = None
         except Preempted:
             # Answer the superseded request (an SSE error event if its stream is
             # open) so its client does not wait on a keep-alive connection.
@@ -219,13 +232,16 @@ class Handler(BaseHTTPRequestHandler):
         except ClientGone:
             # Client switched sessions/reloaded mid-stream; generation stops and the
             # engine is rolled back to the prompt state, so nothing to report.
+            failure = "disconnects"
             sys.stderr.write("chat: client disconnected mid-stream\n")
         except (BrokenPipeError, ConnectionError):
-            pass  # client hung up; the connection is gone, nothing left to report
+            failure = "disconnects"
         except (ValueError, KeyError, TypeError) as e:
             self._send_error(400, str(e), "invalid_request_error")
         except Exception as e:  # engine failure or any other server fault
             self._send_error(500, str(e), "server_error")
+        finally:
+            self.metrics.end(failure)
 
     def slots_post(self, body, path):
         """POST /slots/:id_slot?action=save|restore|erase — llama.cpp-compatible
@@ -389,7 +405,14 @@ class Handler(BaseHTTPRequestHandler):
         if drafted > 0:
             t["draft_n"] = drafted
             t["draft_n_accepted"] = stats.get("spec_accepted", 0)
+            if stats.get("draft_rounds"):
+                t["draft_rounds"] = stats["draft_rounds"]
         return t
+
+    def _record_timings(self, stats):
+        timings = self._build_timings(stats)
+        self.metrics.record(timings)
+        return timings
 
     def chat(self, body):
         m = self.model
@@ -590,7 +613,7 @@ class Handler(BaseHTTPRequestHandler):
                                 on_progress=on_progress)
         reasoning, content, calls = result["reasoning"], result["content"], result["calls"]
         finish, usage = result["finish"], result["usage"]
-        timings = self._build_timings(result["stats"])
+        timings = self._record_timings(result["stats"])
 
         if stream:
             if calls:
@@ -653,6 +676,7 @@ class Handler(BaseHTTPRequestHandler):
             on_delta = None
 
         result = self._chat_run(ctx, serial, on_delta=on_delta)
+        self._record_timings(result["stats"])
         reasoning, content, calls = result["reasoning"], result["content"], result["calls"]
         finish, usage = result["finish"], result["usage"]
 
@@ -686,4 +710,4 @@ class Handler(BaseHTTPRequestHandler):
                              "created": int(time.time()), "model": m.name,
                              "choices": [{"index": 0, "text": text, "finish_reason": finish}],
                              "usage": {"prompt_tokens": len(ids), "completion_tokens": stats["completion_tokens"]},
-                             "timings": self._build_timings(stats)})
+                             "timings": self._record_timings(stats)})

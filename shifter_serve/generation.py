@@ -1060,6 +1060,7 @@ class Model:
                      "decode_s": decode_s,
                      "tok_s": len(out) / decode_s if len(out) else 0.0,
                      "spec_str": spec_str,
+                     "draft_rounds": getattr(e, "last_draft_rounds", 0),
                      "spec_rounds": rounds, "spec_accepted": acc, "spec_drafted": dr,
                      "compaction": comp_meta,
                      # GET /slots task fields (llama.cpp's task/task_prev shape).
