@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 
 import serve  # noqa: E402
 
-HELP_FLAGS = ("--model", "--engine", "--cache-dir")
+HELP_FLAGS = ("--model", "--engine", "--cache-dir", "--device")
 
 # Run in a fresh interpreter so the import happens after the probes are armed.
 IMPORT_PROBE = r'''
@@ -160,6 +160,11 @@ class TestServeDefaults(unittest.TestCase):
         self.assertEqual(os.path.realpath(args.engine), os.path.realpath(expected_engine))
         expected_cache = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
         self.assertEqual(os.path.normpath(args.cache_dir), os.path.normpath(expected_cache))
+        self.assertEqual(args.device, "")
+
+    def test_device_is_parsed(self):
+        captured = self.run_main(("--device", "1"))
+        self.assertEqual(captured["args"].device, "1")
 
     def test_defaults_from_repo_root(self):
         self.assert_defaults(self.run_main())

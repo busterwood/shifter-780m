@@ -51,6 +51,8 @@ export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json   # RADV: 
   --session-slots 2 --session-max-tokens 65536 --kv-budget 131072
 ```
 
+For Q4 KV cache instead of Q8, use `ENGINE_KV_Q4=1` and leave `ENGINE_KV_Q8` unset. If both are set, Q8 takes precedence with a warning; see [`qwen4.md`](qwen4.md) for the row layouts and memory figures.
+
 On a 24 GB machine `--kv-budget` keeps the live conversation plus parked conversations and pinned prefixes within
 what fits next to the weights (see `SERVING.md`).
 

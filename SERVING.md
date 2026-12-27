@@ -21,6 +21,7 @@ Key `serve.py` flags:
 - `--model PATH`, `--engram PATH`, `--mmproj PATH|none`, `--draft PATH`
 - `--host 127.0.0.1`, `--port 8000`, `--name MODEL_ID`
 - `--capacity 204800` (sparse virtual KV context limit reported as `max_model_len` in `/v1/models`)
+- `--device INDEX|NAME` (select a Vulkan device by zero-based index or case-insensitive name substring; default: automatic integrated/discrete GPU selection)
 - `--image-max-tokens 4096` (max visual tokens per image before `smart_resize` downscaling)
 - `--cache-dir ~/.cache/shifter-780m` (set empty `""` to disable disk prefix cache persistence)
 - `--spec-k N`, `--mtp-vocab V` (`--spec-k 0` disables speculative decoding)
@@ -40,6 +41,7 @@ Key `serve.py` flags:
 - `--preempt` (a newer chat request stops the one in flight instead of queueing behind it; for a single interactive user whose client does not close abandoned streams)
 - `--preempt-chunk N` (tokens per feed call while `--preempt` is on, default 4096. Trade-off: cancel wait ≈ N ÷ prefill speed (4096 ≈ 7 s at ~650 tok/s), while each extra feed call costs ~5–10% prefill throughput on iGPUs; prefer a larger N like 8192 when long prefills are much more common than cancels)
 - `--session-slots N`, `--session-max-tokens N` (park up to N conversations on the GPU so clients alternating between chats do not prefill them again)
+- `--slots` / `--no-slots` (serve the llama.cpp-compatible `GET /slots` monitoring endpoint; default on), `--slot-save-path DIR` (directory for `POST /slots` save/restore state files; empty by default, which disables the slot actions)
 - `--kv-budget N` (context positions whose KV may be held at once: the live conversation plus parked conversations and pinned prefixes; parked ones are dropped oldest first to stay within it; default `0` = `--capacity`). The KV lives in pinned GTT memory, so running out of RAM kills the engine instead of swapping: before the KV grows the server also checks `MemAvailable` and drops parked conversations, then pinned prefixes, and after a shorter conversation it gives unused KV pages back (`trim_kv`). Useful on 24 GB machines.
 - `--temperature`, `--top-p`, `--top-k` (defaults for requests that omit them: `0.6`, `0.95`, `20`), `--max-tokens N` (reply limit for requests without `max_tokens`, like llama-server `-n`; default `0` = to the end of the context)
 - `--mtp-file PATH` (standalone MTP safetensors that replaces the checkpoint's MTP module)
@@ -188,6 +190,33 @@ Client notes:
 
 ---
 
+## Timings and metrics
+
+Read `timings` from the chat or text completion object, or from the final chat
+SSE chunk. Prompt speed counts the newly evaluated tokens (`prompt_n`). Cached
+tokens are reported separately in `cache_n`. Decode speed counts
+`max(predicted_n - 1, 0)` steps because the first token uses prefill logits.
+
+When the worker proposes tokens, `draft_n` counts proposals, `draft_n_accepted`
+counts accepted proposals and `draft_rounds` counts calls that proposed at least
+one token. A rejected proposal still counts. A target-only fallback adds no round.
+
+`GET /metrics` returns Prometheus text format 0.0.4. Metrics are shared by all
+clients of this server process and reset when it restarts. They contain no
+prompts, generated text or per-request labels.
+
+- `shifter_requests_total` and `shifter_in_flight` count POSTs received and currently
+  active, including time queued. Errors (including preemptions) and detected
+  disconnects are tracked in `shifter_errors_total` and `shifter_disconnects_total`.
+- Completed generations on chat, text and Responses endpoints add to
+  `shifter_<field>_total` for `cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`,
+  `predicted_ms` and the three draft fields. This work counts even if the final
+  write fails. The Responses API keeps its existing response format.
+- `shifter_prompt_per_second` and `shifter_predicted_per_second` show the latest
+  generation's rates. For accepted tokens per round, divide the increase in
+  `shifter_draft_n_accepted_total` by the increase in `shifter_draft_rounds_total`
+  over the same interval. Skip intervals with zero rounds or a process restart.
+
 ## Responses API (OpenAI `/v1/responses`)
 
 `POST /v1/responses` (and the un-prefixed `POST /responses`) speaks the OpenAI **Responses API**. `serve.py` converts the request into the same chat-completions body handled by `/v1/chat/completions`, runs the shared generation pipeline, and formats the result as a Responses object or its SSE event stream.
@@ -282,6 +311,35 @@ Event order (skipped events omitted): `response.created` → `response.in_progre
 
 ---
 
+## llama.cpp-compatible slot status and actions (`GET /slots`, `POST /slots/:id_slot`)
+
+`GET /slots` answers in llama.cpp's slot format, so llama.cpp-aware clients and load gates can poll shifter-780m like a llama-server. shifter runs a single sequence at a time, so the array always holds exactly one slot (id `0`); `--no-slots` turns the endpoint off (it then answers `501 not_supported_error`, like llama.cpp):
+
+```json
+[{"id": 0, "n_ctx": 204800, "speculative": true, "is_processing": false}]
+```
+
+- `is_processing` is live: it is true while any generation is in flight — the foreground-request counter that `/v1/chat/completions` and `/v1/responses` bracket around generation, or the live counters published by every generation path (raw `/v1/completions` and ephemeral runs included). `?fail_on_no_slot` closes the gate on the same condition.
+- The slot's token fields — `n_prompt_tokens`, `n_prompt_tokens_processed`, `n_prompt_tokens_cache`, `next_token[0].n_decoded` — are live while a request is in flight (every generation path, including raw `/v1/completions` and ephemeral runs), and describe the most recently *completed* request when idle. `n_prompt_tokens_cache` may be absent in the first moments of a prefill, before the engine reports the cache state.
+- The slot's task fields — `id_task`, `params`, `prompt`, `generated`, and the `next_token` extras `has_next_token`, `has_new_line`, `n_remain` — follow llama.cpp's `task`/`task_prev` shape: live while a request is in flight, describing the most recently completed request when idle. `id_task` is a per-run counter; `params` is the request's sampling parameters; `prompt` is the rendered prompt text and `generated` the generated answer, so **`/slots` exposes conversation content and must be treated as sensitive** (llama.cpp's detokenized prompt does the same). `has_next_token` is false when the run ended on the token limit or a full stop sequence; `n_remain` is `-1` when the request has no token limit.
+- The slot payload carries only llama.cpp fields: no `timings` extension (llama.cpp reports throughput via `/metrics`; shifter's response-level `timings` still rides along in response bodies).
+- `GET /slots?fail_on_no_slot=1` answers `503` while the slot is busy, so it can be used as a load gate.
+
+### Slot actions (`POST /slots/0?action=save|restore|erase`)
+
+With `--slot-save-path DIR` set, `POST /slots/0?action=...` mirrors llama.cpp's slot actions on the single slot: `save` and `restore` take a `{"filename": "..."}` body (validated with llama.cpp's `fs_validate_filename` rules: one filename component, no path separators), `erase` takes no body. Results match llama.cpp's shapes: `{id_slot, filename, n_saved, n_written, timings: {save_ms}}`, `{id_slot, filename, n_restored, n_read, timings: {restore_ms}}`, `{id_slot, n_erased}`. Errors use llama.cpp's `format_error_response` shape (`501` without `--slot-save-path`, `400` for invalid slot ID / action / filename, `400 "Unable to restore slot: ..."` for a bad save file).
+
+Deliberate deviations from llama.cpp, all documented here:
+
+- **A busy slot answers `503 unavailable_error`** instead of llama.cpp deferring the task until the slot is free (shifter has no task queue).
+- **The save file is shifter-internal**: the worker's KV snapshot (`<filename>`) plus a token-list sidecar (`<filename>.json`, validated by model fingerprint and KV layout). Saves and restores interoperate only between shifter servers of the same model — not with llama.cpp's state format.
+- **Saving an empty slot fails** (`500 "Unable to save slot: the slot holds no conversation"`): the worker refuses empty snapshots; llama.cpp would save an empty state.
+- **Only the end-of-conversation state is saved**: the KV+state at the last token plus the token list. The state-only split checkpoints are not preserved, so a restored conversation reuses its live prefix and rebuilds checkpoints on the next request.
+- **Restore replaces the live conversation** (and any paused background candidate is brought back first, then replaced); llama.cpp's restore likewise overwrites the slot.
+- **Vision models cannot save**: the worker refuses snapshots of multimodal-rope state (`500 "Unable to save slot: vision slot state cannot be saved"`). Supporting this would require engine changes.
+
+---
+
 ## Experimental RAM checkpoints
 
 For text-only Qwen4 on a GPU with limited allocation headroom, add these
@@ -295,7 +353,7 @@ options to `serve.py` after rebuilding the worker:
 Only `--ram-checkpoints` enables this mode. It replaces the regular foreground
 GPU snapshots and disk pins, including `--cache-dir` loading. The live GPU KV
 cache remains necessary. Do not combine with `--session-slots`, `--draft`,
-vision or `--compaction bg_mask`. Synchronous masking is supported.
+vision, `--slot-save-path` or `--compaction bg_mask`. Synchronous masking is supported.
 
 The worker holds one state-only point at the prompt boundary for edits and
 aborted decode, plus one full point when switching conversations or handling
@@ -305,8 +363,9 @@ B does not simultaneously park B. Only exact, strictly shorter token prefixes
 can resume generation. Replaying an identical prompt may require a cold prefill.
 Neither point survives worker replacement. No checkpoint is written to disk.
 
-The budget covers both worker byte buffers, excluding Python token lists and
-Vulkan staging. The existing Linux `MemAvailable` probe is used before saving.
+The budget covers both worker byte buffers, excluding Python token lists,
+optional prompt-lookup histories and Vulkan staging. The existing Linux
+`MemAvailable` probe is used before saving.
 If the reserve cannot be verified or would be breached, a save may be skipped.
 An unavailable checkpoint falls back to prefill. On shared-memory GPUs, monitor
 total system memory as well as the GPU heap. The existing `--kv-budget` policy
@@ -501,12 +560,14 @@ build/engine --model models/inkling2/Inkling-2-Mini-SHI4.gguf --draft models/ink
 build/engine --model models/Qwen3.6-35B-A3B-SQ4.gguf --ids 760,6511,314,9338,369 --gen 32
 ```
 
-- Flags: `[--engram PATH] [--mmproj PATH] [--draft PATH] [--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
+- Flags: `[--engram PATH] [--mmproj PATH] [--draft PATH] [--device INDEX|NAME] [--prefill] [--gen N] [--spec-k K] [--mtp-vocab V] [--capacity N] [--chunk 4096] [--layers-per-submit 2] [--timing]`.
+- Vulkan device selection: with multiple devices, use `build/engine --device 1 ...` for the second enumerated device, or `build/engine --device Radeon ...` for a unique case-insensitive name match. `serve.py --device INDEX|NAME ...` forwards the same value to its engine worker, including worker restarts. An unknown or ambiguous name fails at startup and lists the available `index:name` pairs; omit the flag to keep the automatic device choice.
 - Verification gates: `--check-decode`, `--check-mtp`, `--check-verify`, `--probe-vision`, `--trace`, `--layers`, `--probe`.
 - Queue priority: By default `build/engine` runs on a dedicated **async-compute** Vulkan queue at **`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`** (off the compositor's GFX ring, so the desktop stays responsive during prefill and decode; override with `ENGINE_GPU_QUEUE=gfx` or `ENGINE_GPU_PRIORITY=medium`). Prefill defaults to `--chunk 4096` (clamped to `--capacity`) and `--layers-per-submit 2`.
 - Vision encode: every image prints `vision: encoding WxH (P patches, U tokens, layers/submit=...)` before the ViT work and `vision: encoded in N ms` after it, so a crash inside image encode is obvious in the log. The ViT is submitted one layer at a time by default, which keeps each submission far below the amdgpu ring watchdog. `ENGINE_VIT_LAYERS_PER_SUBMIT=N` submits it in N-layer chunks instead, and `ENGINE_VIT_LAYERS_PER_SUBMIT=0` submits the whole encoder at once; unset, empty or garbage keeps one layer per submission.
 - Opt-in Qwen4 memory & speed environment variables:
   - `ENGINE_KV_Q8=1`: Enable Q8 KV cache (`-47%` KV memory, `272 B` vs `512 B` per head/position).
+  - `ENGINE_KV_Q4=1`: Enable Q4 KV cache for Qwen4 (`-72%` KV memory, `144 B` vs `512 B` per head/position; 128 packed int4 bytes + 8 FP16 block scales). If both Q4 and Q8 are enabled, Q8 takes precedence and a warning is printed.
   - `ENGINE_DENSE_SQ=4` (or `5`): Quantize Qwen4 dense projections and shared experts for decode (`+15–30%` 1-tok decode, frees `~3 GB` on EXL3).
   - `ENGINE_MTP_VOCAB_FILE=<path>`: Override the MTP draft shortlist order with a custom token-ID file (e.g. `vocab/qwen4_mtp_it.txt`, see `docs/mtp-vocab.md`).
   - `ENGINE_NO_WMMA=1`: Force the non-WMMA RDNA2 Wave32 fallback path on RDNA3 GPUs (automatically selected on GPUs without `VK_KHR_cooperative_matrix`, such as Radeon 680M / `gfx1033`).

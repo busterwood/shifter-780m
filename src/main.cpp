@@ -48,6 +48,7 @@ int main(int argc, char **argv) try {
       return argv[++i];
     };
     if (a == "--model") model = next();
+    else if (a == "--device") o.device = next();
     else if (a == "--spv") spv = next();
     else if (a == "--ids") ids = parse_ids(next());
     else if (a == "--gen") gen = std::stoi(next());
@@ -170,7 +171,7 @@ int main(int argc, char **argv) try {
   if (!probeVisIn.empty()) {
     if (o.mmproj.empty()) throw std::runtime_error("--probe-vision requires --mmproj");
     if (spv.empty()) spv = (std::filesystem::path(argv[0]).parent_path() / "spv").string();
-    vk::Gpu gpu(o.verbose);
+    vk::Gpu gpu(o.verbose, o.device);
     eng::VisionModel vm(gpu, o.mmproj, spv, o.verbose);
     std::ifstream in(probeVisIn, std::ios::binary | std::ios::ate);
     if (!in) throw std::runtime_error("cannot open " + probeVisIn);

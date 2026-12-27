@@ -32,9 +32,21 @@ static std::map<std::string, T> read_gguf(const std::string &first) {
       std::string f = first; f.replace(pos + 1, 5, b); files.push_back(f);
     }
   }
-  for (auto &fn : files) {
-    int fd = open(fn.c_str(), O_RDONLY); struct stat sb; fstat(fd, &sb);
-    const uint8_t *base = (const uint8_t *)mmap(nullptr, sb.st_size, PROT_READ, MAP_SHARED, fd, 0);
+  for (size_t fi = 0; fi < files.size(); ++fi) {
+    const std::string &fn = files[fi];
+    // The first file must open; a missing sibling shard only means its tensors are not tested.
+    int fd = open(fn.c_str(), O_RDONLY);
+    struct stat sb{};
+    const void *map = MAP_FAILED;
+    if (fd >= 0 && fstat(fd, &sb) == 0 && sb.st_size >= 24)
+      map = mmap(nullptr, size_t(sb.st_size), PROT_READ, MAP_SHARED, fd, 0);
+    if (fd >= 0) close(fd);
+    if (map == MAP_FAILED || std::memcmp(map, "GGUF", 4) != 0) {
+      if (fi == 0) { std::fprintf(stderr, "%s: cannot open or not a GGUF file\n", fn.c_str()); std::exit(2); }
+      std::fprintf(stderr, "warning: %s not found or not a GGUF file, its tensors are skipped\n", fn.c_str());
+      continue;
+    }
+    const uint8_t *base = (const uint8_t *)map;
     size_t off = 8;
     auto u32 = [&] { uint32_t v; std::memcpy(&v, base + off, 4); off += 4; return v; };
     auto u64 = [&] { uint64_t v; std::memcpy(&v, base + off, 8); off += 8; return v; };

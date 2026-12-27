@@ -27,7 +27,7 @@ ifeq ($(WITH_HSA),1)
   ENGINE_LIBS += $(HSA_LINK)
 endif
 
-all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn $(BUILD)/bench_kvq8 $(BUILD)/bench_router $(BUILD)/bench_bf16b $(BUILD)/bench_exl3moe $(BUILD)/bench_fa $(BUILD)/bench_gemm_vk $(BUILD)/bench_moe_vk
+all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn $(BUILD)/bench_kvq8 $(BUILD)/bench_kvq4 $(BUILD)/bench_router $(BUILD)/bench_bf16b $(BUILD)/bench_exl3moe $(BUILD)/bench_fa $(BUILD)/bench_gemm_vk $(BUILD)/bench_moe_vk
 
 $(BUILD)/%.o: $(SRC)/%.cpp $(wildcard $(SRC)/*.hpp)
 	@mkdir -p $(BUILD)
@@ -39,10 +39,41 @@ $(BUILD)/tool_grammar_test: tests/tool_grammar_test.cpp $(BUILD)/tool_grammar.o 
 test-grammar: $(BUILD)/tool_grammar_test
 	$(BUILD)/tool_grammar_test
 
+$(BUILD)/vk_device_test: tests/vk_device_test.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+
+test-device: $(BUILD)/vk_device_test
+	$(BUILD)/vk_device_test
+
+$(BUILD)/sampler_test: tests/sampler_test.cpp $(BUILD)/sampler.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/sampler.o -o $@
+
+test-sampler: $(BUILD)/sampler_test
+	$(BUILD)/sampler_test
+
+$(BUILD)/gdn_split_test: tests/gdn_split_test.cpp $(SRC)/gdn_split.hpp $(SRC)/checkpoint.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+.PHONY: test-gdn-split
+test-gdn-split: $(BUILD)/gdn_split_test
+	$(BUILD)/gdn_split_test
+
 $(BUILD)/engine: $(OBJS) $(ENGINE_DEPS)
 	$(CXX) $(CXXFLAGS) $(OBJS) -o $@ $(ENGINE_LIBS)
 
+$(BUILD)/kv_layout_test: tests/kv_layout_test.cpp $(SRC)/kv_layout.hpp $(SRC)/checkpoint.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+.PHONY: test-kv-layout
+test-kv-layout: $(BUILD)/kv_layout_test
+	$(BUILD)/kv_layout_test
+
 $(BUILD)/bench_kvq8: bench/bench_kvq8.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+
+$(BUILD)/bench_kvq4: bench/bench_kvq4.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/bench_attn: bench/bench_attn.cpp $(BUILD)/vk.o
@@ -80,7 +111,7 @@ $(BUILD)/spv/.stamp: $(SHADERS)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean hip test-grammar
+.PHONY: all clean hip test-grammar test-device test-sampler
 
 $(BUILD)/hip/%.hsaco: hip/%.hip hip/hipmini.h
 	@mkdir -p $(BUILD)/hip
@@ -116,3 +147,17 @@ $(BUILD)/bench_moe: hip/bench_moe.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/a4.hsaco $(
 	$(CXX) $(CXXFLAGS) hip/bench_moe.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
 hip: $(BUILD)/bench_gemm $(BUILD)/test_fit $(BUILD)/make_shi4 $(BUILD)/test_a4 $(BUILD)/bench_moe
+
+.PHONY: test-fa-slice test-fa-slice-gpu
+$(BUILD)/fa_slice_test: tests/qwen36_fa_slice.cpp $(SRC)/fa_slice.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(SRC) $< -o $@
+
+test-fa-slice: $(BUILD)/fa_slice_test
+	$<
+
+$(BUILD)/fa_slice_gpu: tests/qwen36_fa_slice.cpp $(SRC)/fa_slice.hpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -DTEST_FA_GPU -I$(SRC) $(ENGINE_FLAGS) $< $(BUILD)/vk.o -lvulkan -o $@
+
+test-fa-slice-gpu: $(BUILD)/fa_slice_gpu $(BUILD)/spv/.stamp
+	$< $(BUILD)/spv
