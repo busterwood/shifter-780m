@@ -111,6 +111,10 @@ public:
   // Covers FA split-K (fa_splits is bounded by this), dense verify, and
   // QSA verify chunks = T*(qsaTop/32)+1 (max 8*8*129=1032 <= 1280).
   static constexpr uint32_t PartMaxTokens = 1280;
+  // QSA rawK is transient: only the last 4-token pools are needed for
+  // qwen4_qsa_pool. Keep a small per-layer ring (size covers MaxVerify + the
+  // up to 3 prior rows) instead of QSA rawK over the full capacity.
+  static constexpr uint32_t QsaRawRingRows = 16;
   uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
@@ -314,7 +318,7 @@ private:
   uint64_t pleRingOff_ = 0;
   int32_t pleTokenRing_[2] = {-1, -1};
   int32_t mtpPleRing_[2] = {-1, -1};
-  vk::Buffer qsaRawK_, qsaPooledK_, specPleNorm_, ropePosBuf_;
+  vk::Buffer qsaRawRing_, qsaRawTmp_, qsaPooledK_, specPleNorm_, ropePosBuf_;
   bool mropeActive_ = false;
   int32_t ropeDelta_ = 0;
   std::vector<std::array<uint32_t, 4>> ropeCoords_;
@@ -349,7 +353,7 @@ private:
     vk::Buffer state;
     std::vector<vk::Buffer> kv;
     vk::Buffer dsparkKv;
-    vk::Buffer qsaRawK;
+    vk::Buffer qsaRawRing;
     vk::Buffer qsaPooledK;
     uint32_t pos = 0;
     bool hasKv = false;

@@ -89,8 +89,8 @@ struct HcCombinePush {
 struct PleGatePush { uint64_t key, res, val, normK, normQ, normC, gated, normOut; uint32_t H, hc; float eps; };
 struct PleConvPush { uint64_t norm, gated, res, w, ring, ringOut; uint32_t C, T; };
 struct Q4MtpPrepPush { uint64_t emb, hid, enorm, hnorm, out; uint32_t H, hc; float eps; };
-struct QsaPrepPush { uint64_t qk, qNorm, iqr, rawK; uint32_t pos0, rot, qkStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
-struct QsaPoolPush { uint64_t rawK, kNorm, pooledK; uint32_t firstPool, rot; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
+struct QsaPrepPush { uint64_t qk, qNorm, iqr, rawK; uint32_t pos0, rot, qkStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; uint32_t rawRing = 0, pad = 0; };
+struct QsaPoolPush { uint64_t rawK, kNorm, pooledK; uint32_t firstPool, rot; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; uint64_t rawTmp = 0; uint32_t tmpPos0 = 0, pad = 0; };
 struct QsaScorePush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride; };
 struct QsaScoreWmmaPush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride, bt, maxRealPools; };
 struct QsaTopkPush { uint64_t scores, selPools; uint32_t pos0, scoreStride, topK; };
@@ -555,29 +555,27 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // Attention KV cache (sparse virtual paged when supported)
   const uint64_t kvTotalBytes = allocate_kv_banks(qsaLayers_);
 
-  // QSA Indexer rawK ([qsaLayers, capacity, 128] FP16) & pooledK ([qsaLayers, capacity/4, 128] FP16)
-  uint64_t rawSliceStride = uint64_t(opt_.capacity) * 256u;
+  // QSA Indexer: transient rawK in a tiny per-layer ring (16 rows/layer) plus
+  // a current-call temp buffer, and pooledK ([qsaLayers, capacity/4, 128] FP16).
+  // rawK is only consumed by qwen4_qsa_pool, never by attention or indexer score.
+  const uint32_t qsaRawTmpRows = std::max<uint32_t>(opt_.chunk, MaxVerify);
+  qsaRawRing_ = gpu_.alloc(uint64_t(qsaLayers_) * QsaRawRingRows * 256u, "qsa raw ring");
+  qsaRawTmp_ = gpu_.alloc(uint64_t(qsaRawTmpRows) * 256u, "qsa raw tmp");
+  gpu_.fill_zero(qsaRawRing_);
   uint64_t poolSliceStride = uint64_t(opt_.capacity / 4u) * 256u;
-  uint64_t rawTotal = uint64_t(qsaLayers_) * rawSliceStride;
   uint64_t poolTotal = uint64_t(qsaLayers_) * poolSliceStride;
   if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
-    vk::Buffer spR = gpu_.alloc_sparse(rawTotal, "qsa rawK");
     vk::Buffer spP = gpu_.alloc_sparse(poolTotal, "qsa pooledK");
-    if (spR.sparseAlign > 0 && spP.sparseAlign > 0 &&
-        (rawSliceStride % spR.sparseAlign) == 0 && (uint64_t(1024) * 256u % spR.sparseAlign) == 0 &&
-        (poolSliceStride % spP.sparseAlign) == 0 && (uint64_t(256) * 256u % spP.sparseAlign) == 0) {
-      qsaRawK_ = std::move(spR);
+    if (spP.sparseAlign > 0 && (poolSliceStride % spP.sparseAlign) == 0 &&
+        (uint64_t(256) * 256u % spP.sparseAlign) == 0) {
       qsaPooledK_ = std::move(spP);
       qsaCommitted_ = 0;
     } else {
-      gpu_.free(spR);
       gpu_.free(spP);
-      qsaRawK_ = gpu_.alloc(rawTotal, "qsa rawK");
       qsaPooledK_ = gpu_.alloc(poolTotal, "qsa pooledK");
       qsaCommitted_ = opt_.capacity;
     }
   } else {
-    qsaRawK_ = gpu_.alloc(rawTotal, "qsa rawK");
     qsaPooledK_ = gpu_.alloc(poolTotal, "qsa pooledK");
     qsaCommitted_ = opt_.capacity;
   }
@@ -625,7 +623,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
                  " [init %.1f s, reset %.2f s]\n",
                  c.layers, gdnLayers, attnLayers, mtpEnabled_ ? " + MTP" : "",
                  gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
-                 (kvTotalBytes + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
+                 (kvTotalBytes + qsaRawRing_.size + qsaRawTmp_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
                  kv_.sparse ? ", sparse paged" : "", initSec, resetSec);
 }
 
@@ -987,14 +985,12 @@ void Model::qwen4_alloc_batch() {
 }
 
 void Model::qwen4_ensure_qsa(uint32_t needPositions) {
-  if (!qsaRawK_.sparse || needPositions <= qsaCommitted_)
+  if (!qsaPooledK_.sparse || needPositions <= qsaCommitted_)
     return;
   constexpr uint32_t SlabTokens = 1024;
   uint32_t target = ((needPositions + SlabTokens - 1) / SlabTokens) * SlabTokens;
   if (target > opt_.capacity) target = opt_.capacity;
   if (target <= qsaCommitted_) return;
-  gpu_.bind_sparse_slices(qsaRawK_, qsaLayers_, uint64_t(opt_.capacity) * 256u,
-                          uint64_t(qsaCommitted_) * 256u, uint64_t(target) * 256u, "qsa rawK slab");
   gpu_.bind_sparse_slices(qsaPooledK_, qsaLayers_, uint64_t(opt_.capacity / 4u) * 256u,
                           uint64_t(qsaCommitted_ / 4u) * 256u, uint64_t(target / 4u) * 256u, "qsa pool slab");
   qsaCommitted_ = target;
@@ -1010,15 +1006,13 @@ void Model::qwen4_reset() {
   lastLogits_.clear();
   gpu_.fill_zero(state_);
   reset_kv_banks();
-  if (qsaRawK_.sparse) {
+  gpu_.fill_zero(qsaRawRing_);
+  if (qsaPooledK_.sparse) {
     if (qsaCommitted_ > 0) {
-      gpu_.fill_zero_slices(qsaRawK_, qsaLayers_, uint64_t(opt_.capacity) * 256u,
-                            uint64_t(qsaCommitted_) * 256u);
       gpu_.fill_zero_slices(qsaPooledK_, qsaLayers_, uint64_t(opt_.capacity / 4u) * 256u,
                             uint64_t(qsaCommitted_ / 4u) * 256u);
     }
   } else {
-    gpu_.fill_zero(qsaRawK_);
     gpu_.fill_zero(qsaPooledK_);
   }
 }
@@ -1248,8 +1242,11 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
   const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
   const uint64_t kc = kv_layer_address(attnIdx), vc = kc + kvBytes;
-  const uint64_t rawK = qsaRawK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity) * 256u;
+  const uint64_t rawRingLayer = uint64_t(attnIdx) * QsaRawRingRows * 256u;
+  const uint64_t rawRing = qsaRawRing_.address + rawRingLayer;
+  const uint64_t rawTmp = qsaRawTmp_.address;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity / 4u) * 256u;
+  const bool rawUseTmp = T > MaxVerify;
 
   // 1. QKV+gate projection & indexer QK projection in parallel
   // For decode/verify, launch indexer.qk_proj BEFORE qwen4_linear's quant barrier to fill idle CUs!
@@ -1276,8 +1273,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
               R("q"), kc, vc, batchMode ? R("qh") : 0ull,
               c.heads, c.kvHeads, pos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta, rpBuf, 0, 0u};
   gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, T);
-  QsaPrepPush qp{R("iqk"), addr(p + "indexer.q_norm"), R("iqr"), rawK,
-                 pos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u};
+  QsaPrepPush qp{R("iqk"), addr(p + "indexer.q_norm"), R("iqr"), rawUseTmp ? rawTmp : rawRing,
+                 pos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u, rawUseTmp ? 0u : 1u, 0u};
   gpu_.dispatch(pipe_["q4_qsa_prep"], qp, 5u, T);
   gpu_.barrier();
 
@@ -1285,10 +1282,19 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   const uint32_t prevPools = pos0 >> 2;
   const uint32_t newPools = (pos0 + T) >> 2;
   if (newPools > prevPools) {
-    QsaPoolPush pl{rawK, addr(p + "indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta,
-                   rpBuf, 0, 0u};
+    QsaPoolPush pl{rawRing, addr(p + "indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta,
+                   rpBuf, 0, 0u, rawUseTmp ? rawTmp : 0ull, rawUseTmp ? pos0 : 0u, 0u};
     gpu_.dispatch(pipe_["q4_qsa_pool"], pl, newPools - prevPools);
     gpu_.barrier();
+    if (rawUseTmp) {
+      for (uint32_t k = 0; k < 4u; ++k) {
+        const uint32_t srcRow = T - 4u + k;
+        const uint32_t pos = pos0 + srcRow;
+        gpu_.copy(qsaRawTmp_, uint64_t(srcRow) * 256u, qsaRawRing_,
+                  rawRingLayer + uint64_t(pos & (QsaRawRingRows - 1u)) * 256u, 256u);
+      }
+      gpu_.barrier();
+    }
   }
 
   // 4. Attention core: exact dense path when pos + 1 <= 2051, exact QSA top-512 sparse path beyond!
@@ -2337,25 +2343,37 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
 
   const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kv_row_bytes();
   const uint64_t kc = kv_layer_address(mtpKvLayer_), vc = kc + kvBytes;
-  const uint64_t rawK = qsaRawK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity) * 256u;
+  const uint64_t rawRingLayer = uint64_t(mtpKvLayer_) * QsaRawRingRows * 256u;
+  const uint64_t rawRing = qsaRawRing_.address + rawRingLayer;
+  const uint64_t rawTmp = qsaRawTmp_.address;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity / 4u) * 256u;
   const uint64_t rpBuf = mropeActive_ ? ropePosBuf_.address : 0ull;
+  const bool rawUseTmp = T > MaxVerify;
   PrepPush pp{R("big"), addr("mtp.layers.0.attention.query_norm"), addr("mtp.layers.0.attention.key_norm"),
               R("q"), kc, vc, 0ull, c.heads, c.kvHeads, mtpPos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta,
               rpBuf, 0, 0u};
   gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, T);
-  QsaPrepPush qp{R("iqk"), addr("mtp.layers.0.indexer.q_norm"), R("iqr"), rawK,
-                 mtpPos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u};
+  QsaPrepPush qp{R("iqk"), addr("mtp.layers.0.indexer.q_norm"), R("iqr"), rawUseTmp ? rawTmp : rawRing,
+                 mtpPos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u, rawUseTmp ? 0u : 1u, 0u};
   gpu_.dispatch(pipe_["q4_qsa_prep"], qp, 5u, T);
   gpu_.barrier();
 
   const uint32_t prevPools = mtpPos0 >> 2;
   const uint32_t newPools = (mtpPos0 + T) >> 2;
   if (newPools > prevPools) {
-    QsaPoolPush pl{rawK, addr("mtp.layers.0.indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta,
-                   rpBuf, 0, 0u};
+    QsaPoolPush pl{rawRing, addr("mtp.layers.0.indexer.k_norm"), pooledK, prevPools, c.rotaryDim, c.eps, c.ropeTheta,
+                   rpBuf, 0, 0u, rawUseTmp ? rawTmp : 0ull, rawUseTmp ? mtpPos0 : 0u, 0u};
     gpu_.dispatch(pipe_["q4_qsa_pool"], pl, newPools - prevPools);
     gpu_.barrier();
+    if (rawUseTmp) {
+      for (uint32_t k = 0; k < 4u; ++k) {
+        const uint32_t srcRow = T - 4u + k;
+        const uint32_t pos = mtpPos0 + srcRow;
+        gpu_.copy(qsaRawTmp_, uint64_t(srcRow) * 256u, qsaRawRing_,
+                  rawRingLayer + uint64_t(pos & (QsaRawRingRows - 1u)) * 256u, 256u);
+      }
+      gpu_.barrier();
+    }
   }
 }
 
