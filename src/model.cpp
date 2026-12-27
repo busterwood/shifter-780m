@@ -1192,8 +1192,7 @@ void Model::reserve_snapshot_kv(std::vector<vk::Buffer> &banks, uint32_t positio
   }
 }
 
-// Text-only Qwen4. The caller verifies the exact prefix and always feeds
-// at least one more token before sampling, so logits need not be stored.
+// Text-only Qwen4. Preserve raw next-token logits for zero-feed retries.
 bool Model::ram_point(bool restore, bool full, uint32_t expected, uint64_t budget,
                       uint64_t available) {
   auto &point = ram_[full];
@@ -1202,10 +1201,18 @@ bool Model::ram_point(bool restore, bool full, uint32_t expected, uint64_t budge
     return false;
   const uint64_t n = expected, pool = n / 4;
   const uint64_t hidden = mtpEnabled_ ? uint64_t(ck_.config().hcCount) * ck_.config().hidden * 4 : 0;
-  const uint64_t need = state_.size + hidden + (full ?
+  const auto vocab = ck_.config().vocab;
+  const uint64_t logitsBytes = uint64_t(vocab) * sizeof(float);
+  if (!restore && lastLogits_.size() != vocab) return false;
+  const uint64_t need = state_.size + hidden + logitsBytes + (full ?
       kv_slice_count() * n * kvElemBytes_ + qsaLayers_ * (n + pool) * 256 : 0);
   if (restore) {
     if (need != point.bytes.size()) return false;
+    try {
+      lastLogits_.resize(vocab);
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
     if (full) ensure_kv(expected);
   } else {
     point.pos = 0;
@@ -1253,9 +1260,10 @@ bool Model::ram_point(bool restore, bool full, uint32_t expected, uint64_t budge
   }
   if (restore) {
     pos_ = expected;
-    lastLogits_.clear();
+    std::memcpy(lastLogits_.data(), cursor, logitsBytes);
     if (full) point = {};
   } else {
+    std::memcpy(cursor, lastLogits_.data(), logitsBytes);
     point.pos = expected;
   }
   return true;

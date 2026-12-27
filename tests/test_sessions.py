@@ -132,6 +132,7 @@ class RamWorker(SimWorker):
         super().__init__(**kwargs)
         hello = json.loads(self.out[0])
         hello["caps"]["ram_checkpoints"] = True
+        hello["caps"]["ram_logits"] = True
         self.out[0] = json.dumps(hello) + "\n"
 
     def handle(self, r):
@@ -181,6 +182,17 @@ class RamTest(unittest.TestCase):
         self.check(self.a + [8, 9, 3, 5], 1)
         self.assertEqual(self.e.last_cache, "ram-state@516")
 
+    def test_exact_parked_prompt(self):
+        self.check(self.a, 513)
+        self.check(self.b, 513)
+        self.check(self.a, 0)
+        self.assertEqual(self.e.last_cache, "ram-full@513")
+
+    def test_legacy_worker_requires_suffix(self):
+        self.e.caps.pop("ram_logits")
+        self.check(self.a, 513)
+        self.check(self.a, 513)
+
     def test_full_after_switch(self):
         self.check(self.a, 513)
         self.decode()
@@ -190,7 +202,9 @@ class RamTest(unittest.TestCase):
 
     def test_modified_history_and_exact_replay(self):
         self.check(self.a, 513)
-        self.check(self.a, 513)
+        self.decode()
+        self.check(self.a, 0)
+        self.assertEqual(self.e.last_cache, "ram-state@513")
         self.check([3] + self.a[1:] + [4], 514)
 
     def test_abort(self):

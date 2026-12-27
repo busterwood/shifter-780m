@@ -359,8 +359,9 @@ The worker holds one state-only point at the prompt boundary for edits and
 aborted decode, plus one full point when switching conversations or handling
 an ephemeral request. The latter includes the KV and QSA prefix and is consumed
 on restore. This is a single parked conversation, not an LRU: resuming A after
-B does not simultaneously park B. Only exact, strictly shorter token prefixes
-can resume generation. Replaying an identical prompt may require a cold prefill.
+B does not simultaneously park B. Both buffers include raw logits in their byte budget.
+An exact checkpoint match can resume without feeding tokens on workers
+advertising `ram_logits`. Live prefixes and older workers require a suffix.
 Neither point survives worker replacement. No checkpoint is written to disk.
 
 The budget covers both worker byte buffers, excluding Python token lists,

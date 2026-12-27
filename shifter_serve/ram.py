@@ -40,11 +40,14 @@ class RamCheckpoints:
         return result.get("ok") and result.get("pos") == len(tokens)
 
     def select(self, engine, prompt):
-        # Strict prefixes only: the worker regenerates logits on the next feed.
+        # Only a checkpoint restore clears pending speculative tokens and
+        # guarantees next-token logits, including after an aborted decode.
+        exact = engine.caps.get("ram_logits", False)
         candidates = [("live", engine.tokens), ("ram-state", engine.prompt_snapshot),
                       ("ram-full", self.full)]
         kind, tokens = max(((k, t) for k, t in candidates
-                            if t and len(t) < len(prompt) and prompt[:len(t)] == t),
+                            if t and (len(t) < len(prompt) or (exact and k != "live"))
+                            and prompt[:len(t)] == t),
                            key=lambda pair: len(pair[1]), default=("miss", None))
         if kind == "miss":
             self.park(engine, len(prompt))

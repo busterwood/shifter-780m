@@ -39,7 +39,7 @@ def replay(engine, length, repeats, decode, aligned=False):
             engine.ram.full = None
             engine.call(op="ram_drop")
         for label, prompt in (("cold", a), ("interrupt", b), ("resume", a + suffix),
-                              ("edit", a + suffix + [125])):
+                              ("edit", a + suffix + [125]), ("retry", a + suffix + [125])):
             start = time.perf_counter()
             split = length if aligned and label == "resume" else None
             fed = engine.prepare(prompt, query_split=split)
@@ -66,7 +66,12 @@ def replay(engine, length, repeats, decode, aligned=False):
                     raise RuntimeError("edited reply did not reuse the prompt")
                 if tokens != expected_edit:
                     raise RuntimeError(f"edited reply differs from cold reference: {expected_edit}")
-    for label in ("cold", "interrupt", "resume", "edit"):
+            if label == "retry" and engine.ram:
+                if fed != 0 or not engine.last_cache.startswith("ram-state@"):
+                    raise RuntimeError("exact retry did not reuse the prompt logits")
+                if tokens != expected_edit:
+                    raise RuntimeError("exact retry differs from the aligned cold reference")
+    for label in ("cold", "interrupt", "resume", "edit", "retry"):
         cases = [r for r in rows if r["case"] == label]
         times = sorted(r["elapsed"] for r in cases)
         first = [r["ttft"] for r in cases if r["ttft"] is not None]

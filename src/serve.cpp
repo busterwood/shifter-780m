@@ -144,7 +144,7 @@ int serve_stdio(Model &m) {
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
          {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
-         {"caps", {{"force_token", true}, {"tool_grammar", true}, {"ram_checkpoints", true}}}});
+         {"caps", {{"force_token", true}, {"tool_grammar", true}, {"ram_checkpoints", true}, {"ram_logits", true}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -155,7 +155,7 @@ int serve_stdio(Model &m) {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
                {"vision", m.vision_enabled()},
-               {"caps", {{"force_token", true}, {"tool_grammar", true}, {"ram_checkpoints", true}}}});
+               {"caps", {{"force_token", true}, {"tool_grammar", true}, {"ram_checkpoints", true}, {"ram_logits", true}}}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
