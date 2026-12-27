@@ -158,7 +158,14 @@ class Model:
         # --no-slots; POST /slots actions need --slot-save-path (empty = off).
         self.endpoint_slots = bool(getattr(args, "slots", True))
         self.slot_save_path = str(getattr(args, "slot_save_path", "") or "")
-        self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
+        ram = None
+        if getattr(args, "ram_checkpoints", False):
+            if not self.is_qwen4 or mmproj:
+                raise ValueError("--ram-checkpoints requires text-only Qwen4 (use --mmproj none)")
+            from .ram import RamCheckpoints
+            ram = RamCheckpoints(args.ram_checkpoint_budget_mib, args.ram_checkpoint_reserve_mib,
+                                 args.ram_checkpoint_min_tokens)
+        self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir, ram=ram,
                              device=getattr(args, "device", ""),
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,

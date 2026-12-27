@@ -117,6 +117,7 @@ int serve_stdio(Model &m) {
   // positions; it is only trusted while its size equals m.position(). A wrong history costs
   // acceptance, never correctness: drafts are verified.
   PromptLookup hist;
+  std::vector<uint32_t> ramStateHistory, ramFullHistory;
   std::unordered_map<uint32_t, std::vector<uint32_t>> histSlots;
   if (const char *e = std::getenv("ENGINE_PROMPT_LOOKUP"); e && std::atoi(e) > 0) {
     const char *mn = std::getenv("ENGINE_PROMPT_LOOKUP_MIN");
@@ -143,7 +144,7 @@ int serve_stdio(Model &m) {
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
          {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
-         {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+         {"caps", {{"force_token", true}, {"tool_grammar", true}, {"ram_checkpoints", true}, {"ram_logits", true}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -153,12 +154,41 @@ int serve_stdio(Model &m) {
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+               {"vision", m.vision_enabled()},
+               {"caps", {{"force_token", true}, {"tool_grammar", true}, {"ram_checkpoints", true}, {"ram_logits", true}}}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
         hist.clear();
         reply({{"pos", m.position()}});
+      } else if (op == "ram_point") {
+        const bool restore = r.at("restore").get<bool>();
+        const bool full = r.at("full").get<bool>();
+        const bool ok = m.ram_point(restore, full,
+                                    r.at("expected").get<uint32_t>(), r.value("budget", 0ull),
+                                    r.value("available", 0ull));
+        if (ok && restore) pendingTok.reset();
+        if (lookupOn) {
+          auto &saved = full ? ramFullHistory : ramStateHistory;
+          if (!restore) {
+            if (ok && hist.size() == m.position())
+              saved = hist.history();
+            else
+              saved.clear();
+          } else if (ok) {
+            if (saved.size() == m.position())
+              hist.assign(saved);
+            else
+              hist.clear();
+            if (full) saved.clear();
+          }
+        }
+        reply({{"ok", ok}, {"pos", m.position()}});
+      } else if (op == "ram_drop") {
+        m.drop_ram_points();
+        ramStateHistory = {};
+        ramFullHistory = {};
+        reply({{"ok", true}});
       } else if (op == "snapshot") {
         bool kv = r.value("kv", false);
         m.snapshot(r.value("slot", 0u), kv);

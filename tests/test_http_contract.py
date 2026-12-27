@@ -405,6 +405,7 @@ class TestMetrics(unittest.TestCase):
             model = make_run_model([], [[1, 2]] * 2)
             e = model.engine = Engine.__new__(Engine)
             e.lock, e.preempt, e.capacity = threading.Lock(), False, 64
+            e.ram = None
             e.spec_k, e.tokens, e.eos, e.active, e.generation = 3, [], [], {}, 0
             e.begin_fg_wait = e.end_fg_wait = e.ensure_active_live = lambda: None
             e.last_cache, e.last_cached_tokens = "miss", 0
