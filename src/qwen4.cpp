@@ -47,6 +47,11 @@ struct Exl3QuantPush { uint64_t x, suh, sel, tok, out; uint32_t K, xStride, outS
 struct Exl3QuantGuPush { uint64_t x, suh_g, suh_u, sel, pos_or_tok, out_g, out_u; uint32_t K, E, xStride, outStride; };
 struct Exl3GemvPush { uint64_t trellis, a_rec, svh, out, sel; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
 struct Exl3GemvBPush { uint64_t trellis, a_rec, svh, out, actExp, cntBuf, offBuf; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff, T; };
+// Bytes of one EXL3 trellis (rows x cols): integer bitrate, or bitrate + 0.5 (exl3Half).
+static uint32_t exl3Bytes(const sq::Weight &w, uint64_t rows, uint64_t cols) {
+  return uint32_t(rows * cols * (2ull * w.exl3Bits + (w.exl3Half ? 1ull : 0ull)) / 16ull);
+}
+static std::string exl3Key(const sq::Weight &w) { return std::to_string(w.exl3Bits) + (w.exl3Half ? "h" : ""); }
 struct Exl3GemmPush { uint64_t trellis, a_rec, svh, y, cnt, off, tiles; uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct Bf16BatchedPush { uint64_t w, x, y, yBias; uint32_t K, wStride, xStride, rows, yStride; };
@@ -276,6 +281,20 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["sqb6_32"] = mk("gemv_sq_b", sizeof(GemvSqBPush), {6u, 32u, 5u});
 
   if (ck_.is_exl3()) {
+    auto lowBpw = [](const sq::Weight &w) {
+      return w.codec == sq::Codec::EXL3 && (w.exl3Half || w.exl3Bits == 2u);
+    };
+    if (!hasCoop) {
+      bool hasLowBpw = lowBpw(ck_.weight("text.output_head"));
+      for (uint32_t L = 0; L < c.layers && !hasLowBpw; ++L)
+        for (const char *pr : {"gate", "up", "down"})
+          if (lowBpw(ck_.weight(T4(L) + "moe.experts.0." + pr))) hasLowBpw = true;
+      if (ck_.has_mtp() && !hasLowBpw)
+        for (const char *pr : {"gate", "up", "down"})
+          if (lowBpw(ck_.weight("mtp.layers.0.moe.experts.0." + std::string(pr)))) hasLowBpw = true;
+      if (hasLowBpw)
+        throw sq::Error("EXL3 2/2.5 bpw experts/lm_head require cooperativeMatrix (RDNA3+)");
+    }
     // GGUF experts (ENGINE_GGUF_EXPERTS): kernels only for the ggml types the trunk layers actually use.
     std::set<uint32_t> ggTypes;
     std::vector<std::string> expPrefixes;
@@ -328,26 +347,33 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["exl3_qgu_s_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 0u});
     pipe_["exl3_qgu_s_r1"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 1u});
     pipe_["exl3_qgu_t_h_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {1u, 1u, 0u});
-    for (uint32_t b : {3u, 4u, 5u}) {
+    for (uint32_t b : {2u, 3u, 4u, 5u}) {
       std::string sb = std::to_string(b);
-      pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u});
-      pipe_["exl3_gemv_" + sb + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u});
-      for (uint32_t ft : {2u, 3u, 4u, 5u}) {
-        std::string sft = std::to_string(ft);
-        uint32_t nwB = (ft >= 5u) ? 4u : 2u; // N_WAVES=2 gives exact 5 full-wave loads for T=2..4; 4 caps VGPRs at T=5!
-        pipe_["exl3_gemv_bt" + sft + "_" + sb + "_r1"] =
-            mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, ft, 1u, 1u, nwB});
+      for (uint32_t hf : {0u, 1u}) {
+        if (hf && b != 2u) continue;
+        std::string sh = sb + (hf ? "h" : "");
+        pipe_["exl3_gemv_" + sh + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u, hf});
+        pipe_["exl3_gemv_" + sh + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u, hf});
+        for (uint32_t ft : {2u, 3u, 4u, 5u}) {
+          std::string sft = std::to_string(ft);
+          uint32_t nwB = (ft >= 5u) ? 4u : 2u; // N_WAVES=2 gives exact 5 full-wave loads for T=2..4; 4 caps VGPRs at T=5!
+          pipe_["exl3_gemv_bt" + sft + "_" + sh + "_r1"] =
+              mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, ft, 1u, 1u, nwB, hf});
+        }
       }
     }
-    for (uint32_t b : {3u, 4u}) {
-      std::string sb = std::to_string(b);
-      pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u});
-      pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
-      if (hasCoop) {
-        pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
-        pipe_["exl3_gemm_" + sb + "_128_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u});
-      } else {
-        pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm_rdna2", sizeof(Exl3GemmPush), {b, 64u, 1u});
+    for (uint32_t b : {2u, 3u, 4u}) {
+      for (uint32_t hf : {0u, 1u}) {
+        if (hf && b != 2u) continue;
+        std::string sb = std::to_string(b) + (hf ? "h" : "");
+        pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, hf});
+        pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u, hf});
+        if (hasCoop) {
+          pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u, hf});
+          pipe_["exl3_gemm_" + sb + "_128_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u, hf});
+        } else {
+          pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm_rdna2", sizeof(Exl3GemmPush), {b, 64u, 1u});
+        }
       }
     }
   }
@@ -1577,10 +1603,10 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     const bool mr = exl3_moe_res();
     const std::string qgu = mr ? "exl3_qgu_s_r1" : "exl3_qgu_s_r0";
     const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
-    const std::string gPipe = "exl3_gemv_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const std::string dPipe = "exl3_gemv_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const std::string gPipe = "exl3_gemv_" + exl3Key(gw) + (mr ? "_r1" : "_r0");
+    const std::string dPipe = "exl3_gemv_" + exl3Key(dw) + (mr ? "_r1" : "_r0");
+    const uint32_t gStrideB = uint32_t(exl3Bytes(gw, H, F));
+    const uint32_t dStrideB = uint32_t(exl3Bytes(dw, F, H));
     const uint64_t a8G = R("a8");
     const uint64_t a8U = R("a8") + uint64_t(E) * Rec4k;
 
@@ -1868,10 +1894,10 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     stamp("moe.down");
   } else if (isExl3Moe) {
     const sq::Weight &uw = ck_.weight(p + "moe.experts.0.up");
-    const std::string gmG = "exl3_gemm_" + std::to_string(gw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
-    const std::string gmD = "exl3_gemm_" + std::to_string(dw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const std::string gmG = "exl3_gemm_" + exl3Key(gw) + (use128 ? "_128_h" : "_64_h");
+    const std::string gmD = "exl3_gemm_" + exl3Key(dw) + (use128 ? "_128_h" : "_64_h");
+    const uint32_t gStrideB = uint32_t(exl3Bytes(gw, H, F));
+    const uint32_t dStrideB = uint32_t(exl3Bytes(dw, F, H));
     const uint64_t receG = R("rece");
     const uint64_t receU = R("rece") + uint64_t(Tn) * E * Exl3Rec2k;
 
@@ -2139,10 +2165,10 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     const bool mr = exl3_moe_res();
     const std::string qgu = mr ? "exl3_qgu_s_r1" : "exl3_qgu_s_r0";
     const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
-    const std::string gPipe = "exl3_gemv_b2_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const std::string dPipe = "exl3_gemv_b2_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const std::string gPipe = "exl3_gemv_b2_" + exl3Key(gw) + (mr ? "_r1" : "_r0");
+    const std::string dPipe = "exl3_gemv_b2_" + exl3Key(dw) + (mr ? "_r1" : "_r0");
+    const uint32_t gStrideB = uint32_t(exl3Bytes(gw, H, F));
+    const uint32_t dStrideB = uint32_t(exl3Bytes(dw, F, H));
     const uint64_t receG = R("rece");
     const uint64_t receU = R("rece") + uint64_t(Tn) * E * Rec4k;
 
@@ -2230,7 +2256,7 @@ void Model::qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool bat
     Exl3QuantPush q{cur, addr(hw.suh), 0, 0, recs, H, H, Rec4k, 0};
     gpu_.dispatch(pipe_["exl3_q2048_r1"], q, T);
     gpu_.barrier();
-    const std::string sb = std::to_string(hw.exl3Bits);
+    const std::string sb = exl3Key(hw);
     if (T == 1u) {
       Exl3GemvPush hd{addr(hw.core), recs, addr(hw.svh), outLogits, 0, H, c.vocab, 0u, Rec4k, c.vocab, 0u};
       gpu_.dispatch(pipe_.at("exl3_gemv_" + sb + "_r1"), hd, c.vocab / 128u, 1u);
@@ -2441,10 +2467,10 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
     const bool mr = exl3_moe_res();
     const std::string qgu = mr ? "exl3_qgu_s_r1" : "exl3_qgu_s_r0";
     const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
-    const std::string gPipe = "exl3_gemv_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const std::string dPipe = "exl3_gemv_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const std::string gPipe = "exl3_gemv_" + exl3Key(gw) + (mr ? "_r1" : "_r0");
+    const std::string dPipe = "exl3_gemv_" + exl3Key(dw) + (mr ? "_r1" : "_r0");
+    const uint32_t gStrideB = uint32_t(exl3Bytes(gw, H, F));
+    const uint32_t dStrideB = uint32_t(exl3Bytes(dw, F, H));
     const uint64_t a8G = R("a8");
     const uint64_t a8U = R("a8") + uint64_t(E) * Rec4k;
 
@@ -2546,7 +2572,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
     gpu_.dispatch(pipe_["exl3_q2048_r1"], qh, 1);
     gpu_.barrier();
     Exl3GemvPush hd{addr(hw.core), R("a8"), addr(hw.svh), logitsAddr, 0, H, outRows, 0u, Rec4k, outRows, 0u};
-    gpu_.dispatch(pipe_.at("exl3_gemv_" + std::to_string(hw.exl3Bits) + "_r1"), hd, outRows / 128u, 1u);
+    gpu_.dispatch(pipe_.at("exl3_gemv_" + exl3Key(hw) + "_r1"), hd, outRows / 128u, 1u);
   } else {
     const bool sq4Short = hw.codec == sq::Codec::EXL3 || hw.codec == sq::Codec::GGML; // shortlist rows decoded at load
     const bool unrotatedShort = doShort && sq4Short;
