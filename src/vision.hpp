@@ -41,10 +41,18 @@ public:
 
 private:
   struct Weight {
-    uint64_t addr = 0;
+    uint64_t addr = 0;  // INT8 codes [rows, cols] or native FP16 [rows, cols]
+    // FP32 [ceil(cols / 32)][rows] block scales for INT8 weights; 0 = native
+    // FP16 weights.
+    uint64_t scale = 0;
     uint32_t rows = 0;
-    uint32_t cols = 0;
+    uint32_t cols = 0; // K, padded to a multiple of 32
   };
+
+  // Blocks kept on the native FP16 weight path: blk.0 (receives the patch
+  // projection) and the last block (final residual/LN before the merger).
+  // Middle blocks use symmetric INT8 weights with 32-column block scales.
+  bool useF16Block(uint32_t il) const { return il == 0u || il + 1u == layers_; }
 
   void load_mmproj(const std::filesystem::path &path);
   void ensure_scratch(uint32_t nPatches);
@@ -76,9 +84,16 @@ private:
 
   vk::Buffer scratch_;
   uint32_t scratchPatches_ = 0;
+  uint64_t scratchBytes_ = 0;
   std::map<std::string, uint64_t> soff_;
 
   std::map<std::string, vk::Pipeline> pipe_;
+
+  // Optional LOAD_MMPROJ=<tech> load report (e.g. LOAD_MMPROJ=quant+w8a16).
+  bool loadReport_ = false;
+  std::string loadTech_;
+  uint64_t legacyWeightBytes_ = 0;
+  uint64_t weightBytes_ = 0;
 };
 
 } // namespace eng
