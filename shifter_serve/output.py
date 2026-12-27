@@ -7,6 +7,7 @@ import uuid
 
 TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
 PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+JSON_TOOL_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.S | re.I)
 
 
 def _is_string_schema(sch):
@@ -34,6 +35,44 @@ def _string_params(tools):
     return out
 
 
+def _json_tool_call_fallback(text, tools):
+    """Recover a single tool call when the model answers with a fenced/bare JSON arguments object.
+
+    Qwen4 normally emits <tool_call><function=...> XML, but in long multi-turn sessions it can imitate
+    an earlier JSON answer and return a fenced JSON object with exactly one tool's arguments. Only
+    accept a complete fenced/bare JSON object whose keys match exactly one provided tool's schema
+    (all keys known, all required keys present); plain prose or arbitrary JSON is left untouched.
+    """
+    if not tools:
+        return None
+    m = JSON_TOOL_FENCE_RE.match(text or "")
+    raw = m.group(1).strip() if m else (text or "").strip()
+    if not raw.startswith("{"):
+        return None
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or not obj:
+        return None
+    matches = []
+    for t in tools:
+        fn = t.get("function", t) if isinstance(t, dict) else None
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+            continue
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+        req = params.get("required") if isinstance(params.get("required"), list) else []
+        if all(k in props for k in obj) and all(k in obj for k in req):
+            matches.append((fn["name"], obj))
+    if len(matches) != 1:
+        return None
+    name, args = matches[0]
+    call = {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+    return "", [call]
+
+
 def parse_tool_calls(text, tools=None):
     # Parameter values are raw text in the Qwen XML format. Decode them as JSON (numbers, booleans,
     # arrays, objects) except where the tool's schema says the parameter is a string: there "42",
@@ -54,8 +93,12 @@ def parse_tool_calls(text, tools=None):
                 args[p.group(1)] = v
         calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                       "function": {"name": m.group(1).strip(), "arguments": json.dumps(args, ensure_ascii=False)}})
-    content = TOOL_RE.sub("", text).strip() if calls else text
-    return content, calls
+    if calls:
+        return TOOL_RE.sub("", text).strip(), calls
+    fallback = _json_tool_call_fallback(text, tools)
+    if fallback is not None:
+        return fallback
+    return text, calls
 
 
 INKLING_TAGS = (
