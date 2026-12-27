@@ -468,7 +468,7 @@ uint64_t Model::addr(const std::string &tensor) {
 // MTP draft shortlist: the ids listed in ENGINE_MTP_VOCAB_FILE first, then the default order.
 std::vector<uint32_t> mtp_proposal_order(const std::vector<uint32_t> &prop, uint32_t vocab) {
   const char *path = std::getenv("ENGINE_MTP_VOCAB_FILE");
-  if (!path || !*path || prop.empty())
+  if (!path || !*path)
     return prop;
   std::ifstream f(path);
   if (!f)
