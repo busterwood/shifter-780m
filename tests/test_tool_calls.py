@@ -62,5 +62,51 @@ class StringArgumentsTest(unittest.TestCase):
                          [{"path": "a", "content": "1"}, {"n": 2}])
 
 
+class JsonToolCallFallbackTest(unittest.TestCase):
+    """A fenced/bare JSON arguments object is recovered only when it matches one provided tool."""
+
+    def test_fenced_json_matching_one_tool(self):
+        content, calls = parse_tool_calls('```json\n{"path": "a.txt", "content": "hi"}\n```', TOOLS)
+        self.assertEqual(content, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "write")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]),
+                         {"path": "a.txt", "content": "hi"})
+
+    def test_bare_json_matching_one_tool(self):
+        content, calls = parse_tool_calls('{"n": 2, "flag": true}', TOOLS)
+        self.assertEqual(content, "")
+        self.assertEqual(calls[0]["function"]["name"], "pick")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"n": 2, "flag": True})
+
+    def test_unknown_key_or_missing_required_is_left_as_text(self):
+        tools = [{"type": "function", "function": {"name": "write", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string"}},
+            "required": ["path"]}}}]
+        for text in ['{"path": "a", "extra": 1}', '{"other": 1}', '{"path": "a"} extra prose']:
+            content, calls = parse_tool_calls(text, tools)
+            self.assertEqual(content, text)
+            self.assertEqual(calls, [])
+
+    def test_ambiguous_tools_or_prose_are_not_converted(self):
+        twin = [
+            {"type": "function", "function": {"name": "a", "parameters": {
+                "type": "object", "properties": {"x": {"type": "integer"}}}}},
+            {"type": "function", "function": {"name": "b", "parameters": {
+                "type": "object", "properties": {"x": {"type": "integer"}}}}},
+        ]
+        for text, tools in [('{"x": 1}', twin), ('not json {"x": 1}', TOOLS),
+                            ('[{"path": "a"}]', TOOLS), ("", TOOLS), ('```json\n[]\n```', TOOLS)]:
+            content, calls = parse_tool_calls(text, tools)
+            self.assertEqual(content, text)
+            self.assertEqual(calls, [])
+
+    def test_xml_call_still_wins(self):
+        text = "Hi " + call("write", path="a", content="1")
+        content, calls = parse_tool_calls(text, TOOLS)
+        self.assertEqual(content, "Hi")
+        self.assertEqual(calls[0]["function"]["name"], "write")
+
+
 if __name__ == "__main__":
     unittest.main()
