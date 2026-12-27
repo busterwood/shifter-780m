@@ -2,7 +2,7 @@
 // Qwen4 QSA Lightning Indexer prep:
 //   Input qk [T, 640] FP32 = 4 Q heads (128) + 1 K head (128).
 //   Heads 0..3: RMSNorm(iq, qNorm [128] F32 folded) + NEOX RoPE (first rot=64 dims) -> iqr [T, 4, 128] FP16.
-//   Head 4:     raw unnormalized unrotated ik -> rawK[pos0 + t, 128] FP16.
+//   Head 4:     raw unnormalized unrotated ik -> rawK row (ring[pos & 15] or tmp[t]) FP16.
 // Grid = (5, T), local_size_x = 128.
 #include "common.glsl"
 layout(local_size_x = 128) in;
@@ -13,6 +13,7 @@ layout(push_constant, scalar) uniform P {
   uint64_t ropePosBuf;
   int ropeOffset;
   uint ropeBufBase;
+  uint rawRing, pad;
 } p;
 
 shared float red[4];
@@ -27,7 +28,8 @@ void main() {
 
   if (h == 4u) {
     float v = X.v[512u + d];
-    F16(p.rawK + uint64_t(pos) * 128u * 2u).v[d] = float16_t(v);
+    uint row = p.rawRing != 0u ? (pos & 15u) : t;
+    F16(p.rawK + uint64_t(row) * 128u * 2u).v[d] = float16_t(v);
     return;
   }
 

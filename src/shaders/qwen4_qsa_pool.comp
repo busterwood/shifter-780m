@@ -2,6 +2,8 @@
 // Qwen4 QSA Lightning Indexer pool builder:
 //   For each completed 4-token pool id = firstPool + gl_WorkGroupID.x (firstPos = 4 * id):
 //     mean = 0.25 * sum_{m=0..3} rawK[firstPos + m]
+//     rawK rows live in ring[pos & 15], or in rawTmp[pos-tmpPos0] for
+//     current-call rows >= tmpPos0 (prefill/verify temp mode).
 //     norm = rms_norm(mean, kNorm [128] F32 folded)
 //     rot  = NEOX RoPE(norm, pos = firstPos, first rot=64 dims)
 //     pooledK[id] = float16(rot)
@@ -15,6 +17,8 @@ layout(push_constant, scalar) uniform P {
   uint64_t ropePosBuf;
   int ropeOffset;
   uint ropeBufBase;
+  uint64_t rawTmp;
+  uint tmpPos0, pad;
 } p;
 
 shared float red[4];
@@ -24,11 +28,22 @@ void main() {
   uint id = p.firstPool + gl_WorkGroupID.x;
   uint firstPos = id * 4u;
   uint d = gl_LocalInvocationID.x;
+  uint p0 = firstPos + 0u, p1 = firstPos + 1u, p2 = firstPos + 2u, p3 = firstPos + 3u;
+  uint64_t a0 = p.rawK + uint64_t(p0 & 15u) * 256u;
+  uint64_t a1 = p.rawK + uint64_t(p1 & 15u) * 256u;
+  uint64_t a2 = p.rawK + uint64_t(p2 & 15u) * 256u;
+  uint64_t a3 = p.rawK + uint64_t(p3 & 15u) * 256u;
+  if (p.rawTmp != uint64_t(0)) {
+    if (p0 >= p.tmpPos0) a0 = p.rawTmp + uint64_t(p0 - p.tmpPos0) * 256u;
+    if (p1 >= p.tmpPos0) a1 = p.rawTmp + uint64_t(p1 - p.tmpPos0) * 256u;
+    if (p2 >= p.tmpPos0) a2 = p.rawTmp + uint64_t(p2 - p.tmpPos0) * 256u;
+    if (p3 >= p.tmpPos0) a3 = p.rawTmp + uint64_t(p3 - p.tmpPos0) * 256u;
+  }
 
-  float m = 0.25 * (float(F16(p.rawK + uint64_t(firstPos + 0u) * 256u).v[d]) +
-                    float(F16(p.rawK + uint64_t(firstPos + 1u) * 256u).v[d]) +
-                    float(F16(p.rawK + uint64_t(firstPos + 2u) * 256u).v[d]) +
-                    float(F16(p.rawK + uint64_t(firstPos + 3u) * 256u).v[d]));
+  float m = 0.25 * (float(F16(a0).v[d]) +
+                    float(F16(a1).v[d]) +
+                    float(F16(a2).v[d]) +
+                    float(F16(a3).v[d]));
   float s = subgroupAdd(m * m);
   if (subgroupElect()) red[gl_SubgroupID] = s;
   barrier();

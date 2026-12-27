@@ -255,7 +255,7 @@ Model::~Model() {
     gpu_.free(sn.state);
     for (auto &b : sn.kv) gpu_.free(b);
     gpu_.free(sn.dsparkKv);
-    gpu_.free(sn.qsaRawK);
+    gpu_.free(sn.qsaRawRing);
     gpu_.free(sn.qsaPooledK);
   }
   for (auto &b : arenas_)
@@ -277,7 +277,8 @@ Model::~Model() {
   gpu_.free(specGdnAb_);
   gpu_.free(specHiddens_);
   gpu_.free(specTaps_);
-  gpu_.free(qsaRawK_);
+  gpu_.free(qsaRawRing_);
+  gpu_.free(qsaRawTmp_);
   gpu_.free(qsaPooledK_);
   gpu_.free(specPleNorm_);
   gpu_.free(ropePosBuf_);
@@ -574,12 +575,12 @@ uint32_t Model::trim_kv(uint32_t keepPositions) {
         throw sq::Error("inconsistent KV bank ranges");
     kvCommitted_ = uint32_t(left / kvElemBytes_);
   }
-  if (isQwen4_ && qsaRawK_.sparse) {
+  if (isQwen4_ && qsaPooledK_.sparse) {
     constexpr uint32_t S = 1024;
     const uint32_t keepQ = ((keep + S - 1) / S) * S;
-    const uint64_t leftRaw = gpu_.unbind_sparse_tail(qsaRawK_, qsaLayers_, uint64_t(opt_.capacity) * 256u, uint64_t(keepQ) * 256u);
-    gpu_.unbind_sparse_tail(qsaPooledK_, qsaLayers_, uint64_t(opt_.capacity / 4u) * 256u, uint64_t(keepQ / 4u) * 256u);
-    qsaCommitted_ = uint32_t(leftRaw / 256u);
+    const uint64_t leftPool = gpu_.unbind_sparse_tail(qsaPooledK_, qsaLayers_, uint64_t(opt_.capacity / 4u) * 256u,
+                                                       uint64_t(keepQ / 4u) * 256u);
+    qsaCommitted_ = uint32_t(leftPool / 64u);
   }
   return kvCommitted_;
 }
@@ -587,7 +588,7 @@ uint32_t Model::trim_kv(uint32_t keepPositions) {
 uint64_t Model::kv_bytes_per_position() const {
   uint64_t b = uint64_t(kv_slice_count()) * kvElemBytes_;
   if (isQwen4_)
-    b += uint64_t(qsaLayers_) * (256u + 64u);
+    b += uint64_t(qsaLayers_) * 64u;
   return b;
 }
 
@@ -1199,6 +1200,13 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   sn.valid = false; // Growing or filling a later bank can fail after earlier banks changed.
   if (!sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
+  const uint64_t rawRingBytes = (isQwen4_ && qsaLayers_ > 0)
+                                    ? uint64_t(qsaLayers_) * QsaRawRingRows * 256u
+                                    : 0u;
+  if (rawRingBytes > 0 && sn.qsaRawRing.size < rawRingBytes) {
+    gpu_.free(sn.qsaRawRing);
+    sn.qsaRawRing = gpu_.alloc(rawRingBytes, "snapshot qsa raw ring");
+  }
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   const uint64_t sliceBytes = uint64_t(pos_) * kvElemBytes_;
   if (saveKv && pos_ > 0) {
@@ -1211,12 +1219,7 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       }
     }
     if (isQwen4_ && qsaLayers_ > 0) {
-      uint64_t rNeed = uint64_t(qsaLayers_) * pos_ * 256u;
       uint64_t pNeed = uint64_t(qsaLayers_) * std::max<uint32_t>(1u, pos_ / 4u) * 256u;
-      if (sn.qsaRawK.size < rNeed) {
-        gpu_.free(sn.qsaRawK);
-        sn.qsaRawK = gpu_.alloc(rNeed, "snapshot qsa raw");
-      }
       if (sn.qsaPooledK.size < pNeed) {
         gpu_.free(sn.qsaPooledK);
         sn.qsaPooledK = gpu_.alloc(pNeed, "snapshot qsa pooled");
@@ -1227,6 +1230,8 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   const uint32_t hidElems = isQwen4_ ? (ck_.config().hcCount * H) : H;
   gpu_.begin();
   gpu_.copy(state_, 0, sn.state, 0, state_.size);
+  if (rawRingBytes > 0)
+    gpu_.copy(qsaRawRing_, 0, sn.qsaRawRing, 0, rawRingBytes);
   if (saveKv && pos_ > 0) {
     for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
       const uint32_t slices = kv_bank_slices(bank);
@@ -1236,12 +1241,9 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
     if (dspark_)
       dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
-      const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
-      const uint64_t rawBytes = uint64_t(pos_) * 256u;
       const uint64_t poolStride = uint64_t(opt_.capacity / 4u) * 256u;
       const uint64_t poolBytes = uint64_t(pos_ / 4u) * 256u;
       for (uint32_t l = 0; l < qsaLayers_; ++l) {
-        gpu_.copy(qsaRawK_, uint64_t(l) * rawStride, sn.qsaRawK, uint64_t(l) * rawBytes, rawBytes);
         if (poolBytes > 0)
           gpu_.copy(qsaPooledK_, uint64_t(l) * poolStride, sn.qsaPooledK, uint64_t(l) * poolBytes, poolBytes);
       }
@@ -1279,12 +1281,19 @@ bool Model::restore(uint32_t slot) {
   const uint64_t sliceBytes = uint64_t(sn.pos) * kvElemBytes_;
   const uint32_t H = ck_.config().hidden;
   const uint32_t hidElems = isQwen4_ ? (ck_.config().hcCount * H) : H;
+  const uint64_t rawRingBytes = (isQwen4_ && qsaLayers_ > 0)
+                                    ? uint64_t(qsaLayers_) * QsaRawRingRows * 256u
+                                    : 0u;
+  if (rawRingBytes > 0 && sn.qsaRawRing.size < rawRingBytes)
+    return false;
   if (sn.hasKv && sn.pos > 0)
     ensure_kv(sn.pos);
   if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)
     std::memcpy(io_.map, sn.lastHidden.data(), uint64_t(hidElems) * 4u);
   gpu_.begin();
   gpu_.copy(sn.state, 0, state_, 0, state_.size);
+  if (rawRingBytes > 0)
+    gpu_.copy(sn.qsaRawRing, 0, qsaRawRing_, 0, rawRingBytes);
   if (sn.hasKv && sn.pos > 0) {
     for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
       const uint32_t slices = kv_bank_slices(bank);
@@ -1294,12 +1303,9 @@ bool Model::restore(uint32_t slot) {
     if (dspark_ && sn.dsparkKv.buffer)
       dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
-      const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
-      const uint64_t rawBytes = uint64_t(sn.pos) * 256u;
       const uint64_t poolStride = uint64_t(opt_.capacity / 4u) * 256u;
       const uint64_t poolBytes = uint64_t(sn.pos / 4u) * 256u;
       for (uint32_t l = 0; l < qsaLayers_; ++l) {
-        gpu_.copy(sn.qsaRawK, uint64_t(l) * rawBytes, qsaRawK_, uint64_t(l) * rawStride, rawBytes);
         if (poolBytes > 0)
           gpu_.copy(sn.qsaPooledK, uint64_t(l) * poolBytes, qsaPooledK_, uint64_t(l) * poolStride, poolBytes);
       }
@@ -1333,7 +1339,7 @@ void Model::free_snapshot(uint32_t slot) {
   for (auto &b : sn.kv) gpu_.free(b);
   sn.kv.clear();
   gpu_.free(sn.dsparkKv);
-  gpu_.free(sn.qsaRawK);
+  gpu_.free(sn.qsaRawRing);
   gpu_.free(sn.qsaPooledK);
   sn.logits.clear();
   sn.logits.shrink_to_fit();
@@ -1352,7 +1358,7 @@ void Model::free_snapshot(uint32_t slot) {
 
 namespace {
 struct KvSnapHeader {
-  char magic[8];        // "SHFTKV01"
+  char magic[8];        // "SHFTKVR2" (QSA rawK ring)
   uint64_t modelSize;
   uint64_t stateBytes;
   uint64_t kvBytes;
@@ -1361,7 +1367,7 @@ struct KvSnapHeader {
   uint32_t logitsCount;
   uint32_t hiddenCount; // 0 if no MTP lastHidden, else hidden_size
 };
-constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
+constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', 'R', '2'};
 } // namespace
 
 bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
@@ -1427,9 +1433,9 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
     }
   }
   if (isQwen4_ && qsaLayers_ > 0) {
-    uint64_t rawBytes = uint64_t(qsaLayers_) * sn.pos * 256u;
+    uint64_t rawBytes = uint64_t(qsaLayers_) * QsaRawRingRows * 256u;
     uint64_t poolBytes = uint64_t(qsaLayers_) * (sn.pos / 4u) * 256u;
-    if (sn.qsaRawK.size < rawBytes || !write_buf(sn.qsaRawK, rawBytes) ||
+    if (sn.qsaRawRing.size < rawBytes || !write_buf(sn.qsaRawRing, rawBytes) ||
         (poolBytes > 0 && (sn.qsaPooledK.size < poolBytes || !write_buf(sn.qsaPooledK, poolBytes)))) {
       out.close();
       std::filesystem::remove(tmp, ec);
@@ -1476,7 +1482,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
                                              ? (isQwen4_ ? (c.hcCount * c.hidden) : c.hidden)
                                              : 0u);
   const uint64_t dsBytes = dspark_ ? dspark_->kv_snapshot_bytes(hdr.pos) : 0ull;
-  const uint64_t qsaRawBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * hdr.pos * 256u) : 0ull;
+  const uint64_t qsaRawBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * QsaRawRingRows * 256u) : 0ull;
   const uint64_t qsaPoolBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * (hdr.pos / 4u) * 256u) : 0ull;
   const uint64_t pleRingBytes = (isQwen4_ && qsaLayers_ > 0) ? sizeof(int32_t) * 2u : 0ull;
   if (hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
@@ -1504,9 +1510,9 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     gpu_.free(sn.dsparkKv);
     sn.dsparkKv = gpu_.alloc(dsBytes, "snapshot dspark kv");
   }
-  if (qsaRawBytes > 0 && sn.qsaRawK.size < qsaRawBytes) {
-    gpu_.free(sn.qsaRawK);
-    sn.qsaRawK = gpu_.alloc(qsaRawBytes, "snapshot qsa raw");
+  if (qsaRawBytes > 0 && sn.qsaRawRing.size < qsaRawBytes) {
+    gpu_.free(sn.qsaRawRing);
+    sn.qsaRawRing = gpu_.alloc(qsaRawBytes, "snapshot qsa raw ring");
   }
   if (qsaPoolBytes > 0 && sn.qsaPooledK.size < qsaPoolBytes) {
     gpu_.free(sn.qsaPooledK);
@@ -1532,7 +1538,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
       return false;
   if (dsBytes > 0 && !read_buf(sn.dsparkKv, dsBytes))
     return false;
-  if (qsaRawBytes > 0 && !read_buf(sn.qsaRawK, qsaRawBytes))
+  if (qsaRawBytes > 0 && !read_buf(sn.qsaRawRing, qsaRawBytes))
     return false;
   if (qsaPoolBytes > 0 && !read_buf(sn.qsaPooledK, qsaPoolBytes))
     return false;
