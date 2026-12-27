@@ -4,6 +4,7 @@ Model-specific architecture, vision pipeline, performance measurements, and tool
 
 - **Shifter GGUF (target + MTP + tokenizer):** [`chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF) (`Qwen4-35B-A3B-SHI4.gguf`, `20.06 GiB`)
 - **Native EXL3 Safetensors (direct load, zero conversion):** [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) (`4.17bpw_h5_ng8` ~`20.9 GiB` resident, and `3.17bpw_h4_ng8` ~`16.9 GiB` resident)
+- **Native EXL3 rates:** experts and `lm_head` support `2.0`, `2.5`, `3`, `4` and `5` bpw trellis decode (`2`/`2.5` require cooperative-matrix RDNA3+). CPU MTP-shortlist decode remains integer `3`/`4`/`5` bpw.
 - **Companion SSD Engram + Vision Projector:** [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`, `21.76 GB`, and `mmproj-F16.gguf`, `899 MB`)
 - **Upstream Base Model:** [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 - **Quick Start & API Docs:** [`../README.md`](../README.md) · [`../SERVING.md`](../SERVING.md) · [`../ARCHITECTURE.md`](../ARCHITECTURE.md)

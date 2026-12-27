@@ -528,6 +528,8 @@ void Checkpoint::decode_exl3_head_shortlist(const std::vector<uint32_t> &ids,
                                             std::vector<uint8_t> &outSq4,
                                             std::vector<uint16_t> &outScaleBf16) const {
   const Weight &hw = weight("text.output_head");
+  if (hw.exl3Half || hw.exl3Bits < 3u)
+    throw Error("EXL3 MTP shortlist decode supports integer 3/4/5 bpw output heads only");
   const uint32_t K = uint32_t(hw.k);
   const uint32_t N = uint32_t(hw.n);
   const uint32_t bits = hw.exl3Bits;
@@ -638,17 +640,27 @@ void Checkpoint::decode_head_shortlist(const std::vector<uint32_t> &ids, std::ve
   for (auto &x : th) x.join();
 }
 
-// Bits per weight of a natively executed EXL3 trellis [K/16, N/16, 16*bits]. The GEMV/GEMM shaders
-// exist for 3, 4 and 5 bits only; a fractional rate (e.g. 3.5 bits, width 56) or other widths would
-// be read with the wrong layout, so they are rejected instead of producing garbage.
-static uint32_t native_exl3_bits(const StTensor &tr, const std::string &name, uint64_t N, uint64_t K) {
+// Rate of a natively executed EXL3 trellis [K/16, N/16, 16*bits (+ 8 for half rates)].
+// The GEMV/GEMM shaders support integer 3/4/5 and 2/2.5 bpw; other widths (e.g. 3.5 bits, width 56)
+// would be read with the wrong layout, so they are rejected instead of producing garbage.
+struct Exl3Rate {
+  uint32_t bits = 0;
+  bool half = false;
+};
+
+static Exl3Rate native_exl3_rate(const StTensor &tr, const std::string &name, uint64_t N, uint64_t K) {
   if (tr.shape.size() != 3 || tr.shape[0] != K / 16u || tr.shape[1] != N / 16u)
     throw Error("EXL3 tensor " + name + " has an unexpected trellis shape");
   const uint64_t w = tr.shape[2];
-  if (w % 16u != 0 || w / 16u < 3u || w / 16u > 5u)
-    throw Error("EXL3 tensor " + name + ": " + std::to_string(double(w) / 16.0) +
-                " bits per weight; only 3, 4 and 5 bits are supported for experts and lm_head");
-  return uint32_t(w / 16u);
+  if (w == 32u) return {2u, false};
+  if (w == 40u) return {2u, true};
+  if (w % 16u == 0u && w / 16u >= 3u && w / 16u <= 5u) return {uint32_t(w / 16u), false};
+  throw Error("EXL3 tensor " + name + ": " + std::to_string(double(w) / 16.0) +
+              " bits per weight; only 2, 2.5, 3, 4 and 5 bits are supported for experts and lm_head");
+}
+
+static std::string exl3_rate_name(uint32_t bits, bool half) {
+  return std::to_string(bits) + (half ? ".5" : "");
 }
 
 void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
@@ -904,7 +916,9 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
     w.codec = Codec::EXL3;
     w.n = k.vocab;
     w.k = k.hidden;
-    w.exl3Bits = native_exl3_bits(tr, "lm_head", k.vocab, k.hidden);
+    const Exl3Rate rate = native_exl3_rate(tr, "lm_head", k.vocab, k.hidden);
+    w.exl3Bits = rate.bits;
+    w.exl3Half = rate.half;
     w.core = "text.output_head.trellis";
     w.suh = "text.output_head.suh";
     w.svh = "text.output_head.svh";
@@ -928,17 +942,17 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
       trVec.reserve(k.experts);
       suhVec.reserve(k.experts);
       svhVec.reserve(k.experts);
-      uint32_t bits = 0;
+      Exl3Rate rate{};
       for (uint32_t e = 0; e < k.experts; ++e) {
         std::string ep = hfPrefix + "mlp.experts." + std::to_string(e) + "." + sp.hfName;
         const auto &tr = st.at(ep + ".trellis");
         const auto &su = st.at(ep + ".suh");
         const auto &sv = st.at(ep + ".svh");
-        const uint32_t b = native_exl3_bits(tr, ep, sp.N, sp.K);
-        if (e == 0) bits = b;
-        else if (b != bits)
-          throw Error("EXL3 experts of " + hfPrefix + sp.hfName + " mix " + std::to_string(bits) + " and " +
-                      std::to_string(b) + " bits; one rate per projection is supported");
+        const Exl3Rate r = native_exl3_rate(tr, ep, sp.N, sp.K);
+        if (e == 0) rate = r;
+        else if (r.bits != rate.bits || r.half != rate.half)
+          throw Error("EXL3 experts of " + hfPrefix + sp.hfName + " mix " + exl3_rate_name(rate.bits, rate.half) +
+                      " and " + exl3_rate_name(r.bits, r.half) + " bits; one rate per projection is supported");
         trVec.push_back({tr.data, tr.size});
         suhVec.push_back({su.data, su.size});
         svhVec.push_back({sv.data, sv.size});
@@ -951,7 +965,8 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
       w.codec = Codec::EXL3;
       w.n = uint64_t(k.experts) * sp.N;
       w.k = sp.K;
-      w.exl3Bits = bits;
+      w.exl3Bits = rate.bits;
+      w.exl3Half = rate.half;
       w.core = wname + ".trellis";
       w.suh = wname + ".suh";
       w.svh = wname + ".svh";
@@ -1160,10 +1175,13 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   }
 
   double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
-  std::fprintf(stderr, "exl3: loaded %s (%u layers%s, experts=%ubpw, head=%ubpw) in %.2f s\n",
+  const auto &ew0 = weights_.at("text.layers.0.moe.experts.0.gate");
+  const auto &hw0 = weights_.at("text.output_head");
+  const std::string expRate = exl3_rate_name(ew0.exl3Bits, ew0.exl3Half);
+  const std::string headRate = exl3_rate_name(hw0.exl3Bits, hw0.exl3Half);
+  std::fprintf(stderr, "exl3: loaded %s (%u layers%s, experts=%sbpw, head=%sbpw) in %.2f s\n",
                dir.filename().c_str(), k.layers, hasMtp_ ? " + MTP" : "",
-               weights_.at("text.layers.0.moe.experts.0.gate").exl3Bits,
-               weights_.at("text.output_head").exl3Bits, sec);
+               expRate.c_str(), headRate.c_str(), sec);
 }
 
 // Load (or replace) the MTP weights from a standalone EXL3 safetensors file
@@ -1342,17 +1360,17 @@ void Checkpoint::load_mtp_into(const void *stStorePtr) {
       trVec.reserve(k.experts);
       suhVec.reserve(k.experts);
       svhVec.reserve(k.experts);
-      uint32_t bits = 0;
+      Exl3Rate rate{};
       for (uint32_t e = 0; e < k.experts; ++e) {
         std::string ep = hfP + "mlp.experts." + std::to_string(e) + "." + sp.hfName;
         const auto &tr = st.at(ep + ".trellis");
         const auto &su = st.at(ep + ".suh");
         const auto &sv = st.at(ep + ".svh");
-        const uint32_t b = native_exl3_bits(tr, ep, sp.N, sp.K);
-        if (e == 0) bits = b;
-        else if (b != bits)
-          throw Error("EXL3 experts of " + hfP + sp.hfName + " mix " + std::to_string(bits) + " and " +
-                      std::to_string(b) + " bits; one rate per projection is supported");
+        const Exl3Rate r = native_exl3_rate(tr, ep, sp.N, sp.K);
+        if (e == 0) rate = r;
+        else if (r.bits != rate.bits || r.half != rate.half)
+          throw Error("EXL3 experts of " + hfP + sp.hfName + " mix " + exl3_rate_name(rate.bits, rate.half) +
+                      " and " + exl3_rate_name(r.bits, r.half) + " bits; one rate per projection is supported");
         trVec.push_back({tr.data, tr.size});
         suhVec.push_back({su.data, su.size});
         svhVec.push_back({sv.data, sv.size});
@@ -1365,7 +1383,8 @@ void Checkpoint::load_mtp_into(const void *stStorePtr) {
       w.codec = Codec::EXL3;
       w.n = uint64_t(k.experts) * sp.N;
       w.k = sp.K;
-      w.exl3Bits = bits;
+      w.exl3Bits = rate.bits;
+      w.exl3Half = rate.half;
       w.core = wname + ".trellis";
       w.suh = wname + ".suh";
       w.svh = wname + ".svh";

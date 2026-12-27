@@ -10,8 +10,9 @@
 #include "exl3_common.glsl"
 
 layout(local_size_x = 256) in;
-layout(constant_id = 0) const uint BITS = 4;     // 3 or 4
+layout(constant_id = 0) const uint BITS = 4;     // 2, 3 or 4
 layout(constant_id = 1) const uint TM = 64;      // 64 or 128
+layout(constant_id = 3) const uint HALF = 0;     // 1 = half-integer rate (2.5 bpw)
 layout(constant_id = 2) const uint OUT_FP16 = 1;
 
 layout(push_constant, scalar) uniform P {
@@ -21,7 +22,7 @@ layout(push_constant, scalar) uniform P {
 
 const uint TN = 128u, KS = 64u;
 const uint KP_U32 = 18u; // 72 bytes/row (0-way bank conflict!)
-const uint TILE_U32 = 8u * BITS;
+const uint TILE_U32 = (HALF != 0u) ? 20u : ((BITS == 2u) ? 16u : 8u * BITS);
 const uint MT_MAX = (TM == 64u) ? 2u : 4u;
 
 shared uint Wp[TN * KP_U32];
@@ -106,6 +107,16 @@ void main() {
     k3_i2 = wrap_w((b1 + 20u) >> 5u, 24u);
     k3_s2 = (0u - (b1 + 21u)) & 31u;
   }
+  // Half-integer 2.5 bpw (BITS == 2, 20 words per 256-weight tile), following
+  // exllamav3 exl3_dq.cuh dq8_half<KA = 2>: odd positions carry one extra bit, so eight windows
+  // from an even position span two groups of four (24 bits each, at most two words per group).
+  uint h7lo = 0u, h7hi = 0u, h7s = 0u, h3lo = 0u, h3hi = 0u, h3s = 0u;
+  if (HALF != 0u) {
+    uint e7 = (((lane << 3u) >> 1u) + 4u) * 5u + 640u;
+    uint e3 = e7 - 10u;
+    h7lo = wrap_w((e7 - 24u) >> 5u, 20u); h7hi = wrap_w((e7 - 1u) >> 5u, 20u); h7s = (0u - e7) & 31u;
+    h3lo = wrap_w((e3 - 24u) >> 5u, 20u); h3hi = wrap_w((e3 - 1u) >> 5u, 20u); h3s = (0u - e3) & 31u;
+  }
   uint shuf4 = (lane + 31u) & 31u;
   uint clampL24 = min(lane, 23u);
 
@@ -122,7 +133,7 @@ void main() {
   uint ntw[4];
   [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
     U32 Tbuf = U32(wTileBase + uint64_t(kti) * kTileStepBytes);
-    ntw[kti] = (BITS == 4u) ? Tbuf.v[lane] : Tbuf.v[clampL24];
+    ntw[kti] = (BITS == 4u) ? Tbuf.v[lane] : (HALF != 0u ? Tbuf.v[min(lane, 19u)] : (BITS == 2u ? Tbuf.v[lane & 15u] : Tbuf.v[clampL24]));
   }
 
   for (uint kt = 0u; kt < KT; kt += 4u) {
@@ -141,6 +152,23 @@ void main() {
         uint s = (b >> 20u) | (a << 12u);
         store_i8_quads((s >> 8u) & 0xFFFFu, (s >> 4u) & 0xFFFFu, s & 0xFFFFu, b >> 16u,
                        (b >> 12u) & 0xFFFFu, (b >> 8u) & 0xFFFFu, (b >> 4u) & 0xFFFFu, b & 0xFFFFu,
+                       sg, lane, kti);
+      } else if (BITS == 2u && HALF == 0u) {
+        // Integer 2 bpw (exllamav3 dq8_aligned_2bits): two adjacent words per lane.
+        uint i1 = lane >> 1u;
+        uint i0 = (i1 + 15u) & 15u;
+        uint sh = ((~lane) & 1u) << 4u;
+        uint64_t m = (uint64_t(subgroupShuffle(ntw[kti], i0)) << 32ul) | uint64_t(subgroupShuffle(ntw[kti], i1));
+        uint t = uint(m >> sh);
+        store_i8_quads((t >> 14u) & 0xFFFFu, (t >> 12u) & 0xFFFFu, (t >> 10u) & 0xFFFFu, (t >> 8u) & 0xFFFFu,
+                       (t >> 6u) & 0xFFFFu, (t >> 4u) & 0xFFFFu, (t >> 2u) & 0xFFFFu, t & 0xFFFFu,
+                       sg, lane, kti);
+      } else if (HALF != 0u) {
+        uint t7, t;
+        { uint64_t m = (uint64_t(subgroupShuffle(ntw[kti], h7lo)) << 32ul) | uint64_t(subgroupShuffle(ntw[kti], h7hi)); t7 = uint(m >> h7s); }
+        { uint64_t m = (uint64_t(subgroupShuffle(ntw[kti], h3lo)) << 32ul) | uint64_t(subgroupShuffle(ntw[kti], h3hi)); t = uint(m >> h3s); }
+        store_i8_quads((t >> 8u) & 0xFFFFu, (t >> 5u) & 0xFFFFu, (t >> 3u) & 0xFFFFu, t & 0xFFFFu,
+                       (t7 >> 8u) & 0xFFFFu, (t7 >> 5u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu,
                        sg, lane, kti);
       } else {
         uint a = subgroupShuffle(ntw[kti], k3_i0);
@@ -161,7 +189,7 @@ void main() {
       if (TM == 128u && nt > 64u) nxa1 = ok1 ? V4(xBase1 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
       [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
         U32 Tbuf = U32(wTileBase + uint64_t(kn + kti) * kTileStepBytes);
-        ntw[kti] = (BITS == 4u) ? Tbuf.v[lane] : Tbuf.v[clampL24];
+        ntw[kti] = (BITS == 4u) ? Tbuf.v[lane] : (HALF != 0u ? Tbuf.v[min(lane, 19u)] : (BITS == 2u ? Tbuf.v[lane & 15u] : Tbuf.v[clampL24]));
       }
     }
 

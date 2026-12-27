@@ -12,6 +12,7 @@ layout(local_size_x = 128) in; // 4 waves of 32 lanes
 layout(constant_id = 0) const uint BITS = 4;       // 3, 4, or 5
 layout(constant_id = 1) const uint RESIDUAL = 1;   // 0 = 1-pass INT8, 1 = 2-pass residual (~16b act)
 layout(constant_id = 2) const uint OUT_FP16 = 0;
+layout(constant_id = 4) const uint HALF = 0;     // 1 = half-integer rate (BITS + 0.5), e.g. 2.5 bpw
 layout(constant_id = 3) const uint N_WAVES = 1;    // 1, 2, or 4 (K_WAVES = 4 / N_WAVES)
 
 layout(push_constant, scalar) uniform P {
@@ -21,7 +22,7 @@ layout(push_constant, scalar) uniform P {
 
 const uint K_WAVES = 4u / N_WAVES;
 const uint TILES_W = 8u / N_WAVES;
-const uint TILE_U32 = 8u * BITS;
+const uint TILE_U32 = (HALF != 0u) ? 20u : ((BITS == 2u) ? 16u : 8u * BITS);
 
 // Used only for BITS == 5 (4 tiles/group = 160 words/wave -> 2560 B LDS)
 shared uint s_tile[4][160];
@@ -78,6 +79,16 @@ void main() {
     k3_i0 = wrap_w((b1 - 16u) >> 5u, 24u);
     k3_i2 = wrap_w((b1 + 20u) >> 5u, 24u);
     k3_s2 = (0u - (b1 + 21u)) & 31u;
+  }
+  // Half-integer rate 2.5 bpw (BITS == 2, 20 words per 256-weight tile), from
+  // exllamav3 exl3_dq.cuh dq8_half<KA = 2>: odd positions carry one extra bit, so eight windows
+  // from an even position span two groups of four (24 bits each, at most two words per group).
+  uint h7lo = 0u, h7hi = 0u, h7s = 0u, h3lo = 0u, h3hi = 0u, h3s = 0u;
+  if (HALF != 0u) {
+    uint e7 = (((lane << 3u) >> 1u) + 4u) * 5u + 640u;
+    uint e3 = e7 - 10u;
+    h7lo = wrap_w((e7 - 24u) >> 5u, 20u); h7hi = wrap_w((e7 - 1u) >> 5u, 20u); h7s = (0u - e7) & 31u;
+    h3lo = wrap_w((e3 - 24u) >> 5u, 20u); h3hi = wrap_w((e3 - 1u) >> 5u, 20u); h3s = (0u - e3) & 31u;
   }
   uint k5_idx0 = 0u, k5_idx1 = 0u, k5_idx2 = 0u, k5_sh = 0u;
   if (BITS == 5u) {
@@ -148,6 +159,36 @@ void main() {
         acc_tile_dp4a(
           (t3 >> 9u) & 0xFFFFu, (t3 >> 6u) & 0xFFFFu, (t3 >> 3u) & 0xFFFFu, t3 & 0xFFFFu,
           (t7 >> 9u) & 0xFFFFu, (t7 >> 6u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu,
+          s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
+      }
+    } else if (BITS == 2u && HALF == 0u) {
+      // Integer 2 bpw (16 words per tile), exllamav3 dq8_aligned_2bits: eight windows span 30 bits
+      // of two adjacent words; lanes 16..31 mirror lanes 0..15.
+              uint i1 = lane >> 1u;
+        uint i0 = (i1 + 15u) & 15u;
+        uint sh = ((~lane) & 1u) << 4u;
+      U32 T = U32(rowTileBase);
+      uint tw[TILES_W];
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) tw[ni] = T.v[ni * 16u + (lane & 15u)];
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+        uint64_t m = (uint64_t(subgroupShuffle(tw[ni], i0)) << 32ul) | uint64_t(subgroupShuffle(tw[ni], i1));
+        uint t = uint(m >> sh);
+        acc_tile_dp4a(
+          (t >> 14u) & 0xFFFFu, (t >> 12u) & 0xFFFFu, (t >> 10u) & 0xFFFFu, (t >> 8u) & 0xFFFFu,
+          (t >> 6u) & 0xFFFFu, (t >> 4u) & 0xFFFFu, (t >> 2u) & 0xFFFFu, t & 0xFFFFu,
+          s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
+      }
+    } else if (HALF != 0u) {
+      U32 T = U32(rowTileBase);
+      uint tw[TILES_W];
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) tw[ni] = T.v[ni * 20u + min(lane, 19u)];
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+        uint t7, t;
+        { uint64_t m = (uint64_t(subgroupShuffle(tw[ni], h7lo)) << 32ul) | uint64_t(subgroupShuffle(tw[ni], h7hi)); t7 = uint(m >> h7s); }
+        { uint64_t m = (uint64_t(subgroupShuffle(tw[ni], h3lo)) << 32ul) | uint64_t(subgroupShuffle(tw[ni], h3hi)); t = uint(m >> h3s); }
+        acc_tile_dp4a(
+          (t >> 8u) & 0xFFFFu, (t >> 5u) & 0xFFFFu, (t >> 3u) & 0xFFFFu, t & 0xFFFFu,
+          (t7 >> 8u) & 0xFFFFu, (t7 >> 5u) & 0xFFFFu, (t7 >> 3u) & 0xFFFFu, t7 & 0xFFFFu,
           s1_0, s1_1, s1_2, s1_3, s2_0, s2_1, s2_2, s2_3, acc1[ni], acc2[ni]);
       }
     } else {

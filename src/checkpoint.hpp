@@ -41,7 +41,8 @@ struct Weight {
   std::string core, inputScale, outputScale, signs; // tensor names ("" if absent)
   std::string corrections;                          // SHI4P group corrections
   std::string suh, svh;                             // EXL3 input/output FP16 sign-scales
-  uint32_t exl3Bits = 0;                            // EXL3 bits per weight (3, 4, 5, ...)
+  uint32_t exl3Bits = 0;                            // EXL3 bits per weight (integer part)
+  bool exl3Half = false;                            // half-integer rate (2.5, 3.5): BITS + 0.5
   uint32_t ggmlType = 0;                            // Codec::GGML: ggml_type (18 IQ3_XXS, 21 IQ3_S, 22 IQ2_S)
   uint32_t ggmlRowBytes = 0;                        // Codec::GGML: bytes per row
   std::vector<Segment> segments;
