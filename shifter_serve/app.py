@@ -15,7 +15,7 @@ from compaction import (
     DEFAULT_START_TOKENS,
     DEFAULT_TARGET_TOKENS,
 )
-from shifter_serve.engine import DEFAULT_CACHE_DIR, FEED_CHUNK
+from shifter_serve.engine import DEFAULT_CACHE_DIR, FEED_CHUNK, MAX_DISK_PINS
 from shifter_serve import generation
 from shifter_serve.generation import Model
 from shifter_serve.http_api import Handler
@@ -62,6 +62,10 @@ def main():
                     help="Context positions whose KV may be held at once: the live conversation plus parked "
                          "conversations and pinned prefixes. Parked ones are dropped (oldest first) to stay "
                          "within it (default 0: the capacity)")
+    ap.add_argument("--disk-prefixes", type=int, default=MAX_DISK_PINS,
+                    help="System prompts (with their tools) kept in --cache-dir, least recently used dropped "
+                         "first. Give it one per agent that uses this server: a 17k-token prompt takes about "
+                         f"0.5 GB (default {MAX_DISK_PINS})")
     ap.add_argument("--worker-stall-timeout", type=float, default=0.0,
                     help="Kill and restart the engine worker after this many seconds without any reply "
                          "or progress while a request is pending (default 0: off)")

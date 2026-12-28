@@ -28,6 +28,7 @@ from .engine import (
     Engine,
     FEED_CHUNK,
     FG_SAVE_SLOT,
+    MAX_DISK_PINS,
     QWEN_EOS,
     WorkerFailure,
     WorkerInputError,
@@ -164,6 +165,7 @@ class Model:
                              spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              kv_budget=getattr(args, "kv_budget", 0),
+                             disk_prefixes=getattr(args, "disk_prefixes", MAX_DISK_PINS),
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
