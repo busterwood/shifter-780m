@@ -8,13 +8,15 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 
 QWEN_EOS = (248046, 248044)     # <|im_end|>, <|endoftext|>
 
 
 PIN_SLOTS = 2          # full KV+state slots in GPU VRAM for reusable system+tools prefixes
-MAX_DISK_PINS = 4      # max persistent prefix caches kept on disk
+MAX_DISK_PINS = 4      # default --disk-prefixes: persistent prefix caches kept on disk
+MISS_LOG_TOKENS = 2000 # log why a prompt had to read at least this many tokens
 PIN_MIN_TOKENS = 256   # ignore tiny background prompts (e.g. title generation)
 PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
@@ -95,6 +97,28 @@ def model_fingerprint(path):
     return h.hexdigest()[:32]
 
 
+def file_crc32(path):
+    crc = 0
+    with open(path, "rb") as f:
+        while True:
+            block = f.read(4 << 20)
+            if not block:
+                return crc
+            crc = zlib.crc32(block, crc)
+
+
+def common_prefix(a, b):
+    """Length of the common prefix of two token lists."""
+    lo, hi = 0, min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 def prefix_key(model_fp, tokens):
     h = hashlib.sha256()
     h.update(f"{model_fp}:{len(tokens)}:".encode())
@@ -140,7 +164,9 @@ class Engine:
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
-                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, device=""):
+                 preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, device="",
+                 disk_prefixes=MAX_DISK_PINS):
+        self.max_disk_pins = max(PIN_SLOTS, int(disk_prefixes))  # --disk-prefixes
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
@@ -661,20 +687,50 @@ class Engine:
                 return slot
         return min(self.pinned, key=lambda s: self.pinned[s]["last_used"])
 
-    def _write_meta(self, meta_path, tokens, updated):
+    def _write_meta(self, meta_path, tokens, updated, crc=None):
         tmp = meta_path + ".tmp"
+        meta = {"version": 1, "model_fp": self.model_fp, "pos": len(tokens),
+                "tokens": tokens, "updated": updated}
+        if crc is not None:
+            meta["crc32"] = crc
         with open(tmp, "w") as f:
-            json.dump({"version": 1, "model_fp": self.model_fp, "pos": len(tokens),
-                       "tokens": tokens, "updated": updated}, f)
+            json.dump(meta, f)
         os.replace(tmp, meta_path)
 
+    def _forget_disk_pin(self, key, why):
+        """Drop a persisted prefix that must not be used, and its files."""
+        rec = self.disk_pins.pop(key, None)
+        if rec is None:
+            return
+        sys.stderr.write(f"cache: discarded {key} ({why})\n")
+        for p in (rec["meta_path"], rec["kv_path"]):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    def _load_disk_pin(self, slot, key):
+        """Load a persisted prefix into a snapshot slot once its checksum matches."""
+        rec = self.disk_pins[key]
+        try:
+            if rec.get("crc32") is not None and file_crc32(rec["kv_path"]) != rec["crc32"]:
+                self._forget_disk_pin(key, "checksum mismatch")
+                return False
+        except OSError as e:
+            self._forget_disk_pin(key, f"unreadable: {e}")
+            return False
+        if self.call(op="load_snapshot", slot=slot, path=rec["kv_path"]).get("ok"):
+            return True
+        self.disk_pins.pop(key, None)
+        return False
+
     def _prune_disk_cache(self):
-        if len(self.disk_pins) <= MAX_DISK_PINS:
+        if len(self.disk_pins) <= self.max_disk_pins:
             return
         pinned_keys = {rec.get("key") for rec in self.pinned.values()}
         order = sorted(self.disk_pins.items(), key=lambda kv: kv[1]["updated"])
         for key, rec in order:
-            if len(self.disk_pins) <= MAX_DISK_PINS:
+            if len(self.disk_pins) <= self.max_disk_pins:
                 break
             if key in pinned_keys:
                 continue
@@ -696,15 +752,28 @@ class Engine:
             res = self.call(op="save_snapshot", slot=slot, path=kv_path)
             if not res.get("ok"):
                 return
+            crc = file_crc32(kv_path)
             now = time.time()
-            self._write_meta(meta_path, tokens, now)
+            self._write_meta(meta_path, tokens, now, crc)
             self.disk_pins[key] = {"tokens": list(tokens), "kv_path": kv_path,
-                                   "meta_path": meta_path, "updated": now}
+                                   "meta_path": meta_path, "updated": now, "crc32": crc}
             self._prune_disk_cache()
             mib = os.path.getsize(kv_path) / (1024 * 1024)
             sys.stderr.write(f"cache: saved pinned@{len(tokens)} to {kv_path} ({mib:.1f} MiB, {now - t0:.2f} s)\n")
         except OSError as e:
             sys.stderr.write(f"cache: save warning: {e}\n")
+
+    def _explain_read(self, prompt, reused):
+        """Log how far the closest saved state agrees with a prompt that must be read: a small
+        change near the start (a date, reordered tools) costs a whole read."""
+        saved = [("conversation", self.tokens)]
+        saved += [("checkpoint", t) for t in self.active.values()]
+        saved += [("prefix", r["tokens"]) for r in (*self.pinned.values(), *self.disk_pins.values())]
+        saved += [("session", r["tokens"]) for r in self.sessions.values()]
+        n, size, kind = max(((common_prefix(prompt, t), len(t), k) for k, t in saved if t),
+                            default=(0, 0, "none"))
+        sys.stderr.write(f"cache: reading {len(prompt) - reused} of {len(prompt)} tokens; closest saved "
+                         f"{kind} ({size} tokens) agrees up to token {n}\n")
 
     def _touch_disk_pin(self, key):
         rec = self.disk_pins.get(key)
@@ -713,7 +782,7 @@ class Engine:
         now = time.time()
         rec["updated"] = now
         try:
-            self._write_meta(rec["meta_path"], rec["tokens"], now)
+            self._write_meta(rec["meta_path"], rec["tokens"], now, rec.get("crc32"))
         except OSError:
             pass
 
@@ -741,23 +810,21 @@ class Engine:
                     continue
                 if prefix_key(self.model_fp, toks) != key:
                     continue
-                candidates.append((float(meta.get("updated", 0.0)), key, toks, kv_path, meta_path))
+                candidates.append((float(meta.get("updated", 0.0)), key, toks, kv_path, meta_path, meta.get("crc32")))
             except Exception:
                 continue
         candidates.sort(reverse=True)
-        for updated, key, toks, kv_path, meta_path in candidates:
+        for updated, key, toks, kv_path, meta_path, crc in candidates:
             self.disk_pins[key] = {"tokens": toks, "kv_path": kv_path,
-                                   "meta_path": meta_path, "updated": updated}
-        for _, key, toks, kv_path, _ in candidates[:PIN_SLOTS]:
+                                   "meta_path": meta_path, "updated": updated, "crc32": crc}
+        for _, key, toks, kv_path, _, _ in candidates[:PIN_SLOTS]:
             slot = self._choose_pin_slot()
             t0 = time.time()
-            res = self.call(op="load_snapshot", slot=slot, path=kv_path)
-            if res.get("ok"):
+            if self._load_disk_pin(slot, key):
                 self.pinned[slot] = {"tokens": list(toks), "key": key, "last_used": time.monotonic()}
                 mib = os.path.getsize(kv_path) / (1024 * 1024)
                 sys.stderr.write(f"cache: loaded pinned@{len(toks)} from {kv_path} ({mib:.1f} MiB, {time.time() - t0:.2f} s)\n")
-            else:
-                self.disk_pins.pop(key, None)
+        self._prune_disk_cache()
 
     def _session_pair(self, i):
         return SESSION_BASE_SLOT + 2 * i, SESSION_BASE_SLOT + 2 * i + 1
@@ -981,6 +1048,8 @@ class Engine:
                 if 0 < n < len(prompt) and n > best_len and prompt[:n] == toks:
                     best_len, best_pri, best_kind, best_ref = n, 2, kind, i
 
+        if len(prompt) - best_len >= MISS_LOG_TOKENS:
+            self._explain_read(prompt, best_len)
         if best_kind != "live":
             self._park_live(prompt, keep=best_ref if best_kind.startswith("session") else None)
         if best_kind in ("session", "session_split"):
@@ -994,8 +1063,8 @@ class Engine:
         elif best_kind == "disk":
             rec = self.disk_pins[best_ref]
             slot = self._choose_pin_slot()
-            res = self.call(op="load_snapshot", slot=slot, path=rec["kv_path"])
-            if res.get("ok"):
+            self.pinned.pop(slot, None)  # a load that fails can leave the slot half written
+            if self._load_disk_pin(slot, best_ref):
                 self.pinned[slot] = {"tokens": list(rec["tokens"]), "key": best_ref,
                                      "last_used": time.monotonic()}
                 self.call(op="restore", slot=slot)
@@ -1004,7 +1073,6 @@ class Engine:
                 self.active = {}
                 self.last_cache = f"disk@{done}"
             else:
-                self.disk_pins.pop(best_ref, None)
                 self.call(op="reset")
                 done = 0
                 self.active = {}

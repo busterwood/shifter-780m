@@ -24,6 +24,7 @@ Key `serve.py` flags:
 - `--device INDEX|NAME` (select a Vulkan device by zero-based index or case-insensitive name substring; default: automatic integrated/discrete GPU selection)
 - `--image-max-tokens 4096` (max visual tokens per image before `smart_resize` downscaling)
 - `--cache-dir ~/.cache/shifter-780m` (set empty `""` to disable disk prefix cache persistence)
+- `--disk-prefixes 4` (system prompts, with their tools, kept in `--cache-dir`; with more agents than this, each one evicts another's and reads its prompt again. About 0.5 GB for a 17k-token prompt)
 - `--spec-k N`, `--mtp-vocab V` (`--spec-k 0` disables speculative decoding)
   - **Non-English text:** with `--mtp-vocab V` the MTP draft only picks from the first `V` token ids, which follow
     the BPE merge order and favour English and code. On Italian prose (Qwen4 EXL3, `--spec-k 1`, greedy, 400 tokens)
