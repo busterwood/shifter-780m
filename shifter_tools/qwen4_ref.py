@@ -2,18 +2,14 @@
 """Exact NumPy float64 reference oracle for Shifter Qwen4-35B-A3B (SHI4 + I8 + SSD PLE engram).
 
 Computes exact float64 decode outputs for comparison against build/engine:
-  .venv/bin/python tools/qwen4_ref.py --model MODEL.gguf --engram ENGRAM.gguf_file --ids 5,22,39 [--mtp]
+  .venv/bin/python -m shifter_tools.qwen4_ref --model MODEL.gguf --engram ENGRAM.gguf_file --ids 5,22,39 [--mtp]
 """
 import argparse
 import json
-import mmap
-import os
 import struct
-import sys
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import sqref  # noqa: E402
+from shifter_serve import sqref
 
 
 def hadamard_blocks(x, blk):

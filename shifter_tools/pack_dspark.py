@@ -9,13 +9,11 @@ import glob
 import json
 import os
 import struct
-import sys
 import time
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import sqref  # noqa: E402
+from shifter_serve import sqref
 
 GGML_F32 = 0
 GGML_I8 = 24
@@ -73,7 +71,7 @@ def build_shortlist(tok_path, unpadded_vocab, limit=65536):
                    | {int(i) for i in range(min(512, unpadded_vocab))})
     counts = Counter()
     patterns = [
-        "src/**/*.cpp", "src/**/*.hpp", "src/shaders/*.comp", "tools/*.py",
+        "src/**/*.cpp", "src/**/*.hpp", "src/shaders/*.comp", "shifter_tools/*.py",
         "models/inkling2/*.py", "models/inkling2/*.md", "*.md",
     ]
     files = []

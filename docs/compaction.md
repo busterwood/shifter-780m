@@ -2,7 +2,7 @@
 
 Status: **Phase 1B measured · Phase 2 & Phase 3 implemented & verified**
 
-This document translates the Shifter-780M transparent context compaction architecture into a concrete implementation and evaluation plan grounded in the current codebase (`serve.py`, `src/serve.cpp`, `src/model.hpp`, `src/model.cpp`, `src/qwen4.cpp`) and LXA integration (`lexell/lib/openai.lxl`, `lexell/cmd/lxa_compact.lxl`, `lexell/cmd/lxa_store.lxl`).
+This document translates the Shifter-780M transparent context compaction architecture into a concrete implementation and evaluation plan grounded in the current codebase (`shifter_serve/`, `src/serve.cpp`, `src/model.hpp`, `src/model.cpp`, `src/qwen4.cpp`) and LXA integration (`lexell/lib/openai.lxl`, `lexell/cmd/lxa_compact.lxl`, `lexell/cmd/lxa_store.lxl`).
 
 ---
 
@@ -17,7 +17,7 @@ This document translates the Shifter-780M transparent context compaction archite
   2. Shifter should also emit `prompt_tokens_details.cached_tokens` and `completion_tokens_details.reasoning_tokens` in `usage`.
 
 ### 1.2 Shifter State, Prefix Caching, and Preemption Surfaces
-- **HTTP/control layer (`serve.py`):**
+- **HTTP/control layer (`shifter_serve/`):**
   - `Engine` drives a single `build/engine --serve` stdio JSON-lines worker under `Engine.lock`.
   - Four prefix tiers already exist (`live`, `active` state-only slots `2..4`, `pinned` GPU KV+state slots `0..1` capped at `PIN_MAX_TOKENS = 32768`, and `disk_pins`).
   - `Engine.run_ephemeral` currently only saves/restores `live` state when `0 < len(self.tokens) <= 32768`; longer conversations are reset on ephemeral requests. (Phase 3 candidate/active state work must not break active-state preservation.)
@@ -32,14 +32,14 @@ This document translates the Shifter-780M transparent context compaction archite
 
 ### 1.3 Qwen4 Chat Template Constraints (`chat_template.jinja`)
 - Reorders contiguous text-only `role == "tool"` messages to match the preceding `assistant` message's `tool_calls[].id` order.
-- Preserves `reasoning_content` across turns by default (`preserve_thinking=true` in `serve.py`) so historical KV prefixes stay valid.
+- Preserves `reasoning_content` across turns by default (`preserve_thinking=true` in `shifter_serve/generation.py`) so historical KV prefixes stay valid.
 - Renders `tool` messages as `<|im_start|>tool\n{content}\n<|im_end|>\n` without rendering `tool_call_id` into text; `tool_call_id` is still required by the template's ordering pass and by OpenAI semantics.
 
 ---
 
 ## 2. Phased Implementation Architecture
 
-### Phase 2: Synchronous Deterministic Turn Compaction (`compaction.py` + `serve.py`)
+### Phase 2: Synchronous Deterministic Turn Compaction (`shifter_serve/compaction.py` + `shifter_serve/generation.py`)
 Opt-in via CLI flags (default `--compaction off`):
 - `--compaction {off,mask,bg_mask}` (default `off`)
 - `--compact-start-tokens 24576` — start compacting once effective context reaches this threshold (hard ceiling in `bg_mask` mode).
@@ -100,13 +100,13 @@ For tool responses inside compacted turns (`index < k`) whose original size exce
 ---
 
 ### Phase 1B & Phase 3 Measured Results (`qwen4-exl3-4.17bpw`, Radeon 780M)
-- **Phase 1B Context Curves (`tools/bench_ctx_curve.py`):**
+- **Phase 1B Context Curves (`shifter_tools/bench_ctx_curve.py`):**
   - Full prefill: `1,014.8 tok/s` @ `4K`, `988.4 tok/s` @ `8K`, `952.3 tok/s` @ `16K`, `930.8 tok/s` @ `24K`, `915.9 tok/s` @ `32K`.
   - Incremental `2K` prefill: `975.0 tok/s` @ `2K->4K` down to `838.1 tok/s` @ `30K->32K` (`-14%`).
   - Decode: `23.95 -> 23.52 tok/s` (1-tok) and `41.49 -> 43.50 tok/s` (MTP `K=3`) across `4K..32K`.
   - GPU `snapshot(kv=True)` / `restore`: `39.40 ms` / `14.68 ms` @ `16K`, `79.44 ms` / `25.27 ms` @ `32K`.
-- **Phase 3 (`bg_mask`, implemented in `src/model.cpp`, `src/serve.cpp`, `compaction.py`, `serve.py`):**
-  - Added `free_snapshot` and `mem_info` stdio ops in C++ plus `CAND_SLOT`/`FG_SAVE_SLOT` preemptible background prefill, conversation-growth catch-up, and atomic promotion in `serve.py`.
+- **Phase 3 (`bg_mask`, implemented in `src/model.cpp`, `src/serve.cpp`, `shifter_serve/compaction.py`, `shifter_serve/generation.py`):**
+  - Added `free_snapshot` and `mem_info` stdio ops in C++ plus `CAND_SLOT`/`FG_SAVE_SLOT` preemptible background prefill, conversation-growth catch-up, and atomic promotion in `shifter_serve/generation.py`.
   - Background candidates are tracked **per conversation session key**: an interleaved conversation (title request, another client, LXA compaction probe) updates only its own recorded state and revision, so it cannot abandon an in-flight candidate for the main session.
   - Verified on `qwen4-exl3-4.17bpw`: background candidate prefill preempted cleanly (`3s` gap, foreground restored `23,125` cached tokens with `6.605s` TTFT), resumed from `pos=3662` with catch-up to `19,810`, atomically promoted (`background_compaction_tokens=19,220`), and served `turn_7` (`30,623` original -> `23,553` effective) with `19,810` cached tokens (`8.767s` TTFT, `constraint_ok=true`).
 
@@ -121,7 +121,7 @@ For tool responses inside compacted turns (`index < k`) whose original size exce
 
 To measure whether compaction helps or hurts — both speed and agent quality — evaluation is split into **three tiers**:
 
-### Tier A: Deterministic Offline Replay & Unit Verification (`tests/test_compaction.py` + `tools/eval_compaction.py`)
+### Tier A: Deterministic Offline Replay & Unit Verification (`tests/test_compaction.py` + `shifter_tools/eval_compaction.py`)
 Runs without GPU contention on synthetic and captured multi-turn OpenAI/LXA coding transcripts:
 1. **Structural correctness:**
    - System prompt, tools, all user messages, active turn, and final assistant responses preserved verbatim.
@@ -131,13 +131,13 @@ Runs without GPU contention on synthetic and captured multi-turn OpenAI/LXA codi
    - Measures `original_tokens`, `effective_tokens`, `compression_ratio`, `sawtooth_rebuilds`, `simulated_prefix_reuse_rate` (`cached_tokens / effective_tokens`), and `estimated_prefill_ms` using a parameterized throughput curve (`1000 tok/s @ 4K` -> `625 tok/s @ 28K`).
    - Compares: (a) No compaction, (b) Naive un-sticky sliding masking (shows KV cache thrashing!), (c) Sticky sawtooth turn masking (`--compaction mask`).
 
-### Tier B: Server-Level Replay Benchmark (`tools/eval_compaction.py --live-url ...`)
-Replays realistic 20–40 turn coding-agent traces (e.g. LXA-style sessions with `read_file`, `rg`, `build`, `test` outputs reaching 32K–64K tokens) against `serve.py` with `--compaction off` vs `--compaction mask --report-effective-usage`:
+### Tier B: Server-Level Replay Benchmark (`shifter_tools/eval_compaction.py --live-url ...`)
+Replays realistic 20–40 turn coding-agent traces (e.g. LXA-style sessions with `read_file`, `rg`, `build`, `test` outputs reaching 32K–64K tokens) against `shifter-serve` with `--compaction off` vs `--compaction mask --report-effective-usage`:
 - Measures actual **TTFT (ms)**, **prefill tokens/sec**, **decode tokens/sec**, **total wall-clock inference time**, **cache hit distribution (`live@N` vs `miss`)**, **peak RSS/VRAM**, and **number of LXA-equivalent foreground compactions avoided**.
 - Also verifies **next-token / constrained answer retention**: injects factual constraints early in Turn 1 (e.g., *"Do not introduce external dependencies; return exit code 2 on bad input"*), fills Turns 2–15 with 30K tokens of noisy tool output, and checks whether the model still obeys Turn 1 constraints and answers recall probes accurately.
 
 ### Tier C: End-to-End Coding Agent Benchmark (`lexell-agent-eval` + real multi-turn LXA tasks)
-Runs LXA against `serve.py` (`--compaction off` vs `--compaction mask --report-effective-usage`) on multi-step coding tasks (extending `lexell-agent-eval` with multi-turn debugging/refactoring tasks that naturally exceed 32K tokens):
+Runs LXA against `shifter-serve` (`--compaction off` vs `--compaction mask --report-effective-usage`) on multi-step coding tasks (extending `lexell-agent-eval` with multi-turn debugging/refactoring tasks that naturally exceed 32K tokens):
 - **Task success rate & test pass rate** (correctness).
 - **Re-read / extra tool-call overhead** (how often the agent re-reads a previously masked file vs total steps).
 - **Constraint retention rate** (explicit early user constraints respected at final edit).
@@ -150,7 +150,7 @@ Runs LXA against `serve.py` (`--compaction off` vs `--compaction mask --report-e
 Evaluating the *Incremental Turn Backbriefs* architectural notes against measured Radeon 780M performance (`~916–1,015 tok/s` prefill vs `~24 tok/s` 1-tok / `~41 tok/s` MTP decode):
 
 1. **Adopted immediately (zero LLM decode cost):**
-   - **Deterministic evidence preservation:** `extract_tool_evidence` in `compaction.py` retains exit codes, test pass/fail/skip counts, compiler/runtime errors, and benchmark metrics verbatim inside masked placeholders instead of discarding them.
+   - **Deterministic evidence preservation:** `extract_tool_evidence` in `shifter_serve/compaction.py` retains exit codes, test pass/fail/skip counts, compiler/runtime errors, and benchmark metrics verbatim inside masked placeholders instead of discarding them.
    - **Separation of preparation from activation:** `bg_mask` already prepares `CAND_SLOT` before activating it at sawtooth boundaries rather than mutating the prefix on every turn.
 2. **Where Radeon 780M hardware constrains LLM backbriefing:**
    - One token of decode (`~24–42 ms`) costs **~25–42 tokens of prefill** (`~1 ms/tok`). Generating a `250`-token LLM backbrief (`~6–10s` decode + `~2–4s` prefill) only breaks even if it saves `>= ~10,000` cumulative prefill tokens across subsequent KV rebuilds, and on `50–64 GiB` shared memory an extra ephemeral decode + KV snapshot must respect SSD Engram page-cache pressure.

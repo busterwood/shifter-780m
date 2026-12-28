@@ -60,6 +60,8 @@ make -j$(nproc)                                   # builds build/engine + SPIR-V
 uv sync
 ```
 
+The Python server is a standard installable package: `uv sync` installs the `shifter_serve` package (editable) and its dependencies into `.venv`, providing the `shifter-serve` CLI and `python -m shifter_serve`. Without uv, `python -m venv .venv && .venv/bin/pip install -e .` works the same way.
+
 ### 2. Download a model from Hugging Face
 
 #### Option A: Qwen4-35B-A3B (Headline — Text + Vision + SSD Engram)
@@ -86,7 +88,7 @@ Or run **EXL3 safetensors directly** (faster decode, ~1.5 GiB smaller VRAM footp
 ```sh
 .venv/bin/hf download turboderp/Qwen4-35B-A3B-exl3 \
   --revision 4.17bpw_h5_ng8 --local-dir models/qwen4-exl3-4.17bpw
-.venv/bin/python serve.py --model models/qwen4-exl3-4.17bpw
+.venv/bin/shifter-serve --model models/qwen4-exl3-4.17bpw
 # or equivalently: ./scripts/serve-qwen4-exl3.sh
 ```
 
@@ -172,8 +174,8 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 ## Everyday Server Highlights
 
-- **Zero-config auto-detection:** `serve.py` picks the right architecture, tokenizer, chat template, tool-call parser, speculative drafter defaults (`--spec-k 3` for Qwen4/Qwen3.6, `--spec-k 7` for Inkling + DSpark), and companion `mmproj-F16.gguf` / engram files automatically.
-- **Vulkan device selection:** On multi-device systems, pass `--device INDEX` (zero-based) or `--device NAME` to `serve.py` or `build/engine`; the default remains automatic integrated/discrete GPU selection. See [`SERVING.md`](SERVING.md) for name matching and error behavior.
+- **Zero-config auto-detection:** `shifter-serve` picks the right architecture, tokenizer, chat template, tool-call parser, speculative drafter defaults (`--spec-k 3` for Qwen4/Qwen3.6, `--spec-k 7` for Inkling + DSpark), and companion `mmproj-F16.gguf` / engram files automatically.
+- **Vulkan device selection:** On multi-device systems, pass `--device INDEX` (zero-based) or `--device NAME` to `shifter-serve` or `build/engine`; the default remains automatic integrated/discrete GPU selection. See [`SERVING.md`](SERVING.md) for name matching and error behavior.
 - **Responsive desktop while generating:** Runs on a dedicated low-priority Vulkan async-compute queue (`VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR`), keeping your compositor smooth even during 4,000-token prefills.
 - **Instant multi-turn reuse (4-tier KV prefix cache):** Reuses live GPU state, GPU snapshots, pinned system prompts, and disk caches (`~/.cache/shifter-780m/`), including collision-free `(image_token_id, sha256)` prefix matching across Qwen4 image turns.
 - **Prefill progress heartbeats:** Streaming `/v1/chat/completions` emits an OpenAI-compatible `"prefill"` progress chunk roughly every `0.5` seconds during long prefills (`done`, `total`, `tok_s`, `eta_s`), so coding agents know prefill progress and don't time out waiting for the first token.
@@ -190,10 +192,12 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   - **[`docs/qwen36.md`](docs/qwen36.md)** — Qwen3.6-35B-A3B (`qwen35`) benchmarks vs. `llama.cpp`, MTP verifier breakdown, and checkpoint spec ([HF](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)).
   - **[`docs/gguf.md`](docs/gguf.md)** — Qwen4-35B-A3B from llama.cpp GGUF quants (Unsloth `UD-*`): supported types, the `gemv_iq` / `gemm_iq` / `gemm_iqh` kernels, bit-exact tests, results on a 24 GB 780M.
 - **Serving & internals:**
-  - **[`SERVING.md`](SERVING.md)** — Full `serve.py` & `build/engine` CLI flags, thinking/sampling parameters, Qwen4 image API details, OpenAI SSE `"prefill"` extension schema, and OpenCode (`opencode.json`) configuration.
+  - **[`SERVING.md`](SERVING.md)** — Full `shifter-serve` & `build/engine` CLI flags, thinking/sampling parameters, Qwen4 image API details, OpenAI SSE `"prefill"` extension schema, and OpenCode (`opencode.json`) configuration.
   - **[`PERFORMANCE.md`](PERFORMANCE.md)** — Detailed benchmarks against `llama.cpp` Vulkan, kernel timings, and accuracy gates.
   - **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — Shared RDNA3 pure-Vulkan shader design, sparse paged KV, and optional HSA add-in.
   - **[`INT4.md`](INT4.md)** — Experimental native INT4 WMMA (`v_wmma_i32_16x16x16_iu4`) HIP/HSA path and quantization ablations.
+- **Development tools:**
+  - **[`docs/tools.md`](docs/tools.md)** — The `shifter_tools` package: reference oracles, checkpoint packers, verifiers, MTP-vocabulary builders, and inspection helpers, run via `python -m shifter_tools.<tool>`.
 
 ---
 

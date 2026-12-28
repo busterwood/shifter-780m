@@ -6,10 +6,13 @@ import struct
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from build_qwen4_cyrillic_vocab import BYTE_DECODER
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import build_qwen36_cyrillic_vocab as v
+from shifter_tools.build_qwen4_cyrillic_vocab import BYTE_DECODER  # noqa: E402
+
+from shifter_tools import build_qwen36_cyrillic_vocab as v  # noqa: E402
 
 
 class Tests(unittest.TestCase):

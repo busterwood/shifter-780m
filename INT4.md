@@ -33,10 +33,10 @@ instruction-rate ratio once both kernels are load-bound.
   corrections and both scales to the CPU reference (Vulkan and HSA ports);
   ~580x faster. Mean fit error 8.5% (max 9.6%), as Shifter's own SHI4.
 - The BF16 -> model-map row mapping is validated against the official SQ4
-  checkpoint (`tools/check_mapping.py`, cosine 0.997-0.99996). The official
+  checkpoint (`shifter_tools/check_mapping.py`, cosine 0.997-0.99996). The official
   checkpoint has many zeroed rows in layer 0 (560 of 1024 gate/up rows of
   expert 0, 106 GDN q/k rows); the BF16 model has none.
-- `tools/assemble_shi4.py` builds GGUFs in the same `qwen35-mapped-sq` profile
+- `shifter_tools/assemble_shi4.py` builds GGUFs in the same `qwen35-mapped-sq` profile
   with codec `shi4-g8-planar-v1`:
   - `models/Qwen3.6-35B-A3B-SHI4.gguf` (20.9 GB): all projections SHI4.
   - `models/Qwen3.6-35B-A3B-SHI4-experts.gguf`: SHI4 routed experts, the
@@ -46,7 +46,7 @@ instruction-rate ratio once both kernels are load-bound.
   prefill GEMM (A8), and the A4 three-product profile (`--a4`). All checked:
   teacher-forced layers within 4e-3 of the float64 oracle (FP16 KV in the
   attention layers, ~1e-6 elsewhere); A4 projections within 3e-7 of a numpy
-  reference (`tools/a4ref.py`).
+  reference (`shifter_tools/a4ref.py`).
 
 ## 3. Quality (WikiText-2 test, ctx 512, first 80 chunks, 20,480 scored tokens)
 

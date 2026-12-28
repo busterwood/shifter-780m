@@ -1,5 +1,5 @@
 # MTP draft shortlist order for ENGINE_MTP_VOCAB_FILE: one token id per line, best first.
-# Built by tools/build_mtp_vocab.py from: ita_news_2023_1M-sentences.txt (0.15), ita_wikipedia_2021_1M-sentences.txt (0.15), itconv.txt (0.25), agent.txt (0.15), code.txt (0.15), it_full.txt (0.15); default-order prior alpha=0.004.
+# Built by shifter_tools.build_mtp_vocab from: ita_news_2023_1M-sentences.txt (0.15), ita_wikipedia_2021_1M-sentences.txt (0.15), itconv.txt (0.25), agent.txt (0.15), code.txt (0.15), it_full.txt (0.15); default-order prior alpha=0.004.
 11
 13
 220

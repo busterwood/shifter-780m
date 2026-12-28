@@ -1,14 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "shifter-780m"
 version = "0.0.0"
+description = "Pure-Vulkan LLM + vision engine and OpenAI-compatible server for AMD Zen 4 APUs (Radeon 780M / gfx1103, Mesa RADV)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "numpy",
     "tokenizers<1",
     "jinja2",
     "pillow",
+    # Provides the `hf` download CLI (the server itself never imports it).
+    # Kept as a hard dependency because `tokenizers` requires huggingface-hub
+    # unconditionally, so an optional extra would not remove it from the install.
     "huggingface-hub",
 ]
 
-[tool.uv]
-package = false
+[project.scripts]
+shifter-serve = "shifter_serve.app:main"
+
+[tool.setuptools]
+packages = ["shifter_serve", "shifter_tools"]

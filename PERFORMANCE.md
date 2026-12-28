@@ -23,11 +23,11 @@ Measured 2026-12-02 (decode numbers vary by ~3% with desktop load).
 
 Uses the checkpoint's built-in `mtp.layers.0` (`blk.40`, `845 MiB` INT8 + `1`
 extra KV layer) and frequency-ranked `mtp_proposal.token_ids` shortlist
-(`--spec-k 3 --mtp-vocab 65536`, default in `serve.py`). Exact greedy matching
+(`--spec-k 3 --mtp-vocab 65536`, default in `shifter_serve`). Exact greedy matching
 at `temperature = 0` and exact lossless Leviathan rejection sampling at
 `temperature > 0`:
 
-- **Short-context coding (`serve.py`, `temp=0.6`, streaming):** **51.7 tok/s** (`3.46 tok/rnd`, 83.1% accept) on fresh code generation, **54.9 tok/s** (`3.83 tok/rnd`, 95.7% accept) on code edits.
+- **Short-context coding (`shifter-serve`, `temp=0.6`, streaming):** **51.7 tok/s** (`3.46 tok/rnd`, 83.1% accept) on fresh code generation, **54.9 tok/s** (`3.83 tok/rnd`, 95.7% accept) on code edits.
 - **1K technical markdown (`ids1000.txt`, greedy):** **49.7 tok/s** (`3.32 tok/rnd`, 81.5% accept) vs `27.3 tok/s` baseline (**1.82×**).
 - **10K OpenCode sessions (`opencode run`, `pinned@9984` / `live@10249`):** **35.5 – 47.1 tok/s** (`2.79–3.67 tok/rnd`) vs `~25 tok/s` baseline (**1.42–1.88×**).
 - **8K high-entropy prose (`ids8000.txt`, greedy):** **36.4 tok/s** at `K=3, 65K` (up from `29.9–33.3 tok/s` pre-pass; up to `38.1 tok/s` with `K=4` adaptive) vs `25.8 tok/s` baseline (**1.41–1.48×**), and **48.8–51.0 tok/s** on short/medium prompts (`ids1000[:64]` / Paris `gen 256` with `K=4` adaptive).

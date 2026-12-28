@@ -16,8 +16,7 @@ import re
 import struct
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import sqref  # noqa: E402
+from shifter_serve import sqref
 
 ALIGN = 32
 GGML_I8, GGML_BF16 = 24, 30

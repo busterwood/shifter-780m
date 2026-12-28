@@ -2,7 +2,7 @@
 """Dump a GGUF v3 header: metadata (long values abbreviated) and tensor table.
 
 Works on a truncated file as long as the header itself is complete.
-Usage: gguf_dump.py FILE [--tensors] [--full KEY...]
+Usage: python -m shifter_tools.gguf_dump FILE [--tensors] [--full KEY...]
 """
 import struct
 import sys
@@ -70,4 +70,5 @@ def main():
         print(f"type {t:#x}: {c} tensors")
 
 
-main()
+if __name__ == "__main__":
+    main()

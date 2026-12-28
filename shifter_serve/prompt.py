@@ -6,7 +6,7 @@ import math
 import os
 import urllib.request
 
-from .paths import sqref
+from . import sqref
 
 
 DEFAULT_IMAGE_MIN_PIXELS = 65536

@@ -14,17 +14,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import sys
 import time
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-
-import compaction  # noqa: E402
+from shifter_serve import compaction
 
 
 # Piecewise-linear prefill throughput model based on observed Radeon 780M Qwen4 curve:

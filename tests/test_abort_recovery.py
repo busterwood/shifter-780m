@@ -12,7 +12,7 @@ import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import compaction  # noqa: E402
+from shifter_serve import compaction  # noqa: E402
 import shifter_serve.engine as serve_engine
 import shifter_serve.generation as serve_generation
 import shifter_serve.http_api as serve_http_api

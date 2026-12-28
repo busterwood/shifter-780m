@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""CLI path, default, and import-side-effect checks for serve.py."""
+"""CLI path, default, and import-side-effect checks for the shifter-780m server.
+
+The server is reached through the installed entry points (``shifter-serve``
+console script or ``python -m shifter_serve``), both of which call
+:func:`shifter_serve.app.main`.
+"""
 
 import contextlib
 import io
@@ -14,11 +19,11 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVE_SCRIPT = ROOT / "serve.py"
+APP_MODULE = ROOT / "shifter_serve" / "app.py"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import serve  # noqa: E402
+import shifter_serve.app as serve  # noqa: E402
 
 HELP_FLAGS = ("--model", "--engine", "--cache-dir", "--device")
 
@@ -50,30 +55,30 @@ os.nice = record_nice
 
 def fake_popen(*args, **kwargs):
     report["popen"] += 1
-    raise RuntimeError("serve import started a subprocess")
+    raise RuntimeError("server import started a subprocess")
 
 subprocess.Popen = fake_popen
 
 def fake_thread_start(self):
     report["thread_starts"] += 1
-    raise RuntimeError("serve import started a thread")
+    raise RuntimeError("server import started a thread")
 
 threading.Thread.start = fake_thread_start
 
 def fake_server_init(self, *args, **kwargs):
     report["servers"] += 1
-    raise RuntimeError("serve import constructed a server")
+    raise RuntimeError("server import constructed a server")
 
 socketserver.TCPServer.__init__ = fake_server_init
 
 error = None
 try:
-    import serve
+    import shifter_serve.app
 except BaseException as exc:
     error = "%s: %s" % (type(exc).__name__, exc)
 
 report["error"] = error
-report["module_file"] = getattr(sys.modules.get("serve"), "__file__", None)
+report["module_file"] = getattr(sys.modules.get("shifter_serve.app"), "__file__", None)
 report["threads_after"] = threading.active_count()
 report["nice_after"] = real_nice(0)
 print(json.dumps(report))
@@ -92,9 +97,13 @@ def chdir(path):
 
 class TestServeHelp(unittest.TestCase):
     def run_help(self, cwd):
+        # PYTHONPATH makes the package importable from any cwd, mirroring an
+        # installed distribution (where the console script / -m always resolve).
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
         return subprocess.run(
-            [sys.executable, str(SERVE_SCRIPT), "--help"],
-            cwd=str(cwd), capture_output=True, text=True, timeout=60,
+            [sys.executable, "-m", "shifter_serve", "--help"],
+            cwd=str(cwd), capture_output=True, text=True, timeout=60, env=env,
         )
 
     def assert_help(self, result):
@@ -107,7 +116,7 @@ class TestServeHelp(unittest.TestCase):
     def test_help_from_repo_root(self):
         self.assert_help(self.run_help(ROOT))
 
-    def test_help_with_absolute_path_from_other_cwd(self):
+    def test_help_from_other_cwd(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assert_help(self.run_help(tmp))
 
@@ -137,7 +146,7 @@ class TestServeDefaults(unittest.TestCase):
             with mock.patch.object(module, "Model", FakeModel), \
                     mock.patch.object(module, "ThreadingHTTPServer", FakeServer), \
                     mock.patch.object(os, "nice", return_value=0), \
-                    mock.patch.object(sys, "argv", ["serve.py", *argv]), \
+                    mock.patch.object(sys, "argv", ["shifter-serve", *argv]), \
                     contextlib.redirect_stderr(io.StringIO()):
                 serve.main()
         finally:
@@ -192,7 +201,7 @@ class TestServeImport(unittest.TestCase):
         self.assertEqual(report["threads_after"], report["threads_before"])
         self.assertEqual(report["nice_after"], report["nice_before"])
         self.assertIsNotNone(report["module_file"])
-        self.assertEqual(Path(report["module_file"]).resolve(), SERVE_SCRIPT.resolve())
+        self.assertEqual(Path(report["module_file"]).resolve(), APP_MODULE.resolve())
 
     def test_import_from_repo_root_has_no_side_effects(self):
         self.assert_clean_import(self.probe_import(ROOT))

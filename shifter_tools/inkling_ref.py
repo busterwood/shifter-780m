@@ -5,13 +5,10 @@ Usage:
   inkling_ref.py MODEL.gguf --ids 371,151451,149879,151194,149884 [--mode a8|float] [--gen 8] [--trace OUT.npy]
 """
 import argparse
-import os
-import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import sqref  # noqa: E402
+from shifter_serve import sqref
 
 
 def rms_norm(x, w=None, eps=1e-6):

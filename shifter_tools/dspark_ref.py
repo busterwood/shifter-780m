@@ -8,16 +8,12 @@ under FP32/BF16, INT8-channel, and shortlist-32K draft configurations.
 """
 import argparse
 import json
-import os
 import struct
-import sys
 import time
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import inkling_ref as ir  # noqa: E402
-import sqref  # noqa: E402
+from . import inkling_ref as ir
 
 
 def mix_rmsnorm(taps, alpha, norm_w, eps=1e-6):

@@ -11,7 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import compaction  # noqa: E402
+from shifter_serve import compaction  # noqa: E402
 from shifter_serve.http_api import Handler  # noqa: E402
 from shifter_serve.prompt import normalize_messages  # noqa: E402
 
