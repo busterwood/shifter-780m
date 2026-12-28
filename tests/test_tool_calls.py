@@ -18,7 +18,12 @@ TOOLS = [
     {"type": "function", "function": {"name": "pick", "parameters": {"type": "object", "properties": {
         "n": {"type": "integer"}, "flag": {"type": "boolean"}, "items": {"type": "array"},
         "note": {"type": ["string", "null"]}, "mode": {"enum": ["1", "2"]},
-        "alt": {"anyOf": [{"type": "string"}, {"type": "integer"}]}, "free": {}}}}},
+        "alt": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+        "opt_flag": {"type": ["boolean", "null"]},
+        "any_flag": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+        "bool_enum": {"enum": [True, False]},
+        "str_or_bool": {"anyOf": [{"type": "string"}, {"type": "boolean"}]},
+        "free": {}}}}},
 ]
 
 
@@ -54,6 +59,18 @@ class StringArgumentsTest(unittest.TestCase):
         self.assertEqual(args(call("write", content="42"), None)["content"], 42)
         self.assertEqual(args(call("unknown", x="42"))["x"], 42)
         self.assertEqual(args(call("write", content="42"), [None, "x", {"function": "y"}])["content"], 42)
+
+    def test_boolean_params_python_case(self):
+        a = args(call("pick", flag="True", opt_flag="False", any_flag="TRUE", bool_enum="false"))
+        self.assertIs(a["flag"], True)
+        self.assertIs(a["opt_flag"], False)
+        self.assertIs(a["any_flag"], True)
+        self.assertIs(a["bool_enum"], False)
+        # String-accepting and untyped/non-boolean schemas must NOT coerce capitalized literals
+        b = args(call("pick", str_or_bool="True", free="True", n="True"))
+        self.assertEqual((b["str_or_bool"], b["free"], b["n"]), ("True", "True", "True"))
+        self.assertEqual(args(call("write", path="a", content="True"))["content"], "True")
+        self.assertEqual(args(call("pick", flag="True"), None)["flag"], "True")
 
     def test_multiple_calls_and_content(self):
         content, calls = parse_tool_calls("Hi " + call("write", path="a", content="1") + call("pick", n="2"), TOOLS)
