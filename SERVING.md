@@ -1,12 +1,12 @@
 # Serving, API Extensions, and Direct CLI
 
-Reference guide for `serve.py` (OpenAI-compatible HTTP server) and `build/engine` (standalone Vulkan CLI). For installation and quick-start model downloads, see [`README.md`](README.md).
+Reference guide for `shifter-serve` (OpenAI-compatible HTTP server) and `build/engine` (standalone Vulkan CLI). For installation and quick-start model downloads, see [`README.md`](README.md).
 
 ---
 
 ## Supported model IDs and defaults
 
-`serve.py` auto-detects the GGUF or EXL3 safetensors architecture, embedded/local tokenizer, Jinja chat template, EOS tokens, and tool-call / reasoning-tag parsers:
+`shifter-serve` auto-detects the GGUF or EXL3 safetensors architecture, embedded/local tokenizer, Jinja chat template, EOS tokens, and tool-call / reasoning-tag parsers:
 
 | Model checkpoint | Default `--name` | Drafter defaults | Companion files auto-detected next to `--model` |
 |---|---|---|---|
@@ -16,7 +16,7 @@ Reference guide for `serve.py` (OpenAI-compatible HTTP server) and `build/engine
 | **Inkling-2-Mini** ([`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)) | `inkling-2-mini` | `--spec-k 7 --mtp-vocab 0` (when `--draft` is passed) | Pass `--draft models/inkling2/Inkling-2-Mini-DSpark.gguf` |
 | **Qwen3.6-35B-A3B** ([`hif1000/Qwen3.6-35B-A3B-SQ4-GGUF`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)) | `qwen3.6-35b-a3b-sq4` | `--spec-k 3 --mtp-vocab 65536` | — |
 
-Key `serve.py` flags:
+Key `shifter-serve` flags:
 
 - `--model PATH`, `--engram PATH`, `--mmproj PATH|none`, `--draft PATH`
 - `--host 127.0.0.1`, `--port 8000`, `--name MODEL_ID`
@@ -77,7 +77,7 @@ Finite budgets only support the first Qwen4 prompt-opened block and the canonica
 
 Speculative decoding stays on under a budget when stops do not disable it. While the thinking block is open, each speculative round is capped at the remaining budget minus one token, because a round can leave one sampled token pending and a token can't be forced while one is; the last budget token is decoded plain (`next`) and the close is then forced. Once the close token is committed, rounds are uncapped for the answer. The close consumes a completion token, so leave enough `max_completion_tokens` for the close and an answer. EOS, a user stop, or capacity can end generation first, and an answer is not guaranteed.
 
-`serve.py` checks a `caps` handshake with the engine at startup, so rebuild `build/engine` with `make -j$(nproc)` after pulling; a stale binary makes the server refuse to start.
+`shifter-serve` checks a `caps` handshake with the engine at startup, so rebuild `build/engine` with `make -j$(nproc)` after pulling; a stale binary makes the server refuse to start.
 
 ## Tool calls
 
@@ -119,7 +119,7 @@ on another model gets the grammar too):
   byte-identical with and without the grammar. Prefill (~780 tok/s at 4K and 8K) and decode (~33 tok/s) speeds
   without `tools` are the same.
 
-The engine matches calls on token bytes: `serve.py` sends the tokenizer's byte-level BPE table once per worker
+The engine matches calls on token bytes: `shifter-serve` sends the tokenizer's byte-level BPE table once per worker
 (`caps.tool_grammar`). Tokenizers of another kind, templates with another call form, tools with names the form cannot
 carry, a table the worker refuses, or an older engine binary fall back to unconstrained decoding. `make test-grammar`
 runs the grammar's and the masked sampler's unit tests on the CPU.
@@ -128,7 +128,7 @@ runs the grammar's and the masked sampler's unit tests on the CPU.
 
 ## Image input (Qwen4-35B-A3B)
 
-With `mmproj-F16.gguf` (from [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)) placed next to the Qwen4 checkpoint (or passed explicitly via `--mmproj PATH`), `serve.py` loads the 27-layer F16 ViT + 2×2 `qwen3vl_merger` on Vulkan (`~889 MB` VRAM) and accepts OpenAI multimodal `messages[].content` parts (`{"type": "image_url", "image_url": {"url": ...}}` or `{"type": "image", "image_url": ...}`):
+With `mmproj-F16.gguf` (from [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)) placed next to the Qwen4 checkpoint (or passed explicitly via `--mmproj PATH`), `shifter-serve` loads the 27-layer F16 ViT + 2×2 `qwen3vl_merger` on Vulkan (`~889 MB` VRAM) and accepts OpenAI multimodal `messages[].content` parts (`{"type": "image_url", "image_url": {"url": ...}}` or `{"type": "image", "image_url": ...}`):
 
 - Supported image sources: `data:image/...;base64,...` data URIs, `http(s)://` URLs, and (when `--host` is loopback: `127.0.0.1`, `localhost`, `::1`) `file://` URLs or local file paths.
 - Images are resized with `smart_resize` (`32×32` patch-merge grid alignment, capped at `--image-max-tokens`, default `4096`), encoded on Vulkan via `vit_*.comp`, spliced directly into layer-0 embeddings across `<|image_pad|>` tokens with 3D interleaved MRoPE (`sections=[11, 11, 10]`, `freq_base=1e7`), and keyed in the in-memory/live KV prefix cache by `(image_token_id, sha256)` so distinct same-size images never collide. Disk prefix checkpointing is automatically skipped when image tokens are in the prefix. Pass `--mmproj none` to disable vision loading.
@@ -137,7 +137,7 @@ With `mmproj-F16.gguf` (from [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.
 
 ## Prefill progress streaming (OpenAI SSE extension)
 
-When calling `POST /v1/chat/completions` with `"stream": true`, `serve.py` sends the initial `{"role": "assistant"}` chunk immediately and then emits periodic **prefill progress chunks** roughly every **`0.5` seconds** while prompt tokens are being prefilled (before the first generated token arrives).
+When calling `POST /v1/chat/completions` with `"stream": true`, `shifter-serve` sends the initial `{"role": "assistant"}` chunk immediately and then emits periodic **prefill progress chunks** roughly every **`0.5` seconds** while prompt tokens are being prefilled (before the first generated token arrives).
 
 Each progress event is a valid OpenAI `chat.completion.chunk` SSE packet (`data: {...}\n\n`) with an empty `delta: {}`, `finish_reason: null`, and a top-level `"prefill"` object:
 
@@ -219,7 +219,7 @@ prompts, generated text or per-request labels.
 
 ## Responses API (OpenAI `/v1/responses`)
 
-`POST /v1/responses` (and the un-prefixed `POST /responses`) speaks the OpenAI **Responses API**. `serve.py` converts the request into the same chat-completions body handled by `/v1/chat/completions`, runs the shared generation pipeline, and formats the result as a Responses object or its SSE event stream.
+`POST /v1/responses` (and the un-prefixed `POST /responses`) speaks the OpenAI **Responses API**. `shifter-serve` converts the request into the same chat-completions body handled by `/v1/chat/completions`, runs the shared generation pipeline, and formats the result as a Responses object or its SSE event stream.
 
 ### Request
 

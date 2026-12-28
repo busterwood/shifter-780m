@@ -7,7 +7,7 @@ Streams all unchanged tensors directly from SRC.gguf (preserving their SHA-256
 hashes without re-hashing 20 GiB) and replaces text.output_head.{weight,scale_in,scale_out,signs}.
 
 Usage:
-  .venv/bin/python tools/patch_qwen4_sq6_head.py SRC.gguf PARTS_DIR OUT.gguf
+  .venv/bin/python -m shifter_tools.patch_qwen4_sq6_head SRC.gguf PARTS_DIR OUT.gguf
 """
 import argparse
 import hashlib

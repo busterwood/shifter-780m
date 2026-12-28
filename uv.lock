@@ -895,7 +895,7 @@ wheels = [
 [[package]]
 name = "shifter-780m"
 version = "0.0.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub" },
     { name = "jinja2" },

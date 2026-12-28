@@ -27,7 +27,7 @@ private agent's outputs). None of them was used for the ranking.
 ## Usage
 
 ```bash
-ENGINE_MTP_VOCAB_FILE=vocab/qwen4_mtp_it.txt python3 serve.py ... --spec-k 1 --mtp-vocab 32768
+ENGINE_MTP_VOCAB_FILE=vocab/qwen4_mtp_it.txt shifter-serve ... --spec-k 1 --mtp-vocab 32768
 ```
 
 The engine takes the ids in the file first, then fills the shortlist in its default order, so `--mtp-vocab` still
@@ -47,16 +47,16 @@ by `ENGINE_MTP_VOCAB_FILE`.
 
 ```sh
 # Qwen4 EXL3
-python tools/build_qwen4_cyrillic_vocab.py --tokenizer "$MODEL/tokenizer.json" \
+python -m shifter_tools.build_qwen4_cyrillic_vocab --tokenizer "$MODEL/tokenizer.json" \
     --base-size 65536 --size 83768 --out q4.txt
 
 # Qwen3.6 Shifter SQ4 GGUF
-python tools/build_qwen36_cyrillic_vocab.py --model "$SQ4_MODEL" \
+python -m shifter_tools.build_qwen36_cyrillic_vocab --model "$SQ4_MODEL" \
     --base-size 65536 --out q36.txt
 ```
 
 Set `ENGINE_MTP_VOCAB_FILE` to the absolute path of the file and pass the
-reported `size` to `serve.py --mtp-vocab`. For example, the Qwen4 command
+reported `size` to `shifter-serve --mtp-vocab`. For example, the Qwen4 command
 requests 83768 rows including the 56 IDs the engine reserves. That number
 is an example for one tokenizer. The SQ4 tool reads the embedded proposal
 order, accounts for promoted control tokens, and chooses the smallest
@@ -93,12 +93,12 @@ What the runs show:
 
 ## Building a list for another language
 
-`tools/build_mtp_vocab.py` ranks token ids by their weighted frequency in sample text and word lists. It also adds
+`shifter_tools/build_mtp_vocab.py` ranks token ids by their weighted frequency in sample text and word lists. It also adds
 a small prior on the default order, which keeps the identifiers, paths and markdown a model still emits. It prints
 the coverage of held-out text against the default order.
 
 ```bash
-python3 tools/build_mtp_vocab.py --tokenizer models/qwen4-exl3-3.17bpw/tokenizer.json \
+python3 -m shifter_tools.build_mtp_vocab --tokenizer models/qwen4-exl3-3.17bpw/tokenizer.json \
     --text news-sentences.txt:0.15 --text wiki-sentences.txt:0.15 --words words.txt:0.15 \
     --text assistant-replies.txt:0.25 --text agent.txt:0.15 --text code.txt:0.15 \
     --heldout "my text=sample.txt" --out vocab/qwen4_mtp_xx.txt
@@ -108,7 +108,7 @@ Use running text in the target language: Leipzig `*-sentences.txt` files work as
 matter more than encyclopedic text, because the draft predicts what the model writes. Without some tool-call and
 code text the list misses tokens such as `<parameter=`, `curl` or `SELECT`, and agent outputs lose coverage.
 
-Sources of `vocab/qwen4_mtp_it.txt`. `tools/mtp_vocab_sources.py` turns the last four into plain text:
+Sources of `vocab/qwen4_mtp_it.txt`. `shifter_tools/mtp_vocab_sources.py` turns the last four into plain text:
 
 | Source | Licence | Weight |
 |---|---|---|

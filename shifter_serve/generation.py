@@ -12,7 +12,7 @@ import time
 import uuid
 from collections import OrderedDict
 
-from compaction import (
+from .compaction import (
     CompactionConfig,
     CompactionManager,
     DEFAULT_BG_CHUNK,
@@ -33,7 +33,7 @@ from .engine import (
     WorkerInputError,
     _mem_available_mib,
 )
-from .paths import sqref
+from . import sqref
 from .prompt import (
     DEFAULT_IMAGE_MIN_PIXELS,
     _extract_image_url,

@@ -2,13 +2,11 @@
 """numpy reference of Shifter's A4 three-product profile for one SHI4 weight
 (as implemented in act_a4 / gemm_a4): checks the engine's --probe-a4 output.
   a4ref.py MODEL.gguf WEIGHT X.f32 Y.f32"""
-import os
 import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import sqref  # noqa: E402
+from shifter_serve import sqref
 
 
 def nibbles(raw, n):

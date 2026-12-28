@@ -306,7 +306,7 @@ def main():
             else:
                 raise ValueError(f"unsupported codec {codec}")
 
-        # Embed tokenizer resources for self-contained serve.py
+        # Embed tokenizer resources for a self-contained server
         if args.tokenizer_dir and os.path.isdir(args.tokenizer_dir):
             res_map = [
                 ("resources.text.tokenizer.json", "compat_tokenizer.json"),

@@ -6,7 +6,7 @@ import sys
 import time
 from http.server import ThreadingHTTPServer
 
-from compaction import (
+from shifter_serve.compaction import (
     DEFAULT_BG_CHUNK,
     DEFAULT_MIN_FREE_MIB,
     DEFAULT_MIN_SAVINGS,

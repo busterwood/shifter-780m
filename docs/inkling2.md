@@ -53,4 +53,4 @@ build/engine \
   --ids 760,6511,314,9338,369 --spec-k 7 --gen 64
 ```
 
-Conversion, oracle, and verification tooling: `tools/inkling_ref.py`, `tools/dspark_ref.py`, `tools/convert_inkling_shi4.cpp`, `tools/pack_inkling_shi4.py`, `tools/pack_dspark.py`, `tools/verify_inkling_shi4.py`.
+Conversion, oracle, and verification tooling: `shifter_tools/inkling_ref.py`, `shifter_tools/dspark_ref.py`, `tools/convert_inkling_shi4.cpp`, `shifter_tools/pack_inkling_shi4.py`, `shifter_tools/pack_dspark.py`, `shifter_tools/verify_inkling_shi4.py`.

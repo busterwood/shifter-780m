@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Worker recovery and streaming error tests for serve.py."""
+"""Worker recovery and streaming error tests for shifter_serve."""
 
 import io
 import json
@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import compaction  # noqa: E402
+from shifter_serve import compaction  # noqa: E402
 import shifter_serve.engine as serve_engine  # noqa: E402
 import shifter_serve.generation as serve_generation  # noqa: E402
 import shifter_serve.http_api as serve_http_api  # noqa: E402
@@ -249,7 +249,7 @@ class TestWorkerRecovery(unittest.TestCase):
                 self.assertEqual(len(factory.calls), 1)
 
     def test_ambiguous_worker_errors_retire_worker(self):
-        # serve.py rejects both of these client-side, so a worker reply with one
+        # the server rejects both of these client-side, so a worker reply with one
         # is not evidence that the worker state is unchanged.
         for error in ("repetition_penalty must be > 0",
                       "image rgb_b64 byte length mismatch"):

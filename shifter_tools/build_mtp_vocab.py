@@ -20,7 +20,7 @@ languages (identifiers, paths, markdown). The default ALPHA is the one that gave
 Italian; --alpha 0 disables it.
 
 Example (Italian, as in the shipped vocab/qwen4_mtp_it.txt):
-  python3 tools/build_mtp_vocab.py --tokenizer models/qwen4-exl3-3.17bpw/tokenizer.json \\
+  python3 -m shifter_tools.build_mtp_vocab --tokenizer models/qwen4-exl3-3.17bpw/tokenizer.json \\
       --text ita_news_2023_1M-sentences.txt --text ita_wikipedia_2021_1M-sentences.txt \\
       --words it_full.txt --out vocab/qwen4_mtp_it.txt
 """
@@ -132,7 +132,7 @@ def main():
 
     with open(a.out, "w", encoding="utf-8") as f:
         f.write("# MTP draft shortlist order for ENGINE_MTP_VOCAB_FILE: one token id per line, best first.\n")
-        f.write("# Built by tools/build_mtp_vocab.py from: "
+        f.write("# Built by shifter_tools.build_mtp_vocab from: "
                 + ", ".join(f"{p.rsplit('/', 1)[-1]} ({w / wsum:.2f})" for p, w, _ in sources)
                 + f"; default-order prior alpha={a.alpha}.\n")
         for i in ranked:

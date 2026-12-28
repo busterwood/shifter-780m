@@ -13,7 +13,7 @@ Model-specific performance comparisons, MTP speculative decoding breakdown, chec
 
 - **Layers:** `40`-layer hybrid GDN linear-attention + GQA MoE (`~21.77 GiB` Vulkan resident @ 65K MTP shortlist, `204,800` default virtual sparse paged KV capacity).
 - **Format:** `sq4-g8-a1s1` (`4.25 bpw`) routed gate+up experts, `sq5-g8-a1s1` (`5.25 bpw`) routed down experts, `sq6-g8-a1s1` output head (all behind signed `H512` Hadamard rotation), `int8-channel` attention/GDN/shared-expert/embedding weights with BF16 scales, BF16 router and GDN `a`/`b` projections.
-- **Built-in drafter:** `mtp.layers.0` (`blk.40`, `--spec-k 3 --mtp-vocab 65536` default in `serve.py`).
+- **Built-in drafter:** `mtp.layers.0` (`blk.40`, `--spec-k 3 --mtp-vocab 65536` default in `shifter_serve`).
 - **Thinking control:** Binary `enable_thinking` (`true`/`false`) or OpenAI `reasoning_effort`.
 
 ---
@@ -88,4 +88,4 @@ on small inputs, including partial groups and nonzero prefix lengths.
 build/engine --model models/Qwen3.6-35B-A3B-SQ4.gguf --ids 760,6511,314,9338,369 --gen 32
 ```
 
-Oracle & inspection tooling: `tools/sqref.py` (float64 + `--mode a8` reference: `"The capital of France is"` → `" Paris, a city renowned for"` greedy) and `tools/gguf_dump.py`.
+Oracle & inspection tooling: `shifter_serve/sqref.py` (float64 + `--mode a8` reference: `"The capital of France is"` → `" Paris, a city renowned for"` greedy) and `shifter_tools/gguf_dump.py`.

@@ -1,13 +1,14 @@
-import importlib.util
 import json
+import sys
 from pathlib import Path
 import tempfile
 import unittest
 
-TOOL = Path(__file__).resolve().parents[1] / 'tools' / 'build_qwen4_cyrillic_vocab.py'
-spec = importlib.util.spec_from_file_location('q4_vocab', TOOL)
-q4 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(q4)
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from shifter_tools import build_qwen4_cyrillic_vocab as q4  # noqa: E402
 
 
 class Qwen4CyrillicVocabTests(unittest.TestCase):

@@ -6,8 +6,8 @@ import base64
 import json
 import struct
 
-from build_qwen4_cyrillic_vocab import has_cyrillic, publish
-from sqref import Gguf
+from .build_qwen4_cyrillic_vocab import has_cyrillic, publish
+from shifter_serve.sqref import Gguf
 
 
 def metadata(path):

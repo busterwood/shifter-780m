@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HTTP + conversion tests for the OpenAI Responses API endpoint in serve.py.
+"""HTTP + conversion tests for the OpenAI Responses API endpoint in shifter_serve.
 
 Covers the request conversion (responses_to_chat), the non-streaming Responses
 object (build_responses_response), and the streaming SSE event sequence
@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import compaction  # noqa: E402
+from shifter_serve import compaction  # noqa: E402
 from shifter_serve.http_api import Handler  # noqa: E402
 from shifter_serve import responses as responses_api
 

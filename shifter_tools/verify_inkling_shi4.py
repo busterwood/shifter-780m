@@ -9,14 +9,12 @@
   verify_inkling_shi4.py SRC.gguf SHI4.gguf [LAYER ...]
 """
 import mmap
-import os
 import struct
 import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import sqref  # noqa: E402
+from shifter_serve import sqref
 
 KVALUES_FP4 = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=np.float32)
 

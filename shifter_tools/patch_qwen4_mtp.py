@@ -7,7 +7,7 @@ Streams all non-MTP tensors directly from SRC.gguf (preserving SHA-256 hashes)
 and replaces mtp.* weights, parameters, and storage tensors.
 
 Usage:
-  .venv/bin/python tools/patch_qwen4_mtp.py SRC.gguf PARTS_DIR OUT.gguf
+  .venv/bin/python -m shifter_tools.patch_qwen4_mtp SRC.gguf PARTS_DIR OUT.gguf
 """
 import argparse
 import json
@@ -16,7 +16,7 @@ import os
 import struct
 import sys
 
-from pack_qwen4_shi4 import (
+from .pack_qwen4_shi4 import (
     ALIGN,
     GGML_BF16,
     GGML_F32,
@@ -27,7 +27,7 @@ from pack_qwen4_shi4 import (
     put_value,
     sha256_of,
 )
-from patch_qwen4_sq6_head import copy_range
+from .patch_qwen4_sq6_head import copy_range
 
 
 def build_mtp_entries(manifest, parts_dir, layers):
