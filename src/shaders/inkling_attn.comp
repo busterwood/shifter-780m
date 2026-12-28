@@ -14,7 +14,7 @@ struct H8 { f16vec4 a, b; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer F16V8 { H8 v[]; };
 layout(push_constant, scalar) uniform P {
   uint64_t q, r, sinks, relBias, kcache, vcache, part;
-  uint nh, nkv, pos0, capacity, chunks, swa, extent, chunk0;
+  uint nh, nkv, pos0, capacity, chunks, swa, extent, chunk0, posMask;
 } p;
 
 const uint G = 3u;
@@ -71,7 +71,7 @@ void main() {
       H8 kv[2];
       [[unroll]] for (uint j = 0u; j < 2u; ++j) {
         uint kpos = pos0 + u0 + j * 2u + pair;
-        kv[j] = K.v[kpos * 16u + l];
+        kv[j] = K.v[(kpos & p.posMask) * 16u + l];
       }
       [[unroll]] for (uint j = 0u; j < 2u; ++j) {
         uint slot = sg * 16u + u0 + j * 2u + pair;
@@ -92,7 +92,7 @@ void main() {
       float rb[2];
       [[unroll]] for (uint j = 0u; j < 2u; ++j) {
         uint kpos = pos0 + u0 + j * 2u + pair;
-        kv[j] = K.v[kpos * 16u + l];
+        kv[j] = K.v[(kpos & p.posMask) * 16u + l];
         uint dist = qpos - kpos;
         rb[j] = (dist < p.extent) ? F32(p.relBias + uint64_t(dist) * 64u).v[l] : 0.0;
       }
@@ -116,7 +116,7 @@ void main() {
       [[unroll]] for (uint j = 0u; j < 2u; ++j) {
         uint kpos = pos0 + u0 + j * 2u + pair;
         if (kpos >= pStart && kpos < pEnd) {
-          kv[j] = K.v[kpos * 16u + l];
+          kv[j] = K.v[(kpos & p.posMask) * 16u + l];
           uint dist = qpos - kpos;
           rb[j] = (dist < p.extent) ? F32(p.relBias + uint64_t(dist) * 64u).v[l] : 0.0;
         }
@@ -181,7 +181,7 @@ void main() {
       H8 vv[2];
       [[unroll]] for (uint j = 0u; j < 2u; ++j) {
         uint kpos = pos0 + u0 + j * 2u + pair;
-        vv[j] = V.v[kpos * 16u + l];
+        vv[j] = V.v[(kpos & p.posMask) * 16u + l];
       }
       [[unroll]] for (uint j = 0u; j < 2u; ++j) {
         uint slot = sg * 16u + u0 + j * 2u + pair;
@@ -198,7 +198,7 @@ void main() {
       H8 vv[2];
       [[unroll]] for (uint j = 0u; j < 2u; ++j) {
         uint kpos = pos0 + u0 + j * 2u + pair;
-        if (kpos >= pStart && kpos < pEnd) vv[j] = V.v[kpos * 16u + l];
+        if (kpos >= pStart && kpos < pEnd) vv[j] = V.v[(kpos & p.posMask) * 16u + l];
       }
       [[unroll]] for (uint j = 0u; j < 2u; ++j) {
         uint kpos = pos0 + u0 + j * 2u + pair;

@@ -11,7 +11,7 @@ Model-specific architecture, prefill & drafter breakdowns, performance measureme
 ## Architecture summary
 
 - **Target architecture:** Looped MoE (`24` physical / `48` virtual layers) + `situ` + sparse conv (`sconv`) + `DFlare` (`128` experts, `8` active).
-- **Format & footprint:** `SHI4-G8` (`4.5 bpw`, `H128`) experts + `int8-channel` dense weights (`16.70 GiB` Vulkan resident @ `204,800` default virtual sparse paged KV capacity, `192+12 MiB` physical per 1K tokens).
+- **Format & footprint:** `SHI4-G8` (`4.5 bpw`, `H128`) experts + `int8-channel` dense weights (`16.70 GiB` Vulkan resident). SWA-aware windowed KV: `8` global-attention slots virtual sparse paged @ `204,800` default capacity (`6400 MiB`) + `40` sliding-window slots in a fixed `1280 MiB` ring @ `8192` positions; `32+12 MiB` physical per 1K tokens (the `8` global slots grow at `32 KiB`/token, the SWA ring is committed once).
 - **Separate DSpark drafter (`--draft`):** `Inkling-2-Mini-DSpark.gguf` (`405.5 MiB`, `96 MiB` KV), 3-layer block + pre-folded Markov speculative drafter (`markov.fold.*`) running at adaptive `K=7` across the full `200,058`-token vocabulary.
 - **Thinking control:** Continuous `reasoning_effort` (`0.0–0.99` or presets `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`/`"max"`) plus a hard no-think prefill when thinking is off without `tools`.
 

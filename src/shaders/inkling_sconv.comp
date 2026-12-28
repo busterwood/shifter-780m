@@ -8,7 +8,7 @@ layout(constant_id = 0) const uint POST_OP = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t x, w, ring, dyn, add_, out_;
-  uint C, T, xStride, dynHeads, pos0, capacity;
+  uint C, T, xStride, dynHeads, pos0, capacity, posMask;
   float invDenom, param;
 } p;
 
@@ -44,7 +44,7 @@ void main() {
       float tot = (red[slot][0] + red[slot][1]) + (red[slot][2] + red[slot][3]);
       float sc = (POST_OP == 1u) ? (p.param / max(sqrt(tot), p.param))
                                  : inversesqrt(tot / 128.0 + p.param);
-      F16(p.out_ + (uint64_t(kvh) * p.capacity + p.pos0 + t) * 256u).v[d] = float16_t(res * sc);
+      F16(p.out_ + (uint64_t(kvh) * p.capacity + ((p.pos0 + t) & p.posMask)) * 256u).v[d] = float16_t(res * sc);
     }
     r0 = r1;
     r1 = r2;

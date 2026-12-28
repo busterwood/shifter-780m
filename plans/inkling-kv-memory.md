@@ -1,6 +1,6 @@
 # Inkling-2-Mini KV memory — investigation & implementation plan
 
-Branch: `fix_inkling_memory` · Status: **investigation complete, plan ready**
+Branch: `feature_swa_window_inkling` · Status: **Option 3 implemented & verified (2026-12-28); Option 2 (Q8 KV) deferred**
 
 This document records (1) the full investigation into why Inkling-2-Mini consumes far more
 context memory than Qwen4-35B-A3B on this engine, and (2) the implementation plan for the fix.

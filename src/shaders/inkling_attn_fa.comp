@@ -16,7 +16,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer F2 { vec2 v[
 
 layout(push_constant, scalar) uniform P {
   uint64_t qh, r, sinks, relBias, kcache, vcache, gate, out_, part;
-  uint nh, nkv, pos0, capacity, T, swa, extent, kbPer;
+  uint nh, nkv, pos0, capacity, T, swa, extent, kbPer, posMask;
 } p;
 
 const uint RS = 17u;
@@ -89,9 +89,9 @@ void main() {
 
   for (uint kb = kbStart; kb < nkb; ++kb) {
     uint kbBase = kb * 32u;
-    KV[r0_ * RS + c0_] = K.v[min(kbBase + r0_, wgLastPos) * 16u + c0_];
-    KV[r1_ * RS + c1_] = K.v[min(kbBase + r1_, wgLastPos) * 16u + c1_];
-    if (t2_ < 512u) KV[r2_ * RS + c2_] = K.v[min(kbBase + r2_, wgLastPos) * 16u + c2_];
+    KV[r0_ * RS + c0_] = K.v[(min(kbBase + r0_, wgLastPos) & p.posMask) * 16u + c0_];
+    KV[r1_ * RS + c1_] = K.v[(min(kbBase + r1_, wgLastPos) & p.posMask) * 16u + c1_];
+    if (t2_ < 512u) KV[r2_ * RS + c2_] = K.v[(min(kbBase + r2_, wgLastPos) & p.posMask) * 16u + c2_];
     barrier();
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
@@ -109,9 +109,9 @@ void main() {
     }
 
     barrier();
-    KV[r0_ * RS + c0_] = V.v[min(kbBase + r0_, wgLastPos) * 16u + c0_];
-    KV[r1_ * RS + c1_] = V.v[min(kbBase + r1_, wgLastPos) * 16u + c1_];
-    if (t2_ < 512u) KV[r2_ * RS + c2_] = V.v[min(kbBase + r2_, wgLastPos) * 16u + c2_];
+    KV[r0_ * RS + c0_] = V.v[(min(kbBase + r0_, wgLastPos) & p.posMask) * 16u + c0_];
+    KV[r1_ * RS + c1_] = V.v[(min(kbBase + r1_, wgLastPos) & p.posMask) * 16u + c1_];
+    if (t2_ < 512u) KV[r2_ * RS + c2_] = V.v[(min(kbBase + r2_, wgLastPos) & p.posMask) * 16u + c2_];
 
     // Wave-uniform causal/SWA interior check (safe for subgroup shuffles!).
     bool fullCausal = waveActive && (rows == 16u) && (kbBase >= waveMaxQPStart) && (kbBase + 31u <= firstPos);
