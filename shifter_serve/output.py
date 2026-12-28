@@ -9,51 +9,56 @@ TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</to
 PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 
 
-def _is_string_schema(sch):
-    """True when a JSON schema accepts a string: type "string" (alone or in a type list), an
-    anyOf/oneOf branch that does, or an untyped enum of strings."""
+def _schema_accepts(sch, json_type, py_type):
+    """True when a JSON schema accepts `json_type`: via `type` (alone or in a type list), an
+    anyOf/oneOf branch that does, or an untyped enum of `py_type` values."""
     if not isinstance(sch, dict):
         return False
     t = sch.get("type")
-    if t == "string" or (isinstance(t, list) and "string" in t):
+    if t == json_type or (isinstance(t, list) and json_type in t):
         return True
-    if any(_is_string_schema(b) for k in ("anyOf", "oneOf") for b in sch.get(k) or []):
+    if any(_schema_accepts(b, json_type, py_type) for k in ("anyOf", "oneOf") for b in sch.get(k) or []):
         return True
-    return t is None and bool(sch.get("enum")) and all(isinstance(e, str) for e in sch["enum"])
+    return t is None and bool(sch.get("enum")) and all(type(e) is py_type for e in sch["enum"])
 
 
-def _string_params(tools):
-    """{tool name: names of its parameters whose schema accepts a string}."""
+def _params_accepting(tools, json_type, py_type):
+    """{tool name: names of its parameters whose schema accepts `json_type`}."""
     out = {}
     for t in tools or []:
         fn = t.get("function", t) if isinstance(t, dict) else {}
         if not isinstance(fn, dict):
             continue
         props = (fn.get("parameters") or {}).get("properties") or {}
-        out[fn.get("name")] = {k for k, sch in props.items() if _is_string_schema(sch)}
+        out[fn.get("name")] = {k for k, sch in props.items() if _schema_accepts(sch, json_type, py_type)}
     return out
 
 
 def parse_tool_calls(text, tools=None):
     # Parameter values are raw text in the Qwen XML format. Decode them as JSON (numbers, booleans,
     # arrays, objects) except where the tool's schema says the parameter is a string: there "42",
-    # "true" or the body of a .json file must stay text (issue #14).
-    strings = _string_params(tools)
+    # "true" or the body of a .json file must stay text (issue #14). For boolean-typed parameters,
+    # also accept Python-capitalized True/False which Qwen4 occasionally emits in XML tags.
+    strings = _params_accepting(tools, "string", str)
+    booleans = _params_accepting(tools, "boolean", bool)
     calls = []
     for m in TOOL_RE.finditer(text):
         args = {}
-        keep = strings.get(m.group(1).strip(), set())
+        name = m.group(1).strip()
+        keep = strings.get(name, set())
+        bools = booleans.get(name, set())
         for p in PARAM_RE.finditer(m.group(2)):
-            v = p.group(2)
-            if p.group(1) in keep:
-                args[p.group(1)] = v
+            k, v = p.group(1), p.group(2)
+            if k in keep:
+                args[k] = v
                 continue
             try:
-                args[p.group(1)] = json.loads(v)
+                args[k] = json.loads(v)
             except ValueError:
-                args[p.group(1)] = v
+                low = v.strip().lower()
+                args[k] = (low == "true") if (k in bools and low in ("true", "false")) else v
         calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
-                      "function": {"name": m.group(1).strip(), "arguments": json.dumps(args, ensure_ascii=False)}})
+                      "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
     content = TOOL_RE.sub("", text).strip() if calls else text
     return content, calls
 
