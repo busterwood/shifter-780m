@@ -902,7 +902,9 @@ std::vector<float> Model::layer_once(uint32_t layer, const std::vector<float> &x
 uint32_t Model::kv_slice_count() const {
   const auto &c = ck_.config();
   if (isInkling_)
-    return inkSlots_ * 2 * c.kvHeads;
+    // Only the global-attention slots live in the sparse-paged kv_ buffer; the SWA ring
+    // (nSwaSlots_ slices) is a separate fixed-size buffer snapshotted as one region.
+    return nGlobalSlots_ * 2 * c.kvHeads;
   uint32_t attnLayers = 0;
   for (bool full : c.fullAttention)
     attnLayers += full;
@@ -1168,6 +1170,8 @@ void Model::reset_kv_banks() {
     else
       gpu_.fill_zero(b);
   }
+  if (kvSwa_.size > 0)
+    gpu_.fill_zero(kvSwa_);
 }
 
 uint64_t Model::kv_layer_address(uint32_t layer) {
@@ -1203,6 +1207,12 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   const uint64_t sliceBytes = uint64_t(pos_) * kvElemBytes_;
   if (saveKv && pos_ > 0) {
     reserve_snapshot_kv(sn.kv, pos_);
+    if (kvSwa_.size > 0) {
+      if (sn.kvSwa.size < kvSwa_.size) {
+        gpu_.free(sn.kvSwa);
+        sn.kvSwa = gpu_.alloc(kvSwa_.size, "snapshot inkling swa ring");
+      }
+    }
     if (dspark_) {
       uint64_t dNeed = dspark_->kv_snapshot_bytes(pos_);
       if (sn.dsparkKv.size < dNeed) {
@@ -1233,6 +1243,8 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       for (uint32_t s = 0; s < slices; ++s)
         gpu_.copy(kv_bank(bank), uint64_t(s) * sliceStride, sn.kv[bank], uint64_t(s) * sliceBytes, sliceBytes);
     }
+    if (kvSwa_.size > 0)
+      gpu_.copy(kvSwa_, 0, sn.kvSwa, 0, kvSwa_.size);
     if (dspark_)
       dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
@@ -1291,6 +1303,8 @@ bool Model::restore(uint32_t slot) {
       for (uint32_t s = 0; s < slices; ++s)
         gpu_.copy(sn.kv[bank], uint64_t(s) * sliceBytes, kv_bank(bank), uint64_t(s) * sliceStride, sliceBytes);
     }
+    if (kvSwa_.size > 0 && sn.kvSwa.size >= kvSwa_.size)
+      gpu_.copy(sn.kvSwa, 0, kvSwa_, 0, kvSwa_.size);
     if (dspark_ && sn.dsparkKv.buffer)
       dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
@@ -1332,6 +1346,7 @@ void Model::free_snapshot(uint32_t slot) {
   gpu_.free(sn.state);
   for (auto &b : sn.kv) gpu_.free(b);
   sn.kv.clear();
+  gpu_.free(sn.kvSwa);
   gpu_.free(sn.dsparkKv);
   gpu_.free(sn.qsaRawK);
   gpu_.free(sn.qsaPooledK);
@@ -1362,6 +1377,9 @@ struct KvSnapHeader {
   uint32_t hiddenCount; // 0 if no MTP lastHidden, else hidden_size
 };
 constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
+// SHFTKV02: Inkling windowed KV — the fixed-size SWA ring region is appended
+// after the trailing lastHidden block. Accepted on load alongside SHFTKV01.
+constexpr char kKvSnapMagicSwa[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '2'};
 } // namespace
 
 bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
@@ -1384,7 +1402,8 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
     return false;
 
   KvSnapHeader hdr{};
-  std::memcpy(hdr.magic, kKvSnapMagic, sizeof(hdr.magic));
+  const bool hasRing = kvSwa_.size > 0;
+  std::memcpy(hdr.magic, hasRing ? kKvSnapMagicSwa : kKvSnapMagic, sizeof(hdr.magic));
   hdr.modelSize = ck_.file_size();
   hdr.stateBytes = state_.size;
   hdr.kvBytes = kvBytes;
@@ -1445,6 +1464,11 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
     out.write(reinterpret_cast<const char *>(sn.lastHidden.data()),
               std::streamsize(sn.lastHidden.size() * sizeof(float)));
   }
+  if (hasRing && (sn.kvSwa.size < kvSwa_.size || !write_buf(sn.kvSwa, kvSwa_.size))) {
+    out.close();
+    std::filesystem::remove(tmp, ec);
+    return false;
+  }
   out.flush();
   if (!out) {
     out.close();
@@ -1466,7 +1490,13 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     return false;
   KvSnapHeader hdr{};
   in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
-  if (!in || std::memcmp(hdr.magic, kKvSnapMagic, sizeof(hdr.magic)) != 0)
+  const bool magic01 = std::memcmp(hdr.magic, kKvSnapMagic, sizeof(hdr.magic)) == 0;
+  const bool magic02 = std::memcmp(hdr.magic, kKvSnapMagicSwa, sizeof(hdr.magic)) == 0;
+  if (!in || (!magic01 && !magic02))
+    return false;
+  // SHFTKV02 appends the fixed-size Inkling SWA ring region at the end of the file.
+  const uint64_t ringBytes = magic02 ? kvSwa_.size : 0ull;
+  if (magic02 && kvSwa_.size == 0)
     return false;
 
   const auto &c = ck_.config();
@@ -1488,7 +1518,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
 
   std::error_code ec;
   uint64_t expectedSize = sizeof(hdr) + hdr.stateBytes + hdr.kvBytes + dsBytes +
-                          qsaRawBytes + qsaPoolBytes + pleRingBytes +
+                          qsaRawBytes + qsaPoolBytes + pleRingBytes + ringBytes +
                           uint64_t(hdr.logitsCount) * 4 + uint64_t(hdr.hiddenCount) * 4;
   if (std::filesystem::file_size(path, ec) != expectedSize || ec)
     return false;
@@ -1511,6 +1541,10 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   if (qsaPoolBytes > 0 && sn.qsaPooledK.size < qsaPoolBytes) {
     gpu_.free(sn.qsaPooledK);
     sn.qsaPooledK = gpu_.alloc(qsaPoolBytes, "snapshot qsa pooled");
+  }
+  if (ringBytes > 0 && sn.kvSwa.size < ringBytes) {
+    gpu_.free(sn.kvSwa);
+    sn.kvSwa = gpu_.alloc(ringBytes, "snapshot inkling swa ring");
   }
 
   constexpr std::size_t kChunk = 16u << 20;
@@ -1554,6 +1588,8 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     if (!in)
       return false;
   }
+  if (ringBytes > 0 && !read_buf(sn.kvSwa, ringBytes))
+    return false;
   sn.pos = hdr.pos;
   sn.hasKv = true;
   sn.logits = std::move(logits);

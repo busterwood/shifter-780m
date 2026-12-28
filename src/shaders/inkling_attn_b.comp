@@ -18,7 +18,7 @@ layout(constant_id = 0) const uint BT = 4;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qh, r, sinks, relBias, kcache, vcache, gate, part, out_;
-  uint nh, nkv, pos0, capacity, chunks, swa, extent, chunk0;
+  uint nh, nkv, pos0, capacity, chunks, swa, extent, chunk0, posMask;
 } p;
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer F2 { vec2 v[]; };
 
@@ -100,8 +100,8 @@ void main() {
   if (waveActive) {
     uint r0 = clamp(kbBase + lr, wgPStart, maxKey);
     uint r1 = clamp(kbBase + 8u + lr, wgPStart, maxKey);
-    uvec4 nk0 = K.v[r0 * 16u + lc];
-    uvec4 nk1 = K.v[r1 * 16u + lc];
+    uvec4 nk0 = K.v[(r0 & p.posMask) * 16u + lc];
+    uvec4 nk1 = K.v[(r1 & p.posMask) * 16u + lc];
 
     [[unroll]] for (uint d = 0u; d < 4u; ++d) {
       KVw[sg][lr * KS + lc] = nk0;
@@ -111,8 +111,8 @@ void main() {
 
       if (d + 1u < 4u) {
         uint nextOff = (d + 1u) * 4u + lc;
-        nk0 = K.v[r0 * 16u + nextOff];
-        nk1 = K.v[r1 * 16u + nextOff];
+        nk0 = K.v[(r0 & p.posMask) * 16u + nextOff];
+        nk1 = K.v[(r1 & p.posMask) * 16u + nextOff];
       }
 
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ak0, ak1;
@@ -236,7 +236,7 @@ void main() {
   uint vlr = lane >> 1u; // 0..15
   uint vlc = lane & 1u;  // 0..1
   uint vCol = sg * 2u + vlc;
-  uvec4 nv = V.v[clamp(chunkBase + kbFirst * 16u + vlr, wgPStart, maxKey) * 16u + vCol];
+  uvec4 nv = V.v[(clamp(chunkBase + kbFirst * 16u + vlr, wgPStart, maxKey) & p.posMask) * 16u + vCol];
 
   for (uint kb = kbFirst; kb < nkb; ++kb) {
     KVw[sg][vlr * KSV + vlc] = nv;
@@ -245,7 +245,7 @@ void main() {
 
     if (kb + 1u < nkb) {
       uint nb = chunkBase + (kb + 1u) * 16u;
-      nv = V.v[clamp(nb + vlr, wgPStart, maxKey) * 16u + vCol];
+      nv = V.v[(clamp(nb + vlr, wgPStart, maxKey) & p.posMask) * 16u + vCol];
     }
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> av;

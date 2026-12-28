@@ -29,7 +29,7 @@ struct MixPush { uint64_t states[6], queries, out_[4], normW[3]; uint32_t M, Q, 
 struct CtrlPrepPush { uint64_t cur, msg, out_; uint32_t H, msgQ, msgStride; float eps; };
 struct CtrlApplyPush { uint64_t h, wGain, wForget, cur, msg, out_; uint32_t H, rank, msgQ, msgStride; };
 struct CtrlGemmPush { uint64_t h, wGain, wForget, cur, msg, out_; uint32_t H, rank, msgQ, T; };
-struct SconvPush { uint64_t x, w, ring, dyn, add_, out_; uint32_t C, T, xStride, dynHeads, pos0, capacity; float invDenom, param; };
+struct SconvPush { uint64_t x, w, ring, dyn, add_, out_; uint32_t C, T, xStride, dynHeads, pos0, capacity, posMask; float invDenom, param; };
 struct SconvSavePush { uint64_t x, ring, histOut; uint32_t C, T, xStride, histStride; };
 struct InkAttnPrepPush {
   uint64_t qIn, kIn, vIn, rIn, qClip, relClip, qOut, rOut, kcache, vcache;
@@ -38,15 +38,15 @@ struct InkAttnPrepPush {
 };
 struct InkAttnPush {
   uint64_t q, r, sinks, relBias, kcache, vcache, part;
-  uint32_t nh, nkv, pos0, capacity, chunks, swa, extent, chunk0;
+  uint32_t nh, nkv, pos0, capacity, chunks, swa, extent, chunk0, posMask;
 };
 struct InkAttnBPush {
   uint64_t qh, r, sinks, relBias, kcache, vcache, gate, part, out_;
-  uint32_t nh, nkv, pos0, capacity, chunks, swa, extent, chunk0;
+  uint32_t nh, nkv, pos0, capacity, chunks, swa, extent, chunk0, posMask;
 };
 struct InkAttnFaPush {
   uint64_t qh, r, sinks, relBias, kcache, vcache, gate, out_, part;
-  uint32_t nh, nkv, pos0, capacity, T, swa, extent, kbPer;
+  uint32_t nh, nkv, pos0, capacity, T, swa, extent, kbPer, posMask;
 };
 struct InkAttnFaMergePush { uint64_t part, gate, out_; uint32_t splits, T, nh; };
 struct InkAttnMergePush { uint64_t part, gate, out_; uint32_t chunks, nh, hd; };
@@ -74,6 +74,42 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   inkSlots_ = c.layers + (c.loopPasses > 1 ? (c.loopPasses - 1) * (c.loopEnd - c.loopStart) : 0u);
   kvElemBytes_ = c.headDim * 2u; // 256 B per KV head per position (F16)
   mtpEnabled_ = opt_.mtp || opt_.specK > 0 || !opt_.draft.empty();
+
+  // Windowed-KV slot table. Mirror the runtime (pass, phys) -> slot mapping exactly so each
+  // virtual slot is classified global (full-capacity sparse-paged kv_) or SWA (dense kvSwa_ ring)
+  // and given its compacted per-buffer index. Prelude phys [0,loopStart) and tail phys
+  // [loopEnd,layers) map slot==phys; the loop core phys [loopStart,loopEnd) is visited
+  // loopPasses times. For Inkling-2-Mini this yields 8 global slots {5,11,17,23,29,35,41,47}
+  // (phys 5,11,17,23) and 40 SWA slots.
+  slotIsSwa_.assign(inkSlots_, 0);
+  slotKvIndex_.assign(inkSlots_, 0);
+  uint32_t nGlobal = 0, nSwa = 0;
+  auto classify = [&](uint32_t slot, uint32_t phys) {
+    if (c.isSwa[phys]) {
+      slotIsSwa_[slot] = 1;
+      slotKvIndex_[slot] = nSwa++;
+    } else {
+      slotKvIndex_[slot] = nGlobal++;
+    }
+  };
+  for (uint32_t il = 0; il < c.loopStart; ++il) classify(il, il);
+  for (uint32_t ps = 0; ps < c.loopPasses; ++ps)
+    for (uint32_t ip = c.loopStart; ip < c.loopEnd; ++ip)
+      classify((ps == 0) ? ip : (c.layers + (ps - 1) * (c.loopEnd - c.loopStart) + (ip - c.loopStart)), ip);
+  for (uint32_t il = c.loopEnd; il < c.layers; ++il) classify(il, il);
+  nGlobalSlots_ = nGlobal;
+  nSwaSlots_ = nSwa;
+
+  // SWA ring capacity (power of two). A single inkling_layer dispatch writes up to opt_.chunk
+  // positions in one launch, and the oldest key the batch's first query still needs sits at
+  // pos0+1-swaWindow, so the ring must not wrap mid-batch: R >= opt_.chunk + swaWindow - 1.
+  // The swaWindow + MaxVerify stale-speculative-token margin is subsumed (chunk >> MaxVerify).
+  {
+    const uint64_t need = uint64_t(opt_.chunk) + c.swaWindow;
+    uint32_t ring = std::max(c.swaWindow, 1024u);
+    while (uint64_t(ring) < need) ring <<= 1;
+    swaRingPos_ = ring;
+  }
 
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
@@ -249,8 +285,11 @@ void Model::inkling_init(const std::filesystem::path &spv) {
     specTaps_ = gpu_.alloc(4ull * MaxVerify * H * 4, "inkling verify taps");
   }
 
-  // KV cache (sparse paged on demand).
-  uint64_t kvTotalBytes = uint64_t(inkSlots_) * 2 * c.kvHeads * opt_.capacity * kvElemBytes_;
+  // KV cache. Global-attention slots use the full-capacity sparse-paged kv_ buffer (committed on
+  // demand via ensure_kv/trim_kv); sliding-window slots use the dense kvSwa_ ring of swaRingPos_
+  // positions, which is fixed-size and never grows. This is the memory win: the 40 SWA slots cost
+  // nSwaSlots*2*kvHeads*swaRingPos_ instead of *opt_.capacity (≈1.25 GiB vs ≈30 GiB at 200k).
+  uint64_t kvTotalBytes = uint64_t(nGlobalSlots_) * 2 * c.kvHeads * opt_.capacity * kvElemBytes_;
   uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
     vk::Buffer sp = gpu_.alloc_sparse(kvTotalBytes, "inkling kv");
@@ -266,6 +305,10 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   } else {
     kv_ = gpu_.alloc(kvTotalBytes, "inkling kv");
     kvCommitted_ = opt_.capacity;
+  }
+  if (nSwaSlots_ > 0) {
+    uint64_t swaTotalBytes = uint64_t(nSwaSlots_) * 2 * c.kvHeads * swaRingPos_ * kvElemBytes_;
+    kvSwa_ = gpu_.alloc(swaTotalBytes, "inkling swa kv ring");
   }
 
   uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
@@ -292,9 +335,11 @@ void Model::inkling_init(const std::filesystem::path &spv) {
   reset();
   if (opt_.verbose)
     std::fprintf(stderr,
-                 "inkling2_loop: %u phys / %u slots, resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
-                 c.layers, inkSlots_, gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
-                 kv_.size / 1048576.0, opt_.capacity, kv_.sparse ? ", sparse paged" : "");
+                 "inkling2_loop: %u phys / %u slots (%u global / %u swa), resident %.2f GiB, "
+                 "state %.1f MiB, kv %.1f MiB (%u pos%s), swa ring %.1f MiB (%u pos)\n",
+                 c.layers, inkSlots_, nGlobalSlots_, nSwaSlots_, gpu_.allocated() / 1073741824.0,
+                 state_.size / 1048576.0, kv_.size / 1048576.0, opt_.capacity,
+                 kv_.sparse ? ", sparse paged" : "", kvSwa_.size / 1048576.0, swaRingPos_);
 }
 
 void Model::inkling_upload_weights() {
@@ -832,27 +877,34 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   stamp("attn.in");
 
   // 5+6. Fused K/V ShortConv + KV-cache prep (clip K, RMSNorm V -> FP16 cache) IN PARALLEL with Q/R prep!
-  uint64_t kvLayerBytes = uint64_t(c.kvHeads) * opt_.capacity * kvElemBytes_;
-  uint64_t kc = kv_.address + uint64_t(slot) * 2 * kvLayerBytes;
+  // Windowed KV: global slots live in kv_ (full-capacity sparse-paged); SWA slots live in the dense
+  // kvSwa_ ring of swaRingPos_ positions. Only the KV *address* wraps (posMask); distances, RoPE and
+  // rel-bias indexing stay absolute, so numerics are unchanged versus the full-capacity layout.
+  const bool slotSwa = slotIsSwa_[slot] != 0u;
+  const uint32_t kvCap = slotSwa ? swaRingPos_ : opt_.capacity;
+  const uint32_t kvPosMask = slotSwa ? (swaRingPos_ - 1u) : 0xFFFFFFFFu;
+  const uint64_t kvLayerBytes = uint64_t(c.kvHeads) * kvCap * kvElemBytes_;
+  const uint64_t kvBase = slotSwa ? kvSwa_.address : kv_.address;
+  uint64_t kc = kvBase + uint64_t(slotKvIndex_[slot]) * 2 * kvLayerBytes;
   uint64_t vc = kc + kvLayerBytes;
   float kvInvDen = 1.0f / std::sqrt(float((isSwa ? 1 : 2) * c.convKernel + 1));
   if (batchMode && T > 1) {
     gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_sconv_b_kh" : "inkling_sconv_b_k"],
                   SconvPush{S("k_in"), addr(bp + "attn_k_conv.weight"), ringK, isSwa ? 0 : S("kdyn"), 0,
-                            kc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, opt_.capacity, kvInvDen, c.qkClip},
+                            kc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, kvCap, kvPosMask, kvInvDen, c.qkClip},
                   kvDim / 128, (T + 31) / 32);
     gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_sconv_b_vh" : "inkling_sconv_b_v"],
                   SconvPush{S("v_in"), addr(bp + "attn_v_conv.weight"), ringV, isSwa ? 0 : S("vdyn"), 0,
-                            vc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, opt_.capacity, kvInvDen, c.eps},
+                            vc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, kvCap, kvPosMask, kvInvDen, c.eps},
                   kvDim / 128, (T + 31) / 32);
   } else {
     gpu_.dispatch(pipe_["inkling_sconv_k"],
                   SconvPush{S("k_in"), addr(bp + "attn_k_conv.weight"), ringK, isSwa ? 0 : S("kdyn"), 0,
-                            kc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, opt_.capacity, kvInvDen, c.qkClip},
+                            kc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, kvCap, kvPosMask, kvInvDen, c.qkClip},
                   kvDim / 128);
     gpu_.dispatch(pipe_["inkling_sconv_v"],
                   SconvPush{S("v_in"), addr(bp + "attn_v_conv.weight"), ringV, isSwa ? 0 : S("vdyn"), 0,
-                            vc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, opt_.capacity, kvInvDen, c.eps},
+                            vc, kvDim, T, kvDim, isSwa ? 0u : c.kvHeads, pos0, kvCap, kvPosMask, kvInvDen, c.eps},
                   kvDim / 128);
   }
   InkAttnPrepPush ap{
@@ -880,7 +932,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
     uint32_t lastPos = pos0 + T - 1u;
     uint32_t chunks = (lastPos / AttnChunk + 1u) - chunk0;
     InkAttnBPush abp{S("q"), S("r"), S("sinks"), relBiasAddr, kc, vc, S("g_in"), S("part"), S("attn_o"),
-                     c.heads, c.kvHeads, pos0, opt_.capacity, chunks, isSwa ? c.swaWindow : 0u, extent, chunk0};
+                     c.heads, c.kvHeads, pos0, kvCap, chunks, isSwa ? c.swaWindow : 0u, extent, chunk0, kvPosMask};
     gpu_.dispatch(pipe_.at("inkling_attn_b" + std::to_string(T)), abp, c.kvHeads, chunks);
     gpu_.barrier();
     if (chunks > 1u) {
@@ -903,7 +955,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
       if (splits > 1u) kbPer = (totalKb + splits - 1u) / splits;
     }
     InkAttnFaPush fp{S("q"), S("r"), S("sinks"), relBiasAddr, kc, vc, S("g_in"), S("attn_o"), S("part"),
-                     c.heads, c.kvHeads, pos0, opt_.capacity, T, isSwa ? c.swaWindow : 0u, extent, kbPer};
+                     c.heads, c.kvHeads, pos0, kvCap, T, isSwa ? c.swaWindow : 0u, extent, kbPer, kvPosMask};
     if (splits > 1u) {
       gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_attn_fa_hs" : "inkling_attn_fa_s"], fp,
                     (T + 31u) / 32u, c.kvHeads, splits);
@@ -924,7 +976,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
       InkAttnPush atp{
           S("q") + uint64_t(t0) * qDim * 4, S("r") + uint64_t(t0) * rDim * 4,
           S("sinks") + uint64_t(t0) * c.heads * 4, relBiasAddr, kc, vc, S("part"),
-          c.heads, c.kvHeads, pos0 + t0, opt_.capacity, chunks, isSwa ? c.swaWindow : 0u, extent, chunk0};
+          c.heads, c.kvHeads, pos0 + t0, kvCap, chunks, isSwa ? c.swaWindow : 0u, extent, chunk0, kvPosMask};
       gpu_.dispatch(pipe_["inkling_attn"], atp, c.kvHeads, chunks, nt);
       gpu_.barrier();
       InkAttnMergePush mgp{S("part"), S("g_in") + uint64_t(t0) * qDim * 4,
@@ -963,7 +1015,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   if (batchMode && T > 1) {
     gpu_.dispatch(pipe_[fp16AttnPipe ? "inkling_sconv_b_h" : "inkling_sconv_b"],
                   SconvPush{S("tmp"), addr(bp + "attn_post_conv.weight"), ringAo, 0,
-                            newBlock ? 0 : xAddr, xAddr, H, T, H, 0u, 0u, 0u, staticInvDen, 0.0f},
+                            newBlock ? 0 : xAddr, xAddr, H, T, H, 0u, 0u, 0u, 0u, staticInvDen, 0.0f},
                   H / 128, (T + 31) / 32);
     gpu_.barrier();
     // Overlap ringAo save (reads tmp, writes ringAo/ringAoOut) with Step 9 FFN mix (reads blocks/x, writes xn).
@@ -972,7 +1024,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   } else {
     gpu_.dispatch(pipe_["inkling_sconv"],
                   SconvPush{S("tmp"), addr(bp + "attn_post_conv.weight"), ringAo, 0,
-                            newBlock ? 0 : xAddr, xAddr, H, T, H, 0u, 0u, 0u, staticInvDen, 0.0f},
+                            newBlock ? 0 : xAddr, xAddr, H, T, H, 0u, 0u, 0u, 0u, staticInvDen, 0.0f},
                   H / 128);
     gpu_.barrier();
   }
@@ -1136,7 +1188,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
     const bool ffnTmpFp16 = !verifyMode;
     gpu_.dispatch(pipe_[ffnTmpFp16 ? "inkling_sconv_b_h" : "inkling_sconv_b"],
                   SconvPush{S("tmp"), addr(bp + "ffn_post_conv.weight"), ringFo, 0,
-                            xAddr, xAddr, H, T, H, 0u, 0u, 0u, staticInvDen, 0.0f},
+                            xAddr, xAddr, H, T, H, 0u, 0u, 0u, 0u, staticInvDen, 0.0f},
                   H / 128, (T + 31) / 32);
     gpu_.barrier();
     gpu_.dispatch(pipe_[ffnTmpFp16 ? "inkling_sconv_save_h" : "inkling_sconv_save"],
@@ -1144,7 +1196,7 @@ void Model::inkling_layer(uint32_t slot, uint32_t phys, uint32_t T, uint32_t pos
   } else {
     gpu_.dispatch(pipe_["inkling_sconv"],
                   SconvPush{S("tmp"), addr(bp + "ffn_post_conv.weight"), ringFo, 0,
-                            xAddr, xAddr, H, T, H, 0u, 0u, 0u, staticInvDen, 0.0f},
+                            xAddr, xAddr, H, T, H, 0u, 0u, 0u, 0u, staticInvDen, 0.0f},
                   H / 128);
     gpu_.barrier();
   }

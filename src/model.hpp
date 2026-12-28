@@ -310,6 +310,20 @@ private:
   bool isInkling_ = false;
   bool isQwen4_ = false;
   uint32_t inkSlots_ = 0;
+  // SWA-aware windowed KV (Inkling-2-Mini): the global-attention slots keep the
+  // full-capacity sparse-paged kv_ buffer; the sliding-window slots live in
+  // kvSwa_, a dense ring of swaRingPos_ positions that never grows. Only the KV
+  // *address* wraps (pos & (swaRingPos_-1)); distances/RoPE/rel-bias stay
+  // absolute. swaRingPos_ is derived at init as the smallest power of two >=
+  // max(swaWindow, 1024) that also covers opt_.chunk + swaWindow: a single prefill
+  // dispatch writes up to opt_.chunk positions at once, and stale K/V left by
+  // partially-rejected speculative tokens must never alias a live window entry.
+  vk::Buffer kvSwa_;
+  std::vector<uint8_t> slotIsSwa_;    // per virtual slot: 1 = SWA ring, 0 = global
+  std::vector<uint32_t> slotKvIndex_; // per virtual slot: index within its buffer
+  uint32_t swaRingPos_ = 8192;        // SWA ring capacity (power of two; re-derived at init)
+  uint32_t nGlobalSlots_ = 0;
+  uint32_t nSwaSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;
   int32_t pleTokenRing_[2] = {-1, -1};
@@ -348,6 +362,7 @@ private:
   struct Snapshot {
     vk::Buffer state;
     std::vector<vk::Buffer> kv;
+    vk::Buffer kvSwa; // Inkling SWA ring snapshot (fixed swaRingPos_ region)
     vk::Buffer dsparkKv;
     vk::Buffer qsaRawK;
     vk::Buffer qsaPooledK;
