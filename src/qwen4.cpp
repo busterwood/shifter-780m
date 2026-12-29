@@ -141,6 +141,19 @@ bool exl3_moe_res() {
   return v;
 }
 
+// The EXL3 n-gram codec only supports K=4 / row_dim=128; other safetensors
+// tables (e.g. K=8) must not shadow a usable GGUF engram.
+static bool engram_safetensors_usable(const std::filesystem::path &p) {
+  std::ifstream f(p, std::ios::binary);
+  uint64_t n = 0;
+  if (!f.read(reinterpret_cast<char *>(&n), 8) || n == 0 || n > (64ull << 20)) return false;
+  std::string h(size_t(n), '\0');
+  if (!f.read(&h[0], std::streamsize(n))) return false;
+  h.erase(std::remove(h.begin(), h.end(), ' '), h.end());
+  return h.find("\"K\":\"4\"") != std::string::npos &&
+         h.find("\"row_dim\":\"128\"") != std::string::npos;
+}
+
 std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
   std::vector<std::filesystem::path> dirs;
   if (std::filesystem::is_directory(modelPath)) {
@@ -161,7 +174,12 @@ std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
   for (const auto &dir : dirs) {
     for (const char *c : cands) {
       auto p = dir / c;
-      if (std::filesystem::exists(p)) return p;
+      if (!std::filesystem::exists(p)) continue;
+      if (p.extension() == ".safetensors" && !engram_safetensors_usable(p)) {
+        std::fprintf(stderr, "ple: skipping %s (not EXL3 K=4/row_dim=128)\n", p.c_str());
+        continue;
+      }
+      return p;
     }
   }
   // A split llama.cpp GGUF (Unsloth) keeps the n-gram table in one shard of its own.
