@@ -149,6 +149,7 @@ std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
   }
   dirs.push_back(modelPath.parent_path());
   static const char *cands[] = {
+      "ngram_embedding.safetensors",
       "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
       "Qwen4-35B-A3B-engram-Q5_1.gguf_file",
       "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
@@ -328,6 +329,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["exl3_qgu_s_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 0u});
     pipe_["exl3_qgu_s_r1"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 1u});
     pipe_["exl3_qgu_t_h_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {1u, 1u, 0u});
+    // Dedicated exact 6-bit mul1 output-head GEMV; T=1 only.
+    pipe_["exl3_gemv_6_r1"] = mk("exl3_gemv6", sizeof(Exl3GemvPush), {0u, 1u});
     for (uint32_t b : {3u, 4u, 5u}) {
       std::string sb = std::to_string(b);
       pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u});
@@ -339,7 +342,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
             mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, ft, 1u, 1u, nwB});
       }
     }
-    for (uint32_t b : {3u, 4u}) {
+    for (uint32_t b : {3u, 4u, 5u}) {
       std::string sb = std::to_string(b);
       pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u});
       pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
@@ -347,7 +350,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
         pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
         pipe_["exl3_gemm_" + sb + "_128_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 128u, 1u});
       } else {
-        pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm_rdna2", sizeof(Exl3GemmPush), {b, 64u, 1u});
+        if (b != 5u) pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm_rdna2", sizeof(Exl3GemmPush), {b, 64u, 1u});
       }
     }
   }
@@ -476,8 +479,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       pp.headDim = c.pleHeadDim;
       pleTable_ = std::make_unique<ple::EngramTable>(ep, pp);
       if (opt_.verbose)
-        std::fprintf(stderr, "ple: loaded SSD engram %s (type=%u, rows=%llu, %zu B/row)\n",
-                     ep.filename().c_str(), pleTable_->ggml_type(),
+        std::fprintf(stderr, "ple: loaded SSD engram %s (format=%s, rows=%llu, %zu B/row)\n",
+                     ep.filename().c_str(), pleTable_->format_name(),
                      (unsigned long long)pleTable_->rows(), pleTable_->row_bytes());
     } else if (opt_.verbose) {
       std::fprintf(stderr, "ple: warning: no engram file found; PLE injection disabled\n");
@@ -2234,6 +2237,11 @@ void Model::qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool bat
     if (T == 1u) {
       Exl3GemvPush hd{addr(hw.core), recs, addr(hw.svh), outLogits, 0, H, c.vocab, 0u, Rec4k, c.vocab, 0u};
       gpu_.dispatch(pipe_.at("exl3_gemv_" + sb + "_r1"), hd, c.vocab / 128u, 1u);
+    } else if (hw.exl3Bits == 6u) {
+      // The optimized 6-bit shader maps one token to gl_WorkGroupID.y and
+      // uses the same per-token record/output strides as the T=1 path.
+      Exl3GemvPush hd{addr(hw.core), recs, addr(hw.svh), outLogits, 0, H, c.vocab, 0u, Rec4k, c.vocab, 0u};
+      gpu_.dispatch(pipe_.at("exl3_gemv_6_r1"), hd, c.vocab / 128u, T);
     } else {
       Exl3GemvBPush hd{addr(hw.core), recs, addr(hw.svh), outLogits, 0, 0, 0,
                        H, c.vocab, 0u, Rec4k, c.vocab, 0u, T};

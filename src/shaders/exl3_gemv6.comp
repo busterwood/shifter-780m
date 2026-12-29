@@ -1,0 +1,125 @@
+#version 460
+// Dedicated T=1 EXL3 6-bit mul1 output-head GEMV. Trellis states are exact 6-bit
+// packed values; mul1 values are decoded with explicit binary16 RNE.
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+#include "exl3_mul1_rne.glsl"
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint OUT_FP16 = 0;
+layout(constant_id = 1) const uint N_WAVES = 1;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, a_rec, svh, out_, sel;
+  uint K, N, expertStrideBytes, aStrideB, outStride, outColOff;
+} p;
+
+const uint K_WAVES = 4u / N_WAVES;
+const uint TILES_W = 8u / N_WAVES;
+const uint TILE_WORDS = 48u;
+shared float s_red[4][128];
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nWave = sg & (N_WAVES - 1u);
+  uint kWave = sg / N_WAVES;
+  uint nb0 = gl_WorkGroupID.x * 8u;
+  uint nbWave = nb0 + nWave * TILES_W;
+  uint slot = gl_WorkGroupID.y;
+  uint expert = (p.sel != uint64_t(0)) ? U32(p.sel).v[slot] : 0u;
+
+  uint KT = p.K >> 4u;
+  uint NT = p.N >> 4u;
+  uint64_t tBase = p.trellis + uint64_t(expert) * uint64_t(p.expertStrideBytes);
+  uint64_t aBase = p.a_rec + uint64_t(slot) * uint64_t(p.aStrideB);
+  uint m = lane & 3u;
+  uint col0 = lane >> 2u;
+
+  s_red[sg][lane] = 0.0;
+  barrier();
+
+  // Exact MSB-first 16-bit windows from the 48-word circular tile.
+  // State i starts at ((i + 257) * 6 - 16) modulo 1536 bits, matching the
+  // safetensors trellis format and the independent CPU bit-reader.
+
+  vec2 acc1[TILES_W], acc2[TILES_W];
+  [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+    acc1[ni] = vec2(0.0);
+    acc2[ni] = vec2(0.0);
+  }
+
+  for (uint kt = kWave; kt < KT; kt += K_WAVES) {
+    U16 A1 = U16(aBase + EXL3_A1_OFF + uint64_t(kt * 16u));
+    uint b01 = uint(A1.v[m]);
+    uint b23 = uint(A1.v[m + 4u]);
+    ivec4 a1 = ivec4(int(b01 << 24u) >> 24, int(b01 << 16u) >> 24,
+                     int(b23 << 24u) >> 24, int(b23 << 16u) >> 24);
+    U16 A2 = U16(aBase + EXL3_A1_OFF + uint64_t(p.K) + uint64_t(kt * 16u));
+    uint r01 = uint(A2.v[m]);
+    uint r23 = uint(A2.v[m + 4u]);
+    ivec4 a2 = ivec4(int(r01 << 24u) >> 24, int(r01 << 16u) >> 24,
+                     int(r23 << 24u) >> 24, int(r23 << 16u) >> 24);
+
+    uint64_t rowTileBase = tBase + uint64_t((kt * NT + nbWave) * TILE_WORDS) * 4u;
+    [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+      U32 T = U32(rowTileBase + uint64_t(ni * TILE_WORDS) * 4u);
+      uint startBit = (lane * 48u + 1526u) % 1536u;
+      uint startWord = startBit >> 5u;
+      uint bitOff = startBit & 31u;
+      uint wi1 = startWord + 1u; if (wi1 >= TILE_WORDS) wi1 -= TILE_WORDS;
+      uint wi2 = startWord + 2u; if (wi2 >= TILE_WORDS) wi2 -= TILE_WORDS;
+      uint wi3 = startWord + 3u; if (wi3 >= TILE_WORDS) wi3 -= TILE_WORDS;
+      uint t0 = T.v[startWord], t1 = T.v[wi1], t2 = T.v[wi2], t3 = T.v[wi3];
+      [[unroll]] for (uint j = 0u; j < 8u; j += 2u) {
+        uint bit0 = bitOff + j * 6u;
+        uint wi0 = bit0 >> 5u, sh0 = bit0 & 31u;
+        uint hi0 = wi0 == 0u ? t0 : (wi0 == 1u ? t1 : t2);
+        uint lo0 = wi0 == 0u ? t1 : (wi0 == 1u ? t2 : t3);
+        uint state0 = uint(((uint64_t(hi0) << 32ul) | uint64_t(lo0)) >> (48u - sh0)) & 0xffffu;
+        uint bit1 = bit0 + 6u;
+        uint wiA = bit1 >> 5u, shA = bit1 & 31u;
+        uint hiA = wiA == 0u ? t0 : (wiA == 1u ? t1 : t2);
+        uint loA = wiA == 0u ? t1 : (wiA == 1u ? t2 : t3);
+        uint state1 = uint(((uint64_t(hiA) << 32ul) | uint64_t(loA)) >> (48u - shA)) & 0xffffu;
+        vec2 weight = exl3_mul1_decode2_rne(uvec2(state0, state1));
+        acc1[ni][j >> 2u] += weight.x * float(a1[j & 3u]);
+        acc1[ni][(j + 1u) >> 2u] += weight.y * float(a1[(j + 1u) & 3u]);
+        acc2[ni][j >> 2u] += weight.x * float(a2[j & 3u]);
+        acc2[ni][(j + 1u) >> 2u] += weight.y * float(a2[(j + 1u) & 3u]);
+      }
+    }
+  }
+
+  float q1 = F32(aBase).v[0];
+  float q2 = F32(aBase).v[1];
+  uint colBase = nWave * TILES_W * 16u;
+  [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+    acc1[ni] += subgroupShuffleXor(acc1[ni], 1u);
+    acc1[ni] += subgroupShuffleXor(acc1[ni], 2u);
+    acc2[ni] += subgroupShuffleXor(acc2[ni], 1u);
+    acc2[ni] += subgroupShuffleXor(acc2[ni], 2u);
+    if (m == 0u) {
+      vec2 val = q1 * acc1[ni] + q2 * acc2[ni];
+      s_red[kWave][colBase + ni * 16u + col0] = val.x;
+      s_red[kWave][colBase + ni * 16u + col0 + 8u] = val.y;
+    }
+  }
+  barrier();
+
+  if (sg == 0u) {
+    uint base4 = lane * 4u;
+    vec4 v = vec4(0.0);
+    [[unroll]] for (uint wave = 0u; wave < K_WAVES; ++wave)
+      v += vec4(s_red[wave][base4], s_red[wave][base4 + 1u], s_red[wave][base4 + 2u], s_red[wave][base4 + 3u]);
+    had128_wave(v, lane);
+    V2U SV = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u);
+    uvec2 svp = SV.v[lane];
+    v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+    uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * (OUT_FP16 != 0u ? 2u : 4u);
+    if (OUT_FP16 != 0u)
+      V2U(outPtr).v[lane] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    else
+      F4(outPtr).v[lane] = v;
+  }
+}

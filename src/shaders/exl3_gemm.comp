@@ -28,6 +28,7 @@ shared uint Wp[TN * KP_U32];
 shared uint Ap[TM * KP_U32];
 shared float tokSc[TM];
 shared float tokBias[TM];
+shared uint s5[8][40];
 
 void store_i8_quads(uint w0, uint w1, uint w2, uint w3,
                     uint w4, uint w5, uint w6, uint w7,
@@ -52,6 +53,15 @@ void store_i8_quads(uint w0, uint w1, uint w2, uint w3,
     Wp[nBase1 + kOff]      = (p45 | (q45 << 16u)) ^ 0x80808080u;
     Wp[nBase1 + kOff + 2u] = (p67 | (q67 << 16u)) ^ 0x80808080u;
   }
+}
+
+uint win5(uint x0, uint x1, uint x2, uint s) {
+  if (s < 32u) {
+    uint64_t m = (uint64_t(x1) << 32ul) | uint64_t(x2);
+    return uint(m >> s) & 0xFFFFu;
+  }
+  uint64_t m = (uint64_t(x0) << 32ul) | uint64_t(x1);
+  return uint(m >> (s - 32u)) & 0xFFFFu;
 }
 
 void main() {
@@ -106,6 +116,17 @@ void main() {
     k3_i2 = wrap_w((b1 + 20u) >> 5u, 24u);
     k3_s2 = (0u - (b1 + 21u)) & 31u;
   }
+  uint k5_idx0 = 0u, k5_idx1 = 0u, k5_idx2 = 0u, k5_sh = 0u;
+  if (BITS == 5u) {
+    uint t0l5 = lane << 3u;
+    uint b0_5 = (t0l5 + 257u) * 5u - 16u;
+    uint b2_5 = b0_5 + 51u;
+    uint iend = wrap_w((b2_5 - 1u) >> 5u, 40u);
+    k5_idx2 = iend;
+    k5_idx1 = iend == 0u ? 39u : iend - 1u;
+    k5_idx0 = k5_idx1 == 0u ? 39u : k5_idx1 - 1u;
+    k5_sh = (0u - b2_5) & 31u;
+  }
   uint shuf4 = (lane + 31u) & 31u;
   uint clampL24 = min(lane, 23u);
 
@@ -119,10 +140,10 @@ void main() {
 
   uvec4 nxa0 = ok0 ? V4(xBase0).v[0] : uvec4(0u);
   uvec4 nxa1 = (TM == 128u && nt > 64u && ok1) ? V4(xBase1).v[0] : uvec4(0u);
-  uint ntw[4];
+  uint ntw[4], ntwB[4];
   [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
     U32 Tbuf = U32(wTileBase + uint64_t(kti) * kTileStepBytes);
-    ntw[kti] = (BITS == 4u) ? Tbuf.v[lane] : Tbuf.v[clampL24];
+    ntw[kti] = (BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]; ntwB[kti] = (BITS == 5u && lane < 8u) ? Tbuf.v[32u + lane] : 0u;
   }
 
   for (uint kt = 0u; kt < KT; kt += 4u) {
@@ -141,6 +162,17 @@ void main() {
         uint s = (b >> 20u) | (a << 12u);
         store_i8_quads((s >> 8u) & 0xFFFFu, (s >> 4u) & 0xFFFFu, s & 0xFFFFu, b >> 16u,
                        (b >> 12u) & 0xFFFFu, (b >> 8u) & 0xFFFFu, (b >> 4u) & 0xFFFFu, b & 0xFFFFu,
+                       sg, lane, kti);
+      } else if (BITS == 5u) {
+        s5[sg][lane] = ntw[kti];
+        if (lane < 8u) s5[sg][32u + lane] = ntwB[kti];
+        subgroupMemoryBarrierShared();
+        uint x0 = s5[sg][k5_idx0], x1 = s5[sg][k5_idx1], x2 = s5[sg][k5_idx2];
+        subgroupMemoryBarrierShared();
+        store_i8_quads(win5(x0, x1, x2, k5_sh + 35u), win5(x0, x1, x2, k5_sh + 30u),
+                       win5(x0, x1, x2, k5_sh + 25u), win5(x0, x1, x2, k5_sh + 20u),
+                       win5(x0, x1, x2, k5_sh + 15u), win5(x0, x1, x2, k5_sh + 10u),
+                       win5(x0, x1, x2, k5_sh + 5u),  win5(x0, x1, x2, k5_sh),
                        sg, lane, kti);
       } else {
         uint a = subgroupShuffle(ntw[kti], k3_i0);
@@ -161,7 +193,7 @@ void main() {
       if (TM == 128u && nt > 64u) nxa1 = ok1 ? V4(xBase1 + uint64_t(kn * 16u)).v[0] : uvec4(0u);
       [[unroll]] for (uint kti = 0u; kti < 4u; ++kti) {
         U32 Tbuf = U32(wTileBase + uint64_t(kn + kti) * kTileStepBytes);
-        ntw[kti] = (BITS == 4u) ? Tbuf.v[lane] : Tbuf.v[clampL24];
+        ntw[kti] = (BITS == 3u) ? Tbuf.v[clampL24] : Tbuf.v[lane]; ntwB[kti] = (BITS == 5u && lane < 8u) ? Tbuf.v[32u + lane] : 0u;
       }
     }
 
