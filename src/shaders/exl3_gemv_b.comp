@@ -24,6 +24,8 @@ layout(push_constant, scalar) uniform P {
 const uint K_WAVES = 4u / N_WAVES;
 const uint TILES_W = 8u / N_WAVES;
 const uint TILE_U32 = 8u * BITS;
+const uint NTL5 = (TILES_W < 4u) ? TILES_W : 4u;
+const uint GRP5 = TILES_W / NTL5;
 
 shared uint s_tile[4][160];  // used only for BITS == 5
 shared float s_red[4][128];
@@ -53,6 +55,31 @@ void decode_b5_i8(uint sg, uint baseOff, uint k5_idx0, uint k5_idx1, uint k5_idx
   uint m0  = (lo >> 20u) | (mid << 12u);
   q0 = decode_mul1_i8_quad((m0 >> 15u) & 0xFFFFu, (m0 >> 10u) & 0xFFFFu, (m0 >> 5u) & 0xFFFFu, m0 & 0xFFFFu);
   q1 = decode_mul1_i8_quad((lo >> 15u) & 0xFFFFu, (lo >> 10u) & 0xFFFFu, (lo >> 5u) & 0xFFFFu, lo & 0xFFFFu);
+}
+
+int hp5(uint w) { return int(mul1_hash(w) ^ 0x80808080u); }
+
+void stage_b5(uint sg, uint lane, uint64_t tileBase, uint nWords) {
+  U32 Tb = U32(tileBase);
+  subgroupMemoryBarrierShared();
+  [[unroll]] for (uint u = 0u; u < 5u; ++u) {
+    uint idx = u * 32u + lane;
+    if (idx < nWords) s_tile[sg][idx] = Tb.v[idx];
+  }
+  subgroupMemoryBarrierShared();
+}
+
+void windows_b5(uint sg, uint baseOff, uint i0, uint i1, uint i2, uint sh,
+                out uint w0, out uint w1, out uint w2, out uint w3,
+                out uint w4, out uint w5, out uint w6, out uint w7) {
+  uint u0 = s_tile[sg][baseOff + i0];
+  uint u1 = s_tile[sg][baseOff + i1];
+  uint u2 = s_tile[sg][baseOff + i2];
+  uint lo  = uint(((uint64_t(u1) << 32ul) | uint64_t(u2)) >> sh);
+  uint mid = uint(((uint64_t(u0) << 32ul) | uint64_t(u1)) >> sh);
+  uint m0  = (lo >> 20u) | (mid << 12u);
+  w0 = (m0 >> 15u) & 0xFFFFu; w1 = (m0 >> 10u) & 0xFFFFu; w2 = (m0 >> 5u) & 0xFFFFu; w3 = m0 & 0xFFFFu;
+  w4 = (lo >> 15u) & 0xFFFFu; w5 = (lo >> 10u) & 0xFFFFu; w6 = (lo >> 5u) & 0xFFFFu; w7 = lo & 0xFFFFu;
 }
 
 void dot8(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7,
@@ -327,6 +354,20 @@ void main() {
                         + dotPacked4x8EXT(p6, s2_2) + dotPacked4x8EXT(p7, s2_3);
           }
         }
+      } else if (BITS == 5u) {
+        [[unroll]] for (uint grp = 0u; grp < GRP5; ++grp) {
+          stage_b5(sg, lane, rowTileBase + uint64_t(grp * NTL5 * 40u) * 4u, NTL5 * 40u);
+          [[unroll]] for (uint ti = 0u; ti < NTL5; ++ti) {
+            uint ni = grp * NTL5 + ti;
+            uint w0, w1, w2, w3, w4, w5, w6, w7;
+            windows_b5(sg, ti * 40u, k5_idx0, k5_idx1, k5_idx2, k5_sh, w0, w1, w2, w3, w4, w5, w6, w7);
+            int p0 = hp5(w0), p1 = hp5(w1), p2 = hp5(w2), p3 = hp5(w3);
+            int p4 = hp5(w4), p5 = hp5(w5), p6 = hp5(w6), p7 = hp5(w7);
+            dot8(p0, p1, p2, p3, p4, p5, p6, p7, s1_0, s1_1, s1_2, s1_3, acc1[ni]);
+            if (RESIDUAL != 0u)
+              dot8(p0, p1, p2, p3, p4, p5, p6, p7, s2_0, s2_1, s2_2, s2_3, acc2[ni]);
+          }
+        }
       }
     }
     float q1s = F32(aBase).v[0];
@@ -549,6 +590,24 @@ void main() {
                                + dotPacked4x8EXT(p2, s2[t][2]) + dotPacked4x8EXT(p3, s2[t][3]);
                 acc2[t][ni].y += dotPacked4x8EXT(p4, s2[t][0]) + dotPacked4x8EXT(p5, s2[t][1])
                                + dotPacked4x8EXT(p6, s2[t][2]) + dotPacked4x8EXT(p7, s2[t][3]);
+              }
+            }
+          }
+        }
+      } else if (BITS == 5u) {
+        [[unroll]] for (uint grp = 0u; grp < GRP5; ++grp) {
+          stage_b5(sg, lane, rowTileBase + uint64_t(grp * NTL5 * 40u) * 4u, NTL5 * 40u);
+          [[unroll]] for (uint ti = 0u; ti < NTL5; ++ti) {
+            uint ni = grp * NTL5 + ti;
+            uint w0, w1, w2, w3, w4, w5, w6, w7;
+            windows_b5(sg, ti * 40u, k5_idx0, k5_idx1, k5_idx2, k5_sh, w0, w1, w2, w3, w4, w5, w6, w7);
+            int p0 = hp5(w0), p1 = hp5(w1), p2 = hp5(w2), p3 = hp5(w3);
+            int p4 = hp5(w4), p5 = hp5(w5), p6 = hp5(w6), p7 = hp5(w7);
+            [[unroll]] for (uint t = 0u; t < MAX_T; ++t) {
+              if (t < curT) {
+                dot8(p0, p1, p2, p3, p4, p5, p6, p7, s1[t][0], s1[t][1], s1[t][2], s1[t][3], acc1[t][ni]);
+                if (RESIDUAL != 0u)
+                  dot8(p0, p1, p2, p3, p4, p5, p6, p7, s2[t][0], s2[t][1], s2[t][2], s2[t][3], acc2[t][ni]);
               }
             }
           }

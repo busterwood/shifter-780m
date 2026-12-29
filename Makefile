@@ -4,7 +4,12 @@ WITH_HSA ?= 0
 BUILD := build
 SRC := src
 OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/exl3_loader.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/qwen4.o $(BUILD)/vision.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/tool_grammar.o $(BUILD)/serve.o $(BUILD)/main.o
-SHADERS := $(wildcard $(SRC)/shaders/*.comp $(SRC)/shaders/*.glsl)
+SPV_SOURCES := $(wildcard $(SRC)/shaders/*.comp)
+SPV_TARGETS := $(patsubst $(SRC)/shaders/%.comp,$(BUILD)/spv/%.spv,$(SPV_SOURCES))
+SPV_DEPS := $(SPV_TARGETS:.spv=.d)
+GLSLC ?= glslc
+GLSLCFLAGS ?= --target-env=vulkan1.3 -O
+-include $(SPV_DEPS)
 
 # ---- Optional native gfx1103 kernels (HIP via clang) on ROCr / ROCm ----
 ROCR_PREFIX ?= $(if $(wildcard probes/rocr-local/root/opt/rocm/include),$(abspath probes/rocr-local/root)/opt/rocm,/opt/rocm)
@@ -27,7 +32,7 @@ ifeq ($(WITH_HSA),1)
   ENGINE_LIBS += $(HSA_LINK)
 endif
 
-all: $(BUILD)/engine $(BUILD)/spv/.stamp $(BUILD)/bench_attn $(BUILD)/bench_kvq8 $(BUILD)/bench_kvq4 $(BUILD)/bench_router $(BUILD)/bench_bf16b $(BUILD)/bench_exl3moe $(BUILD)/bench_fa $(BUILD)/bench_gemm_vk $(BUILD)/bench_moe_vk
+all: $(BUILD)/engine $(SPV_TARGETS) $(BUILD)/bench_attn $(BUILD)/bench_kvq8 $(BUILD)/bench_kvq4 $(BUILD)/bench_router $(BUILD)/bench_bf16b $(BUILD)/bench_exl3moe $(BUILD)/bench_fa $(BUILD)/bench_gemm_vk $(BUILD)/bench_moe_vk
 
 $(BUILD)/%.o: $(SRC)/%.cpp $(wildcard $(SRC)/*.hpp)
 	@mkdir -p $(BUILD)
@@ -104,9 +109,24 @@ $(BUILD)/bench_gemm_vk: bench/bench_gemm_vk.cpp $(BUILD)/vk.o
 $(BUILD)/bench_moe_vk: bench/bench_moe_vk.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
-$(BUILD)/spv/.stamp: $(SHADERS)
-	sh $(SRC)/shaders/build.sh $(BUILD)/spv
-	@touch $@
+# The depfile records the shader and every transitive include as prerequisites
+# for both outputs. Remaking a stale depfile also regenerates its SPIR-V output.
+$(BUILD)/spv/%.d: $(SRC)/shaders/%.comp
+	@mkdir -p $(dir $@)
+	$(GLSLC) $(GLSLCFLAGS) -MD -MF $@ -MT "$@ $(@:.d=.spv)" -I$(SRC)/shaders $< -o $(BUILD)/spv/$*.spv
+
+$(BUILD)/spv/%.spv: $(SRC)/shaders/%.comp
+	@mkdir -p $(dir $@)
+	$(GLSLC) $(GLSLCFLAGS) -I$(SRC)/shaders $< -o $@
+
+# Executables and shader-backed tests load SPIR-V at runtime. Order-only
+# prerequisites ensure fresh artifacts without relinking unchanged host binaries.
+SPV_RUNTIME_TARGETS := $(BUILD)/engine $(BUILD)/bench_attn $(BUILD)/bench_kvq8 $(BUILD)/bench_kvq4 \
+                       $(BUILD)/bench_router $(BUILD)/bench_bf16b $(BUILD)/bench_exl3moe $(BUILD)/bench_fa \
+                       $(BUILD)/bench_gemm_vk $(BUILD)/bench_moe_vk $(BUILD)/test_gemv_iq \
+                       $(BUILD)/test_ggml_kernels $(BUILD)/bench_gemm_iq $(BUILD)/make_shi4 \
+                       $(BUILD)/convert_inkling_shi4 $(BUILD)/convert_qwen4_shi4
+$(SPV_RUNTIME_TARGETS): | $(SPV_TARGETS)
 
 clean:
 	rm -rf $(BUILD)
@@ -131,13 +151,13 @@ $(BUILD)/shi4_fit.o: $(SRC)/shi4_fit.cpp $(SRC)/shi4_fit.hpp $(SRC)/hsa_rt.hpp
 $(BUILD)/test_fit: hip/test_fit.cpp $(BUILD)/shi4_fit.o $(BUILD)/hsa_rt.o $(BUILD)/hip/fit.hsaco
 	$(CXX) $(CXXFLAGS) hip/test_fit.cpp $(BUILD)/shi4_fit.o $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
-$(BUILD)/make_shi4: tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o $(BUILD)/hip/fit.hsaco $(BUILD)/spv/.stamp
+$(BUILD)/make_shi4: tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o $(BUILD)/hip/fit.hsaco
 	$(CXX) $(CXXFLAGS) -Ithird_party $(HSA_INC) tools/make_shi4.cpp $(BUILD)/shi4_fit.o $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/hsa_rt.o -o $@ -lvulkan $(HSA_LINK)
 
-$(BUILD)/convert_inkling_shi4: tools/convert_inkling_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/spv/.stamp
+$(BUILD)/convert_inkling_shi4: tools/convert_inkling_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) -Ithird_party tools/convert_inkling_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o -o $@ -lvulkan
 
-$(BUILD)/convert_qwen4_shi4: tools/convert_qwen4_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o $(BUILD)/spv/.stamp
+$(BUILD)/convert_qwen4_shi4: tools/convert_qwen4_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) -Ithird_party tools/convert_qwen4_shi4.cpp $(BUILD)/vk_fit.o $(BUILD)/vk.o -o $@ -lvulkan
 
 $(BUILD)/test_a4: hip/test_a4.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/a4.hsaco $(BUILD)/hip/gemm.hsaco
@@ -159,5 +179,5 @@ test-fa-slice: $(BUILD)/fa_slice_test
 $(BUILD)/fa_slice_gpu: tests/qwen36_fa_slice.cpp $(SRC)/fa_slice.hpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) -DTEST_FA_GPU -I$(SRC) $(ENGINE_FLAGS) $< $(BUILD)/vk.o -lvulkan -o $@
 
-test-fa-slice-gpu: $(BUILD)/fa_slice_gpu $(BUILD)/spv/.stamp
+test-fa-slice-gpu: $(BUILD)/fa_slice_gpu $(BUILD)/spv/attn_fa.spv
 	$< $(BUILD)/spv

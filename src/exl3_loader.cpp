@@ -638,17 +638,19 @@ void Checkpoint::decode_head_shortlist(const std::vector<uint32_t> &ids, std::ve
   for (auto &x : th) x.join();
 }
 
-// Bits per weight of a natively executed EXL3 trellis [K/16, N/16, 16*bits]. The GEMV/GEMM shaders
-// exist for 3, 4 and 5 bits only; a fractional rate (e.g. 3.5 bits, width 56) or other widths would
-// be read with the wrong layout, so they are rejected instead of producing garbage.
+// Bits per weight of a natively executed EXL3 trellis [K/16, N/16, 16*bits].
+// Experts remain limited to 3/4/5 bits; the output head additionally has a dedicated 6-bit GEMV.
 static uint32_t native_exl3_bits(const StTensor &tr, const std::string &name, uint64_t N, uint64_t K) {
   if (tr.shape.size() != 3 || tr.shape[0] != K / 16u || tr.shape[1] != N / 16u)
     throw Error("EXL3 tensor " + name + " has an unexpected trellis shape");
   const uint64_t w = tr.shape[2];
-  if (w % 16u != 0 || w / 16u < 3u || w / 16u > 5u)
+  const uint64_t bits = w / 16u;
+  const bool supported = bits >= 3u && bits <= 5u;
+  const bool head6 = name == "lm_head" && bits == 6u;
+  if (w % 16u != 0 || (!supported && !head6))
     throw Error("EXL3 tensor " + name + ": " + std::to_string(double(w) / 16.0) +
-                " bits per weight; only 3, 4 and 5 bits are supported for experts and lm_head");
-  return uint32_t(w / 16u);
+                " bits per weight; experts support 3, 4 and 5 bits, lm_head supports 3, 4, 5 and 6 bits");
+  return uint32_t(bits);
 }
 
 void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {

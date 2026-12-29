@@ -15,7 +15,9 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -209,6 +211,90 @@ inline size_t row_bytes(uint32_t ggmlType, uint32_t k) {
   }
 }
 
+inline uint16_t load_u16_le(const uint8_t *p) noexcept {
+  return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+}
+
+inline uint64_t load_u64_le(const uint8_t *p) noexcept {
+  uint64_t v = 0;
+  for (uint32_t i = 0; i < 8; ++i) v |= uint64_t(p[i]) << (8u * i);
+  return v;
+}
+
+inline uint16_t f32_to_f16_rne(float x) noexcept {
+  uint32_t u;
+  std::memcpy(&u, &x, sizeof(u));
+  const uint16_t sign = uint16_t((u >> 16) & 0x8000u);
+  const uint32_t exp = (u >> 23) & 0xFFu;
+  uint32_t mant = u & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    if (mant == 0) return uint16_t(sign | 0x7C00u);
+    return uint16_t(sign | 0x7C00u | (mant >> 13) | 1u);
+  }
+  int32_t he = int32_t(exp) - 127 + 15;
+  if (he >= 31) return uint16_t(sign | 0x7C00u);
+  if (he <= 0) {
+    if (he < -10) return sign;
+    mant |= 0x800000u;
+    const uint32_t shift = uint32_t(14 - he);
+    uint32_t q = mant >> shift;
+    const uint32_t rem = mant & ((uint32_t(1) << shift) - 1u);
+    const uint32_t halfway = uint32_t(1) << (shift - 1u);
+    if (rem > halfway || (rem == halfway && (q & 1u))) ++q;
+    return uint16_t(sign | q);
+  }
+  uint32_t q = mant >> 13;
+  const uint32_t rem = mant & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) {
+    ++q;
+    if (q == 0x400u) {
+      q = 0;
+      if (++he >= 31) return uint16_t(sign | 0x7C00u);
+    }
+  }
+  return uint16_t(sign | (uint16_t(he) << 10) | uint16_t(q));
+}
+
+inline const std::array<float, 65536> &exl3_mul1_lut() {
+  static const auto lut = [] {
+    std::array<float, 65536> t{};
+    const float kInv = f16_to_f32(0x1EEEu);
+    const float kBias = f16_to_f32(0xC931u);
+    for (uint32_t s = 0; s < 65536u; ++s) {
+      const uint32_t prod = s * 0x83DCD12Du;
+      const uint32_t sum = (prod & 0xFFu) + ((prod >> 8) & 0xFFu) +
+                           ((prod >> 16) & 0xFFu) + ((prod >> 24) & 0xFFu);
+      const float h = 1024.0f + float(sum);
+      volatile float scaled = h * kInv;
+      const float value = scaled + kBias;
+      t[s] = f16_to_f32(f32_to_f16_rne(value));
+    }
+    return t;
+  }();
+  return lut;
+}
+
+inline void dequant_exl3_ngram_row(const uint8_t *src, uint32_t dim, uint32_t K,
+                                   const uint16_t *headBias, float *dst) {
+  if (!src || !headBias || !dst || K != 4 || dim != 128)
+    throw std::runtime_error("unsupported EXL3 N-gram row shape/codec");
+  const float scale = f16_to_f32(load_u16_le(src));
+  const auto &lut = exl3_mul1_lut();
+  for (uint32_t i = 0; i < dim; ++i) {
+    uint32_t state = 0;
+    for (uint32_t m = 0; m < 16; ++m) {
+      int32_t pos = int32_t(i) - int32_t(m / K);
+      if (pos < 0) pos += int32_t(dim);
+      const uint32_t sb = uint32_t(pos) * K + (m % K);
+      const uint16_t word = load_u16_le(src + 2u + 2u * (sb >> 4));
+      state |= uint32_t((word >> (sb & 15u)) & 1u) << m;
+    }
+    volatile float deq = lut[state] * scale;
+    volatile float value = deq + f16_to_f32(headBias[i]);
+    dst[i] = f16_to_f32(f32_to_f16_rne(value));
+  }
+}
+
 } // namespace detail
 
 // SSD-backed GGUF reader for per_layer_token_embd.weight.
@@ -225,7 +311,10 @@ public:
       throw std::runtime_error("fstat failed for PLE engram file: " + path.string());
     }
     fileSize_ = uint64_t(st.st_size);
-    parse_gguf_header();
+    uint8_t magic[4];
+    detail::pread_exact(fd_, magic, sizeof(magic), 0);
+    if (std::memcmp(magic, "GGUF", 4) == 0) parse_gguf_header();
+    else parse_safetensors_header();
     start_pool();
   }
 
@@ -237,6 +326,7 @@ public:
   EngramTable &operator=(const EngramTable &) = delete;
 
   uint32_t ggml_type() const { return type_; }
+  const char *format_name() const noexcept { return exl3Ngram_ ? "EXL3-NGram" : "GGUF"; }
   uint64_t rows() const { return rows_; }
   uint32_t head_dim() const { return headDim_; }
   size_t row_bytes() const { return rowBytes_; }
@@ -261,8 +351,8 @@ public:
       uint8_t raw[256];
       uint64_t row = uint64_t(rowIds[h]);
       if (row >= rows_) throw std::runtime_error("PLE row out of range");
-      detail::pread_exact(fd_, raw, rowBytes_, dataOffset_ + row * rowBytes_);
-      detail::dequant_row(type_, raw, headDim_, slot.vec.data() + h * headDim_);
+      detail::pread_exact(fd_, raw, rowBytes_, row_file_offset_(row));
+      dequant_row_(raw, uint32_t(h), slot.vec.data() + h * headDim_);
     });
     slot.tok = int32_t(token);
     slot.p0 = prev2[0];
@@ -320,9 +410,8 @@ public:
         parallel_for_locked(nJobs, [&](size_t idx) {
           uint8_t raw[256];
           const Job &j = jobs[idx];
-          detail::pread_exact(fd_, raw, rowBytes_, dataOffset_ + j.row * rowBytes_);
-          detail::dequant_row(type_, raw, headDim_,
-                              dst + uint64_t(j.t) * H + uint64_t(j.h) * headDim_);
+          detail::pread_exact(fd_, raw, rowBytes_, row_file_offset_(j.row));
+          dequant_row_(raw, j.h, dst + uint64_t(j.t) * H + uint64_t(j.h) * headDim_);
         });
         for (uint32_t t = 0; t < T; ++t) {
           if (!missed[t]) continue;
@@ -373,8 +462,8 @@ public:
       uint32_t u = order[idx];
       uint64_t row = uint64_t(uniqRows[u]);
       if (row >= rows_) throw std::runtime_error("PLE row out of range");
-      detail::pread_exact(fd_, raw, rowBytes_, dataOffset_ + row * rowBytes_);
-      detail::dequant_row(type_, raw, headDim_, &uniqFloats[uint64_t(u) * headDim_]);
+      detail::pread_exact(fd_, raw, rowBytes_, row_file_offset_(row));
+      dequant_row_(raw, head_for_row_(uint32_t(uniqRows[u])), &uniqFloats[uint64_t(u) * headDim_]);
     });
 
     for (uint32_t t = 0; t < T; ++t) {
@@ -388,6 +477,161 @@ public:
   }
 
 private:
+  struct TrellisShard { uint32_t id = 0; uint64_t firstRow = 0, rows = 0, fileOffset = 0; };
+
+  uint32_t head_for_row_(uint32_t row) const {
+    for (uint32_t h = 0; h < uint32_t(params_.head_count()); ++h) {
+      const uint64_t begin = uint64_t(params_.headOffsets[h]);
+      const uint64_t end = begin + uint64_t(params_.headVocabSizes[h]);
+      if (row >= begin && row < end) return h;
+    }
+    throw std::runtime_error("PLE EXL3 row does not belong to a configured head");
+  }
+
+  uint64_t row_file_offset_(uint64_t row) const {
+    if (!exl3Ngram_) return dataOffset_ + row * rowBytes_;
+    auto it = std::upper_bound(trellisShards_.begin(), trellisShards_.end(), row,
+        [](uint64_t r, const TrellisShard &s) { return r < s.firstRow; });
+    if (it == trellisShards_.begin()) throw std::runtime_error("PLE EXL3 row precedes first shard");
+    --it;
+    if (row >= it->firstRow + it->rows) throw std::runtime_error("PLE EXL3 row outside shard");
+    return it->fileOffset + (row - it->firstRow) * rowBytes_;
+  }
+
+  void dequant_row_(const uint8_t *raw, uint32_t head, float *dst) const {
+    if (!exl3Ngram_) {
+      detail::dequant_row(type_, raw, headDim_, dst);
+      return;
+    }
+    if (head >= uint32_t(params_.head_count())) throw std::runtime_error("PLE EXL3 head out of range");
+    detail::dequant_exl3_ngram_row(raw, headDim_, exl3K_,
+        headBias_.data() + size_t(head) * headDim_, dst);
+  }
+
+  void parse_safetensors_header() {
+    if (fileSize_ < 8) throw std::runtime_error("truncated PLE Safetensors file");
+    uint8_t lenBytes[8];
+    detail::pread_exact(fd_, lenBytes, sizeof(lenBytes), 0);
+    const uint64_t headerLen = detail::load_u64_le(lenBytes);
+    constexpr uint64_t kMaxHeader = 64u * 1024u * 1024u;
+    if (headerLen == 0 || headerLen > kMaxHeader || headerLen + 8u > fileSize_)
+      throw std::runtime_error("invalid PLE Safetensors header length");
+    std::vector<char> bytes;
+    bytes.resize(size_t(headerLen));
+    detail::pread_exact(fd_, bytes.data(), bytes.size(), 8);
+    const auto header = nlohmann::json::parse(bytes.begin(), bytes.end());
+    const auto metadata = header.value("__metadata__", nlohmann::json::object());
+    auto meta_u32 = [&](const char *key) -> uint32_t {
+      if (!metadata.contains(key)) throw std::runtime_error(std::string("PLE Safetensors missing metadata ") + key);
+      return uint32_t(std::stoul(metadata.at(key).get<std::string>()));
+    };
+    if (metadata.value("format", std::string()) != "exl3_ngram_trellis" || meta_u32("version") != 1u ||
+        metadata.value("codebook", std::string()) != "mul1")
+      throw std::runtime_error("unsupported PLE Safetensors format/version/codebook");
+    exl3K_ = meta_u32("K");
+    headDim_ = meta_u32("row_dim");
+    if (exl3K_ != 4u || headDim_ != params_.headDim || headDim_ != 128u)
+      throw std::runtime_error("PLE EXL3 codec requires K=4 and row_dim=128");
+    const uint64_t expectedRows = std::stoull(metadata.at("rows").get<std::string>());
+    const uint64_t shardRows = std::stoull(metadata.at("shard_rows").get<std::string>());
+    const uint64_t dataBase = 8u + headerLen;
+    const uint32_t nHeads = uint32_t(params_.head_count());
+    if (nHeads != 16u) throw std::runtime_error("PLE EXL3 requires 16 heads");
+    std::map<uint32_t, TrellisShard> shards;
+    bool haveBias = false;
+    bool haveOffsets = false, haveSizes = false, haveMultipliers = false;
+    auto validate_i64_aux = [&](const nlohmann::json &info, const std::vector<uint64_t> &expected,
+                                const char *label) {
+      const auto shape = info.at("shape");
+      const auto offsets = info.at("data_offsets");
+      if (info.value("dtype", std::string()) != "I64" || shape.size() != 1 ||
+          shape[0] != expected.size())
+        throw std::runtime_error(std::string("invalid PLE EXL3 ") + label + " tensor");
+      const uint64_t begin = offsets.at(0).get<uint64_t>();
+      const uint64_t end = offsets.at(1).get<uint64_t>();
+      if (end < begin || end - begin != expected.size() * 8u || dataBase + end > fileSize_)
+        throw std::runtime_error(std::string("invalid PLE EXL3 ") + label + " offsets");
+      std::vector<uint8_t> raw(expected.size() * 8u);
+      detail::pread_exact(fd_, raw.data(), raw.size(), dataBase + begin);
+      for (size_t i = 0; i < expected.size(); ++i)
+        if (detail::load_u64_le(raw.data() + 8u * i) != expected[i])
+          throw std::runtime_error(std::string("PLE EXL3 ") + label + " disagrees with model config");
+    };
+    std::vector<uint64_t> expectedOffsets, expectedSizes;
+    expectedOffsets.reserve(nHeads);
+    expectedSizes.reserve(nHeads);
+    for (uint32_t h = 0; h < nHeads; ++h) {
+      expectedOffsets.push_back(uint64_t(params_.headOffsets.at(h)));
+      expectedSizes.push_back(uint64_t(params_.headVocabSizes.at(h)));
+    }
+    for (auto it = header.begin(); it != header.end(); ++it) {
+      const std::string name = it.key();
+      if (name == "__metadata__") continue;
+      const auto &info = it.value();
+      const std::string dtype = info.value("dtype", std::string());
+      const auto shape = info.at("shape");
+      const auto offsets = info.at("data_offsets");
+      if (name.size() >= 9 && name.compare(name.size() - 9, 9, "head_bias") == 0) {
+        if (haveBias || dtype != "F16" || shape.size() != 2 || shape[0] != nHeads || shape[1] != headDim_)
+          throw std::runtime_error("invalid PLE EXL3 head_bias tensor");
+        const uint64_t begin = offsets.at(0).get<uint64_t>();
+        const uint64_t end = offsets.at(1).get<uint64_t>();
+        if (end < begin || end - begin != uint64_t(nHeads) * headDim_ * 2u || dataBase + end > fileSize_)
+          throw std::runtime_error("invalid PLE EXL3 head_bias offsets");
+        std::vector<uint8_t> raw(size_t(end - begin));
+        detail::pread_exact(fd_, raw.data(), raw.size(), dataBase + begin);
+        headBias_.resize(size_t(nHeads) * headDim_);
+        for (size_t i = 0; i < headBias_.size(); ++i) headBias_[i] = detail::load_u16_le(raw.data() + 2u * i);
+        haveBias = true;
+      }
+      if (name.size() >= 12 && name.compare(name.size() - 12, 12, "head_offsets") == 0) {
+        if (haveOffsets) throw std::runtime_error("duplicate PLE EXL3 head_offsets");
+        validate_i64_aux(info, expectedOffsets, "head_offsets");
+        haveOffsets = true;
+      }
+      if (name.size() >= 16 && name.compare(name.size() - 16, 16, "head_vocab_sizes") == 0) {
+        if (haveSizes) throw std::runtime_error("duplicate PLE EXL3 head_vocab_sizes");
+        validate_i64_aux(info, expectedSizes, "head_vocab_sizes");
+        haveSizes = true;
+      }
+      if (name.size() >= 17 && name.compare(name.size() - 17, 17, "layer_multipliers") == 0) {
+        if (haveMultipliers) throw std::runtime_error("duplicate PLE EXL3 layer_multipliers");
+        validate_i64_aux(info, params_.multipliers, "layer_multipliers");
+        haveMultipliers = true;
+      }
+      const size_t pos = name.rfind(".shard_");
+      if (pos != std::string::npos && name.size() > pos + 7u && name.compare(name.size() - 8u, 8u, ".trellis") == 0) {
+        const uint32_t id = uint32_t(std::stoul(name.substr(pos + 7u, name.size() - (pos + 7u) - 8u)));
+        if (dtype != "I16" || shape.size() != 2 || shape[1] != 33u)
+          throw std::runtime_error("invalid PLE EXL3 trellis shard shape/dtype");
+        const uint64_t rows = shape[0].get<uint64_t>();
+        const uint64_t begin = offsets.at(0).get<uint64_t>();
+        const uint64_t end = offsets.at(1).get<uint64_t>();
+        if (rows != shardRows || end < begin || end - begin != rows * 66u || dataBase + end > fileSize_)
+          throw std::runtime_error("invalid PLE EXL3 trellis shard offsets");
+        if (!shards.emplace(id, TrellisShard{id, 0, rows, dataBase + begin}).second)
+          throw std::runtime_error("duplicate PLE EXL3 trellis shard");
+      }
+    }
+    if (!haveBias || !haveOffsets || !haveSizes || !haveMultipliers || shards.empty())
+      throw std::runtime_error("PLE Safetensors missing bias/hash metadata or trellis shards");
+    uint64_t first = 0;
+    uint64_t previousEnd = 0;
+    for (auto &[id, shard] : shards) {
+      if (id != trellisShards_.size() || (previousEnd && shard.fileOffset != previousEnd))
+        throw std::runtime_error("PLE EXL3 shard ids/offsets are not contiguous");
+      shard.firstRow = first;
+      first += shard.rows;
+      previousEnd = shard.fileOffset + shard.rows * 66u;
+      trellisShards_.push_back(shard);
+    }
+    if (first != expectedRows) throw std::runtime_error("PLE EXL3 total shard rows mismatch");
+    rows_ = first;
+    rowBytes_ = 66u;
+    exl3Ngram_ = true;
+    type_ = 0xFFFFFFFFu;
+  }
+
   void parse_gguf_header() {
     std::vector<uint8_t> hdr(64 * 1024);
     size_t toRead = size_t(std::min<uint64_t>(hdr.size(), fileSize_));
@@ -561,6 +805,10 @@ private:
   uint32_t headDim_ = 0;
   uint32_t type_ = 0;
   size_t rowBytes_ = 0;
+  bool exl3Ngram_ = false;
+  uint32_t exl3K_ = 0;
+  std::vector<uint16_t> headBias_;
+  std::vector<TrellisShard> trellisShards_;
 
   mutable std::mutex callMtx_;
   mutable std::array<CacheEntry, kCacheSize> cache_;
