@@ -230,7 +230,7 @@ class Engine:
             self.kv_budget = self.kv_budget_arg if self.kv_budget_arg > 0 else self.capacity
             # Optional protocol features: a stale binary only loses what needs them.
             self.caps = dict(hello.get("caps") or {})
-            if self.token_table is not None and self.caps.get("tool_grammar"):
+            if self.token_table is not None and (self.caps.get("tool_grammar") or self.caps.get("json_grammar")):
                 self._send_token_table(self._request)
         except WorkerInputError as e:
             # An error reply is never a hello; report it as the startup failure.
@@ -324,9 +324,9 @@ class Engine:
         return self.read()
 
     def set_token_table(self, table, special):
-        """Give the worker (and every replacement) the token bytes its tool-call grammar matches."""
+        """Give the worker (and every replacement) the token bytes its grammars match."""
         self.token_table = {"bytes_b64": [base64.b64encode(b).decode() for b in table], "special": list(special)}
-        if self.caps.get("tool_grammar"):
+        if self.caps.get("tool_grammar") or self.caps.get("json_grammar"):
             self._send_token_table(self.call)
 
     def _send_token_table(self, send):
@@ -335,10 +335,15 @@ class Engine:
             send(op="token_table", **self.token_table)
         except WorkerInputError as e:
             self.caps["tool_grammar"] = False
-            sys.stderr.write(f"engine: token table refused ({e}); tool calls are not constrained\n")
+            self.caps["json_grammar"] = False
+            sys.stderr.write(f"engine: token table refused ({e}); tool calls are not constrained "
+                             "and response_format is refused\n")
 
     def grammar_ok(self):
         return bool(self.caps.get("tool_grammar")) and self.token_table is not None
+
+    def json_grammar_ok(self):
+        return bool(self.caps.get("json_grammar")) and self.token_table is not None
 
     def call(self, **req):
         if self.p is None:

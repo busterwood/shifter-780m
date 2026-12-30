@@ -124,6 +124,33 @@ The engine matches calls on token bytes: `serve.py` sends the tokenizer's byte-l
 carry, a table the worker refuses, or an older engine binary fall back to unconstrained decoding. `make test-grammar`
 runs the grammar's and the masked sampler's unit tests on the CPU.
 
+## Structured output
+
+`response_format` constrains the reply on `/v1/chat/completions`, and `text.format` does on `/v1/responses`:
+
+| `response_format` | Reply |
+|---|---|
+| absent or `{"type": "text"}` | free text, no grammar |
+| `{"type": "json_object"}` | one complete JSON object |
+| `{"type": "json_schema", "json_schema": {"schema": ...}}` | one JSON document that fits the schema |
+| `{"type": "json_object", "schema": ...}` (llama.cpp's form) | the same as `json_schema` |
+
+Supported schema keywords:
+
+- `type` (a single one): `object`, `array`, `string`, `integer`, `number`, `boolean`, `null`;
+- `enum` of scalars, `items` (one schema), `properties` (up to 64), `required`, `additionalProperties: false`;
+- `title`, `description`, `default`, `examples`, `$schema`, `$id` and `$comment` are ignored. The schema is not shown
+  to the model, so describe the fields in the prompt.
+
+Only declared properties are generated, in any order. Anything else (`anyOf`, `$ref`, `pattern`, `minimum`, a list of
+types...) is a `400` rather than being ignored, and so are `response_format` together with `tools`, on `/v1/completions`,
+and on a model whose tokenizer is not byte-level BPE.
+
+Thinking is not constrained: the grammar starts at `</think>`. The mask applies to drafted and verified tokens too, as
+for tool calls. When `max_tokens` runs out, `finish_reason` is `length` and the document is incomplete. To stop loops,
+whitespace runs and nesting are limited to 64, and numbers to 16 integer digits, 16 fractional digits and 3 exponent
+digits. `make test-json-grammar` runs the grammar's unit tests on the CPU.
+
 ---
 
 ## Image input (Qwen4-35B-A3B)
