@@ -75,8 +75,9 @@ def valid_slot_filename(name):
 def is_ephemeral_request(body):
     """Detect one-shot background utility prompts (e.g. OpenCode session titling)
     that should never be cached and don't need long chain-of-thought thinking."""
-    if body.get("tools"):
-        return False
+    fmt = body.get("response_format")
+    if body.get("tools") or (fmt is not None and fmt != {"type": "text"}):
+        return False   # the one-shot path takes no grammar
     msgs = body.get("messages") or []
     if not msgs or len(msgs) > 3:
         return False
@@ -437,6 +438,8 @@ class Handler(BaseHTTPRequestHandler):
         Returns a dict with everything _chat_run needs.
         """
         m = self.model
+        response_grammar = (m.response_grammar(body)
+                            if body.get("response_format") is not None else None)
         cap = m.chat_reasoning_budget(body, ephemeral)
         tkw = m.template_kwargs(body, ephemeral=ephemeral) if cap >= 0 else None
         prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral, tkw=tkw)
@@ -453,7 +456,8 @@ class Handler(BaseHTTPRequestHandler):
                 "prompt": prompt, "comp_ctx": (prep_ctx[2], prep_ctx[3]), "budget": budget,
                 "split": split, "sys_split": sys_split,
                 "query_split": query_split, "preuser_split": preuser_split,
-                "thinking": prompt.endswith(("<think>\n", "<think>"))}
+                "thinking": prompt.endswith(("<think>\n", "<think>")),
+                "response_grammar": response_grammar}
 
     def _chat_run(self, ctx, serial, on_delta=None, on_progress=None):
         """Run the generation loop over a context from _chat_prepare.
@@ -471,6 +475,7 @@ class Handler(BaseHTTPRequestHandler):
         ids, images, comp_ctx = ctx["ids"], ctx["images"], ctx["comp_ctx"]
         prompt = ctx["prompt"]
         budget, thinking = ctx["budget"], ctx["thinking"]
+        constrained = ctx.get("response_grammar")   # a JSON document: nothing in it is a tool call
         split, sys_split = ctx["split"], ctx["sys_split"]
         query_split, preuser_split = ctx["query_split"], ctx["preuser_split"]
         stats = {}
@@ -509,7 +514,8 @@ class Handler(BaseHTTPRequestHandler):
                                 query_split=query_split, preuser_split=preuser_split,
                                 serial=serial, ephemeral=ephemeral,
                                 on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                reasoning_budget=budget, stats_out=stats, prompt_text=prompt):
+                                reasoning_budget=budget, stats_out=stats, prompt_text=prompt,
+                                **({"response_grammar": constrained} if constrained is not None else {})):
             text += delta
             if fin:
                 finish = fin
@@ -533,7 +539,7 @@ class Handler(BaseHTTPRequestHandler):
                     held = held.lstrip("\n")
                     if not held:
                         continue
-                if "<tool_call>" in text.split(THINK_CLOSE_TAG)[-1]:
+                if constrained is None and "<tool_call>" in text.split(THINK_CLOSE_TAG)[-1]:
                     continue  # tool calls are sent whole at the end
                 safe = held if "<" not in held[-12:] else held[:held.rfind("<")]
                 if safe:
@@ -551,7 +557,9 @@ class Handler(BaseHTTPRequestHandler):
                 reasoning, content = text[:close_at], text[close_at + len(THINK_CLOSE_TAG):]
             else:
                 reasoning, content = text, ""
-        content, calls = parse_tool_calls(content.strip("\n"), body.get("tools"))
+        content, calls = content.strip("\n"), []
+        if constrained is None:
+            content, calls = parse_tool_calls(content, body.get("tools"))
         if calls:
             finish = "tool_calls"
         usage = self._build_usage(m, stats, reasoning)
@@ -698,6 +706,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def completion(self, body):
         m = self.model
+        if body.get("response_format") not in (None, {"type": "text"}):
+            raise ValueError("response_format is only supported on /v1/chat/completions and /v1/responses")
         prompt = body["prompt"]
         ids = m.tok.encode(prompt, add_special_tokens=False).ids
         stats = {}

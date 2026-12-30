@@ -43,6 +43,7 @@ from .prompt import (
     normalize_messages,
     smart_resize_image,
 )
+from .json_grammar import compile_response_format
 from .tool_grammar import TOOL_XML_RE, token_byte_table, tool_grammar_tools
 
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
@@ -68,6 +69,7 @@ DEFAULT_MAX_TOKENS = 0
 
 class Model:
     tool_grammar_base = None  # the tool-call grammar's token ids (_init_tool_grammar), if supported
+    json_grammar_base = None  # the response_format grammar's token ids (_init_json_grammar), if supported
     # Per-run task identifier published as /slots id_task (llama.cpp's task id
     # analogue); run() increments it, so a class default keeps partial Model
     # instances (tests) working without an explicit __init__.
@@ -168,6 +170,7 @@ class Model:
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
+        self.json_grammar_base = self._init_json_grammar()
         # Counters of the most recently completed run (written at the end of
         # run(), read by GET /slots); None until the first request completes.
         self.last_stats = None
@@ -220,10 +223,54 @@ class Model:
         tools = tool_grammar_tools(body.get("tools"))
         if tools is None:
             return None
-        # The prompt leaves a thinking block open when its last think tag is an opening one.
+        return dict(base, in_think=self._in_think(prompt_ids, base), tools=tools)
+
+    @staticmethod
+    def _in_think(prompt_ids, base):
+        """The prompt leaves a thinking block open when its last think tag is an opening one."""
         marks = (base["think_open"], base["think_close"])
         last = next((t for t in reversed(prompt_ids) if t in marks), None)
-        return dict(base, in_think=last is not None and last == base["think_open"], tools=tools)
+        return last is not None and last == base["think_open"]
+
+    def _init_json_grammar(self):
+        """Think token ids for `response_format`, or None (then such requests are refused).
+
+        Needs a byte-level BPE tokenizer and an engine with caps.json_grammar; sends the engine the
+        token table unless the tool-call grammar already did."""
+        if self.is_inkling or not self.engine.caps.get("json_grammar"):
+            return None
+
+        def one(text):
+            ids = self.tok.encode(text, add_special_tokens=False).ids
+            return ids[0] if len(ids) == 1 and self.tok.decode(ids, skip_special_tokens=False) == text else None
+        base = {"think_open": one("<think>"), "think_close": one("</think>")}
+        if self.engine.token_table is None:
+            table = token_byte_table(json.loads(self.tok.to_str()), self.engine.vocab)
+            if table is None:
+                return None
+            token_bytes, added = table
+            special = set(added) | {t for t in base.values() if t is not None}
+            special |= {t for t in self.eos if 0 <= t < len(token_bytes)}
+            self.engine.set_token_table(token_bytes, sorted(special))
+        return base
+
+    def response_grammar(self, body):
+        """The request's `response_format` as a grammar without its per-prompt fields, or None.
+
+        Raises ValueError when it cannot be enforced."""
+        spec = compile_response_format(body.get("response_format"))
+        if spec is None:
+            return None
+        if body.get("tools") and body.get("tool_choice") != "none":
+            raise ValueError("response_format cannot be combined with tools")
+        if self.json_grammar_base is None or not self.engine.json_grammar_ok():
+            raise ValueError("response_format is not supported by this model or engine")
+        return spec
+
+    def json_grammar(self, spec, prompt_ids):
+        base = self.json_grammar_base
+        return dict(spec, kind="json", think_close=base["think_close"],
+                    in_think=self._in_think(prompt_ids, base))
 
     def template_kwargs(self, body, ephemeral=False):
         def as_bool(v, name):
@@ -891,7 +938,7 @@ class Model:
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
             skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
             reasoning_budget=None, serial=None, preuser_split=None, *, stats_out=None,
-            prompt_text=None):
+            prompt_text=None, response_grammar=None):
         """Yield (delta_text, finish) pieces; holds the engine lock throughout.
 
         reasoning_budget is None or (remaining_tokens, close_token_id); while it is
@@ -957,7 +1004,8 @@ class Model:
                                      reasoning_budget=force_token if budget is not None else None,
                                      budget_active=(lambda: budget["active"]) if budget is not None else None,
                                      budget_left=(lambda: budget["left"]) if budget is not None else None,
-                                     grammar=self.tool_grammar(body, prompt_ids))
+                                     grammar=self.tool_grammar(body, prompt_ids) if response_grammar is None
+                                     else self.json_grammar(response_grammar, prompt_ids))
             except BaseException:
                 self.live_stats = None
                 raise

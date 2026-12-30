@@ -12,11 +12,13 @@
 //   begin may carry "grammar":{"trigger":id,"think_open":id|null,"think_close":id|null,"in_think":bool,
 //    "tools":[{"name":..,"params":[..]|null,"required":[..]}]}: tool calls are then constrained to the
 //    chat template's Qwen XML form (tool_grammar.hpp) in every sampled, drafted and verified token.
+//    Or "grammar":{"kind":"json","root":n,"nodes":[..],"think_close":id|null,"in_think":bool}: the reply is
+//    then constrained to one JSON document (json_grammar.hpp).
 #include "serve.hpp"
 
+#include "grammar.hpp"
 #include "prompt_lookup.hpp"
 #include "sampler.hpp"
-#include "tool_grammar.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -123,27 +125,20 @@ int serve_stdio(Model &m) {
     hist = PromptLookup(uint32_t(std::atoi(e)), mn && std::atoi(mn) > 0 ? uint32_t(std::atoi(mn)) : 2u);
   }
   const bool lookupOn = hist.enabled();
-  std::optional<ToolGrammar> grammar;   // the request's tool-call grammar (begin), if any
-  ToolGrammar::State gst;               // its state after the committed tokens
+  Grammar grammar;      // the request's grammar (begin), if any
+  Grammar::State gst;   // its state after the committed tokens
   // The grammar's mask for the next token after state `st`; null when it allows everything.
-  auto allowAt = [&](const ToolGrammar::State &st) -> std::optional<Allow> {
-    if (!grammar || !ToolGrammar::active(st))
-      return std::nullopt;
-    auto mask = grammar->mask(st);
-    const bool narrow = mask.narrow();
-    return Allow{std::move(mask), narrow};
-  };
+  auto allowAt = [&](const Grammar::State &st) -> std::optional<Allow> { return grammar.allow(st); };
   auto ptr = [](const std::optional<Allow> &a) -> const Allow * { return a ? &*a : nullptr; };
   // The state after `tok` (a committed token: sampled under the mask, or forced).
-  auto after = [&](ToolGrammar::State st, uint32_t tok) {
-    if (grammar)
-      grammar->force(st, tok);
+  auto after = [&](Grammar::State st, uint32_t tok) {
+    grammar.force(st, tok);
     return st;
   };
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
          {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
-         {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+         {"caps", {{"force_token", true}, {"tool_grammar", true}, {"json_grammar", true}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -153,7 +148,7 @@ int serve_stdio(Model &m) {
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}, {"json_grammar", true}}}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
@@ -274,8 +269,12 @@ int serve_stdio(Model &m) {
         pendingTok.reset();
         grammar.reset();
         if (r.contains("grammar") && !r["grammar"].is_null()) {
-          grammar.emplace(tokenBytes, parse_grammar(r["grammar"]));
-          gst = grammar->start();
+          const auto &gj = r["grammar"];
+          if (gj.value("kind", "tools") == "json")
+            grammar.json.emplace(tokenBytes, parse_json_spec(gj), stop);
+          else
+            grammar.tool.emplace(tokenBytes, parse_grammar(gj));
+          gst = grammar.start();
         }
         reply({{"ok", true}});
       } else if (op == "token_table") {
@@ -371,7 +370,7 @@ int serve_stdio(Model &m) {
         }
         seen.insert(tok0);
         // Grammar state along the round: stAfter[i] follows batch[0..i].
-        std::vector<ToolGrammar::State> stAfter{after(gst, tok0)};
+        std::vector<Grammar::State> stAfter{after(gst, tok0)};
         if (stop.count(tok0) || m.position() >= m.capacity()) {
           reply({{"toks", {tok0}}, {"consumed", {false}},
                  {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
@@ -412,8 +411,8 @@ int serve_stdio(Model &m) {
         bool lookedUp = false;   // no MTP pass ran, so the commit must write the MTP KV row of tok0 too
         if (lookK > 0) {
           for (uint32_t dtok : hist.propose(tok0, lookK)) {
-            ToolGrammar::State next = stAfter.back();
-            if (grammar && !grammar->advance(next, dtok))
+            Grammar::State next = stAfter.back();
+            if (!grammar.advance(next, dtok))
               break;
             stAfter.push_back(std::move(next));
             SparseDist q;
@@ -430,8 +429,8 @@ int serve_stdio(Model &m) {
         } else if (m.dspark_enabled()) {
           auto props = m.dspark_draft_block(tok0, K);
           for (uint32_t dtok : props) {
-            ToolGrammar::State next = stAfter.back();
-            if (grammar && !grammar->advance(next, dtok))
+            Grammar::State next = stAfter.back();
+            if (!grammar.advance(next, dtok))
               break;   // a draft the grammar refuses would be rejected anyway: stop drafting here
             stAfter.push_back(std::move(next));
             SparseDist q;
@@ -451,8 +450,8 @@ int serve_stdio(Model &m) {
               float dropThr = (d == 0) ? specConf[2] : specConf[1];
               if (dropThr > 0.f && cumConf < dropThr) break;
             }
-            ToolGrammar::State next = stAfter.back();
-            if (grammar && !grammar->advance(next, dtok))
+            Grammar::State next = stAfter.back();
+            if (!grammar.advance(next, dtok))
               break;
             stAfter.push_back(std::move(next));
             SparseDist q;

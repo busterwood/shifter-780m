@@ -3,7 +3,7 @@ CXXFLAGS ?= -O2 -g -std=c++20 -Wall -Wextra -Wshadow -Wno-missing-field-initiali
 WITH_HSA ?= 0
 BUILD := build
 SRC := src
-OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/exl3_loader.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/qwen4.o $(BUILD)/vision.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/tool_grammar.o $(BUILD)/serve.o $(BUILD)/main.o
+OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/exl3_loader.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/qwen4.o $(BUILD)/vision.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/tool_grammar.o $(BUILD)/json_grammar.o $(BUILD)/serve.o $(BUILD)/main.o
 SHADERS := $(wildcard $(SRC)/shaders/*.comp $(SRC)/shaders/*.glsl)
 
 # ---- Optional native gfx1103 kernels (HIP via clang) on ROCr / ROCm ----
@@ -38,6 +38,15 @@ $(BUILD)/tool_grammar_test: tests/tool_grammar_test.cpp $(BUILD)/tool_grammar.o 
 
 test-grammar: $(BUILD)/tool_grammar_test
 	$(BUILD)/tool_grammar_test
+
+$(BUILD)/json_grammar.o: CXXFLAGS += -Ithird_party
+
+$(BUILD)/json_grammar_test: tests/json_grammar_test.cpp $(BUILD)/json_grammar.o $(BUILD)/tool_grammar.o $(BUILD)/sampler.o
+	$(CXX) $(CXXFLAGS) $(ENGINE_FLAGS) $< $(BUILD)/json_grammar.o $(BUILD)/tool_grammar.o $(BUILD)/sampler.o -o $@
+
+.PHONY: test-json-grammar
+test-json-grammar: $(BUILD)/json_grammar_test
+	$(BUILD)/json_grammar_test
 
 $(BUILD)/vk_device_test: tests/vk_device_test.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
@@ -111,7 +120,7 @@ $(BUILD)/spv/.stamp: $(SHADERS)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean hip test-grammar test-device test-sampler
+.PHONY: all clean hip test-grammar test-json-grammar test-device test-sampler
 
 $(BUILD)/hip/%.hsaco: hip/%.hip hip/hipmini.h
 	@mkdir -p $(BUILD)/hip
