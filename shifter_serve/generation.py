@@ -1,6 +1,7 @@
 """Chat model metadata, chat templating and generation for shifter-780m."""
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -29,6 +30,7 @@ from .engine import (
     FEED_CHUNK,
     FG_SAVE_SLOT,
     QWEN_EOS,
+    ServerStopping,
     WorkerFailure,
     WorkerInputError,
     _mem_available_mib,
@@ -165,6 +167,9 @@ class Model:
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
                              kv_budget=getattr(args, "kv_budget", 0),
                              stall_timeout=args.worker_stall_timeout,
+                             idle_timeout=getattr(args, "idle_timeout", 0.0),
+                             keep_conversations=getattr(args, "keep_conversations", "unload"),
+                             kept_max_age=getattr(args, "conversation_max_age", 168.0) * 3600,
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
         self.tool_grammar_base = self._init_tool_grammar(tmpl_src, getattr(args, "tool_grammar", True))
@@ -812,7 +817,7 @@ class Model:
         return s
 
     def compute_splits(self, body, ids, prep_ctx=None):
-        """Return (split, sys_split, query_split) token boundaries for prefix caching."""
+        """Return (split, sys_split, query_split, preuser_split) token boundaries for prefix caching."""
         if prep_ctx is not None:
             msgs, sentinels = prep_ctx[0], prep_ctx[1]
         else:
@@ -824,6 +829,16 @@ class Model:
         if self.is_inkling and not preserve:
             msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" else m
                     for m in msgs]
+
+        def before_user(n):
+            """Tokens before the user message msgs[n], or None if they are not a prefix of ids. A stand-in is
+            rendered in its place, because templates may render what comes before the last question differently."""
+            sentinel = "__SHIFTER_USER_SPLIT__"
+            probe = self.template.render(messages=msgs[:n] + [{"role": "user", "content": sentinel}],
+                                         tools=tools, add_generation_prompt=False, **kwargs)
+            marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
+            s, _ = self._encode_with_sentinels(probe[:max(0, probe.rfind(marker))], sentinels)
+            return len(s) if 0 < len(s) < len(ids) and ids[:len(s)] == s else None
 
         split = None
         try:
@@ -842,23 +857,13 @@ class Model:
             while first_non_sys < len(msgs) and msgs[first_non_sys].get("role") in ("system", "developer"):
                 first_non_sys += 1
             if first_non_sys > 0 or tools:
-                sentinel = "__SHIFTER_SYS_SPLIT__"
-                probe = self.template.render(
-                    messages=msgs[:first_non_sys] + [{"role": "user", "content": sentinel}],
-                    tools=tools, add_generation_prompt=False, **kwargs,
-                )
-                marker = ("<|message_user|><|content_text|>" if self.is_inkling else "<|im_start|>user\n") + sentinel
-                idx = probe.rfind(marker)
-                if idx > 0:
-                    s, _ = self._encode_with_sentinels(probe[:idx], sentinels)
-                    if 0 < len(s) < len(ids) and ids[:len(s)] == s:
-                        sys_split = len(s)
+                sys_split = before_user(first_non_sys)
         except Exception:
             pass
 
         query_split = None
+        last_q = -1
         try:
-            last_q = -1
             for i in range(len(msgs) - 1, -1, -1):
                 if msgs[i].get("role") == "user":
                     c = msgs[i].get("content")
@@ -867,7 +872,8 @@ class Model:
                     last_q = i
                     break
             if 0 <= last_q < len(msgs) - 1:
-                q_str = self.template.render(messages=msgs[:last_q + 1], tools=tools,
+                # In a tool round: before the last message, which some clients change with every request.
+                q_str = self.template.render(messages=msgs[:-1], tools=tools,
                                              add_generation_prompt=False, **kwargs)
                 q, _ = self._encode_with_sentinels(q_str, sentinels)
                 if 0 < len(q) < len(ids) and ids[:len(q)] == q:
@@ -875,18 +881,29 @@ class Model:
         except Exception:
             pass
 
+        # Before the last question, not before the last tool result: that is the message a user edits.
         preuser_split = None
         try:
-            if len(msgs) > 1:
-                pre_str = self.template.render(messages=msgs[:-1], tools=tools,
-                                               add_generation_prompt=False, **kwargs)
-                p, _ = self._encode_with_sentinels(pre_str, sentinels)
-                if 0 < len(p) < len(ids) and ids[:len(p)] == p:
-                    preuser_split = len(p)
+            if last_q > 0:
+                preuser_split = before_user(last_q)
         except Exception:
             pass
 
         return split, sys_split, query_split, preuser_split
+
+    @contextlib.contextmanager
+    def _engine_in_use(self):
+        """Hold Engine.lock for one run; the idle time (--idle-timeout) starts when the run ends."""
+        e = self.engine
+        e.last_used = time.monotonic()
+        with e.lock:
+            if e.stopping:
+                raise ServerStopping("the server is stopping")
+            e.load_s = 0.0
+            try:
+                yield
+            finally:
+                e.last_used = time.monotonic()
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
             skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
@@ -917,7 +934,7 @@ class Model:
 
             def force_token():
                 return close_id if budget["active"] and budget["left"] <= 0 else None
-        with e.lock:
+        with self._engine_in_use():
             t0 = time.time()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
             self.task_seq += 1
@@ -968,6 +985,8 @@ class Model:
             stop_word = False  # True => a full stop sequence ended the run
             try:
                 for item in gen:
+                    if e.stopping:
+                        raise ServerStopping("the server is stopping")
                     if serial is not None and e.fg_serial != serial:
                         finish = None  # superseded by a newer request; handler stops quietly
                         break
@@ -1056,7 +1075,7 @@ class Model:
                      "cached_tokens": e.last_cached_tokens,
                      "prefilled": fed,
                      "cache": e.last_cache,
-                     "completion_tokens": len(out), "prefill_s": t1 - t0,
+                     "completion_tokens": len(out), "prefill_s": t1 - t0 - e.load_s,
                      "decode_s": decode_s,
                      "tok_s": len(out) / decode_s if len(out) else 0.0,
                      "spec_str": spec_str,

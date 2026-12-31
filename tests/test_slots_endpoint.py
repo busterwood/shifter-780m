@@ -41,7 +41,7 @@ def get(path, model, log=None):
 def make_model(fg_waiting=0, spec_k=3):
     """A Model carrying only what do_GET /slots and slots_payload read."""
     model = Model.__new__(Model)
-    model.engine = types.SimpleNamespace(capacity=4096, spec_k=spec_k,
+    model.engine = types.SimpleNamespace(capacity=4096, spec_k=spec_k, loaded=True,
                                          fg_waiting=fg_waiting)
     model.endpoint_slots = True
     model.last_stats = None
@@ -77,6 +77,7 @@ class ScriptedEngine:
         self.spec_k = 3
         self.fg_waiting = 0
         self.fg_serial = fg_serial
+        self.stopping = False
         self.last_spec = (0, 0, 0)
         self.last_cache = "miss"
         self.last_cached_tokens = 0
