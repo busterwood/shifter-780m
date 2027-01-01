@@ -33,6 +33,10 @@ int main() {
   eng::SampleParams sp;
   sp.presence = 1;
   assert(eng::sample(x, sp, g, {31}) == 32);
+  eng::Allow reject31{[](uint32_t id) { return id != 31; }};
+  eng::Allow reject32{[](uint32_t id) { return id != 32; }};
+  assert(eng::sample(x, {}, g, seen, &reject32) == 31);
+  assert(eng::sample(x, {}, g, seen, &reject31) == 32);
 
   // Top-k exact order vs scalar reference (unmapped and mapped).
   sp = {};
@@ -57,5 +61,23 @@ int main() {
       }
     }
   }
-  std::cout << "OK: sampler greedy ties/tails/NaNs/remap + top-k exact\n";
+  // A wide mask either keeps the global top-k or falls back to masked selection.
+  std::vector<float> z(2048, -1);
+  z[17] = z[2047] = 2;
+  z[63] = z[65] = 1;
+  std::vector<uint32_t> map(z.size());
+  std::iota(map.rbegin(), map.rend(), 0);
+  sp.topK = 3;
+  for (auto m : {std::span<const uint32_t>{}, std::span<const uint32_t>(map)}) {
+    const auto global = eng::sample_dist(z, m, sp, {}).items;
+    uint32_t rejected = 1;
+    eng::Allow mask{[&](uint32_t id) { return id != rejected; }};
+    assert(eng::sample_dist(z, m, sp, {}, &mask).items == global);
+    rejected = global[1].first;
+    const auto fallback = eng::sample_dist(z, m, sp, {}, &mask).items;
+    mask.narrow = true;
+    assert(fallback != global);
+    assert(fallback == eng::sample_dist(z, m, sp, {}, &mask).items);
+  }
+  std::cout << "OK: sampler greedy ties/tails/NaNs/remap + top-k exact (including masks)\n";
 }

@@ -109,19 +109,21 @@ SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> 
 #endif
   const bool plain = p.presence == 0.0f && p.repetition == 1.0f;
   if (p.temperature <= 0) {
+    uint32_t best;
 #if defined(__x86_64__) && defined(__GNUC__)
-    if (avx512 && !mapped && !allow && n >= 16 && plain) {
-      out.items.push_back({avx512_argmax(logits), 1.0});
-      return out;
-    }
+    if (avx512 && !mapped && n >= 16 && plain)
+      best = avx512_argmax(logits);
+    else
 #endif
-    uint32_t best = tokId(0);
-    float bv = value(0);
-    for (uint32_t i = 1; i < n; ++i) {
-      float v = value(i);
-      uint32_t tid = tokId(i);
-      if (v > bv || (v == bv && tid < best))
-        bv = v, best = tid;
+    {
+      best = tokId(0);
+      float bv = value(0);
+      for (uint32_t i = 1; i < n; ++i) {
+        float v = value(i);
+        uint32_t tid = tokId(i);
+        if (v > bv || (v == bv && tid < best))
+          bv = v, best = tid;
+      }
     }
     if (!allow || (*allow)(best)) {
       out.items.push_back({best, 1.0});
@@ -143,10 +145,12 @@ SparseDist sample_dist(std::span<const float> logits, std::span<const uint32_t> 
   std::vector<std::pair<float, uint32_t>> c;
   bool avxDone = false;
 #if defined(__x86_64__) && defined(__GNUC__)
-  if (avx512 && plain && !allow && n >= 2048 && k <= 256 && !avx512_has_nan(logits)) {
+  if (avx512 && plain && (!allow || !allow->narrow) && n >= 2048 && k <= 256 &&
+      !avx512_has_nan(logits)) {
     if (mapped) avx512_topk<true>(logits, idMap, c, k);
     else avx512_topk<false>(logits, idMap, c, k);
-    avxDone = true;
+    avxDone = !allow || std::all_of(c.begin(), c.end(),
+                                   [&](const auto &item) { return (*allow)(item.second); });
   }
 #endif
   if (!avxDone) {
