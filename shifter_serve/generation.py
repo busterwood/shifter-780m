@@ -707,8 +707,7 @@ class Model:
                                 n = len(ptoks)
                                 if n < len(toks) and n > best_len and toks[:n] == ptoks:
                                     best_len, best_slot = n, slot
-                            if best_slot is not None:
-                                e._restore(best_slot, toks[:best_len])
+                            if best_slot is not None and e._restore(best_slot, toks[:best_len]):
                                 cand["pos"] = best_len
                             else:
                                 e.call(op="reset")
@@ -952,7 +951,7 @@ class Model:
                 else:
                     fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
                                     query_split=query_split, preuser_split=preuser_split,
-                                    progress_cb=live_progress, images=images, reserve=limit,
+                                    progress_cb=live_progress, images=images,
                                     preempted=(lambda: e.fg_serial != serial) if serial is not None else None)
                     live["prefilled"] = fed
                     live["cached_tokens"] = max(0, len(prompt_ids) - fed)

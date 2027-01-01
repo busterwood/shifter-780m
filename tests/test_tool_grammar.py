@@ -144,6 +144,7 @@ class TestBeginCarriesTheGrammar(unittest.TestCase):
         calls = []
         e = serve_engine.Engine.__new__(serve_engine.Engine)
         e.eos, e.spec_k, e.capacity = {0}, 0, 64
+        e.sessions, e.pinned, e.kv_budget = {}, {}, e.capacity
         e.lock, e.tokens = threading.RLock(), []
         e.last_cached_tokens, e.last_cache = 0, "miss"
 

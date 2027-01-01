@@ -14,6 +14,7 @@ class TestReasoningBudget(unittest.TestCase):
         calls = []
         samples = iter(samples)
         engine = Engine.__new__(Engine)
+        engine.sessions, engine.pinned, engine.kv_budget = {}, {}, 32
         engine.eos, engine.spec_k, engine.capacity = {0}, spec_k, 32
         engine.lock, engine.tokens = threading.RLock(), []
         engine.last_cached_tokens, engine.last_cache = 0, "miss"
@@ -74,6 +75,7 @@ class TestReasoningBudget(unittest.TestCase):
         calls = []
         samples = iter([1, 2, 3])
         engine = Engine.__new__(Engine)
+        engine.sessions, engine.pinned, engine.kv_budget = {}, {}, 32
         engine.eos, engine.spec_k, engine.tokens = {0}, 4, []
 
         def call(op, **kwargs):
@@ -97,6 +99,7 @@ class TestReasoningBudget(unittest.TestCase):
         # At the capacity edge next_spec returns a token with consumed false that isn't a stop
         # token; after the switch it must still come back as not consumed.
         engine = Engine.__new__(Engine)
+        engine.sessions, engine.pinned, engine.kv_budget = {}, {}, 32
         engine.eos, engine.spec_k, engine.tokens = {0}, 4, []
         replies = iter([{"tok": 2, "consumed": True, "pos": 0},
                         {"toks": [3, 3], "consumed": [True, False], "pos": 0, "drafted": 1, "accepted": 1}])
@@ -165,6 +168,7 @@ class TestSpeculativeUnderBudget(unittest.TestCase):
     def run_model(self, samples, budget, spec_k=4):
         worker = FakeWorker(samples, spec_k)
         engine = Engine.__new__(Engine)
+        engine.sessions, engine.pinned, engine.kv_budget = {}, {}, 64
         engine.eos, engine.spec_k, engine.capacity = {STOP}, spec_k, 64
         engine.lock, engine.tokens = threading.RLock(), []
         engine.last_cached_tokens, engine.last_cache = 0, "miss"

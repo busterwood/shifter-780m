@@ -141,6 +141,7 @@ int serve_stdio(Model &m) {
     return st;
   };
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
+         {"lookup_max", lookupOn ? m.max_verify() : 0u},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
          {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
          {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
@@ -190,7 +191,8 @@ int serve_stdio(Model &m) {
         bool ok = m.save_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
         reply({{"ok", ok}});
       } else if (op == "load_snapshot") {
-        bool ok = m.load_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
+        bool ok = m.load_snapshot(r.value("slot", 0u), r.at("path").get<std::string>(),
+                                  r.value("expected_pos", 0u), r.value("direct_kv", false));
         histSlots.erase(r.value("slot", 0u));
         reply({{"ok", ok}});
       } else if (op == "free_snapshot") {

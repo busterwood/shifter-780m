@@ -56,6 +56,7 @@ def make_engine(tokens=None, model_fp="fp1", capacity=100, session_slots=0,
     e.fg_saved_tokens = None
     e.model_fp = model_fp
     e.capacity = capacity
+    e.sessions, e.kv_budget = {}, capacity
     e.session_slots = session_slots
     e.vision = vision
     e.fg_waiting = 0
@@ -94,6 +95,13 @@ def make_engine(tokens=None, model_fp="fp1", capacity=100, session_slots=0,
                 toks = json.loads(data[len(b"FAKEKV"):])
             except (OSError, ValueError):
                 return {"ok": False}
+            if len(toks) != req["expected_pos"]:
+                return {"ok": False}
+            peak = len(toks) + e._kv_held()
+            if not req["direct_kv"]:
+                peak += max(len(e.tokens), len(toks))
+            if peak > e.kv_budget:
+                raise AssertionError("restore exceeded KV budget")
             e.snaps[req["slot"]] = {"tokens": toks}
             return {"ok": True}
         if op == "free_snapshot":
@@ -391,6 +399,16 @@ class TestSlotRestore(unittest.TestCase):
             "type": "invalid_request_error"}})
         # The live state is untouched.
         self.assertEqual(engine.tokens, [1, 2])
+
+    def test_restore_near_budget_replaces_live_without_second_kv_copy(self):
+        self._save(make_engine([1, 2, 3, 4]))
+        engine = make_engine([9], capacity=5)
+        engine.pinned[0] = {"tokens": [8, 8], "last_used": 0}
+        engine.kv_budget = 4
+        engine.restore_slot_state(os.path.join(self.tmp.name, "conv.state"))
+        self.assertEqual(engine.tokens, [1, 2, 3, 4])
+        self.assertFalse(engine.pinned)
+        self.assertFalse(engine.snaps)
 
     def test_foreign_model_is_400(self):
         engine = make_engine([1, 2], model_fp="fp1")

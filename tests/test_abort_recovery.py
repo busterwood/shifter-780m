@@ -115,21 +115,20 @@ class TestAbortRecovery(unittest.TestCase):
 
     def test_active_snapshots_survive_bg_candidate_takeover(self):
         prompt = list(range(100, 150))
-        self.e.prepare(prompt)
+        self.e.prepare(prompt, split=30)
         # Background compaction: save fg state, take over with candidate tokens.
         self.e.call(op="snapshot", slot=serve_engine.FG_SAVE_SLOT, kv=True)
         self.e.fg_saved_tokens = list(prompt)
-        self.e.active = {serve_engine.ACTIVE_SYS_SLOT: list(prompt[:30])}
         self.e.call(op="feed", ids=[7, 7, 7])
         self.e.live_owner = "candidate"
 
         self.e.ensure_active_live()
         self.assertEqual(self.e.tokens, prompt)
         self.assertEqual(self.e.live_owner, "active")
-        self.assertIn(serve_engine.ACTIVE_SYS_SLOT, self.e.active)
+        self.assertIn(serve_engine.ACTIVE_SPLIT_SLOT, self.e.active)
         self.assertEqual(self.e.call(op="info")["pos"], len(prompt))
 
-        # A request for another conversation still gets the sys snapshot back.
+        # A request for another conversation still gets the split snapshot back.
         other = prompt[:30] + [500, 501, 502]
         fed = self.e.prepare(other)
         self.assertEqual(fed, 3)

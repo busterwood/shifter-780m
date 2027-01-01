@@ -143,6 +143,9 @@ def _is_worker_input_error(message):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
+    _ephemeral_size = 0
+    _lookup_max = 0
+
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
                  preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, device=""):
@@ -229,6 +232,7 @@ class Engine:
         try:
             hello = self.read()
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
+            self._lookup_max = int(hello.get("lookup_max", 0))
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
             self.kv_pos_bytes = int(hello.get("kv_pos_bytes", 0))
             self.can_trim = self.kv_pos_bytes > 0
@@ -298,6 +302,7 @@ class Engine:
         self.active = {}
         self.prompt_snapshot = None
         self.pinned = {}  # GPU snapshot slots died with the worker process
+        self._ephemeral_size = 0
         self.sessions = {}
         self._kv_committed = 0
         self.live_owner = "active"
@@ -483,16 +488,26 @@ class Engine:
                         not isinstance(tokens, list) or not tokens or
                         any(not isinstance(t, int) for t in tokens)):
                     raise SlotRestoreError("No available space in KV cache or invalid slot save file")
-                if len(tokens) >= self.capacity:
+                if len(tokens) >= self.capacity or len(tokens) > self.kv_budget:
                     raise SlotRestoreError("Restored prompt does not fit in the slot context")
             except (OSError, ValueError, KeyError, TypeError) as e:
                 raise SlotRestoreError("No available space in KV cache or invalid slot save file") from e
             self.ensure_active_live()
             slot = self._action_slot()
-            res = self.call(op="load_snapshot", slot=slot, path=kv_path)
-            if not res.get("ok"):
-                raise SlotRestoreError("No available space in KV cache or invalid slot save file")
-            if not self._restore(slot, tokens):
+            n = len(tokens)
+            peak = n + max(len(self.tokens), n)
+            direct = peak > self.kv_budget
+            self._make_room(n if direct else peak)
+            gen = self.generation
+            try:
+                res = self.call(op="load_snapshot", slot=slot, path=kv_path, expected_pos=n, direct_kv=direct)
+                if not res.get("ok"):
+                    raise SlotRestoreError("No available space in KV cache or invalid slot save file")
+                restored = self._restore(slot, tokens)
+            finally:
+                if self.generation == gen:
+                    self.call(op="free_snapshot", slot=slot)
+            if not restored:
                 # The live state may be half-restored; drop it like any worker rejection.
                 self.call(op="reset")
                 self.tokens = []
@@ -506,7 +521,6 @@ class Engine:
             self.prompt_snapshot = None
             self.live_owner = "active"
             self.fg_saved_tokens = None
-            self.call(op="free_snapshot", slot=slot)
             return len(tokens), os.path.getsize(kv_path) + os.path.getsize(meta_path)
         finally:
             self.lock.release()
@@ -757,16 +771,17 @@ class Engine:
         for _, key, toks, kv_path, _ in candidates:
             if len(self.pinned) >= PIN_SLOTS:
                 break
-            if len(toks) + self._kv_held() > self.kv_budget:
+            if len(toks) + max(len(toks), len(self.tokens) + self._kv_held()) > self.kv_budget:
                 continue
             slot = self._choose_pin_slot()
             t0 = time.time()
-            res = self.call(op="load_snapshot", slot=slot, path=kv_path)
+            res = self.call(op="load_snapshot", slot=slot, path=kv_path, expected_pos=len(toks))
             if res.get("ok"):
                 self.pinned[slot] = {"tokens": list(toks), "key": key, "last_used": time.monotonic()}
                 mib = os.path.getsize(kv_path) / (1024 * 1024)
                 sys.stderr.write(f"cache: loaded pinned@{len(toks)} from {kv_path} ({mib:.1f} MiB, {time.time() - t0:.2f} s)\n")
             else:
+                self.call(op="free_snapshot", slot=slot)
                 self.disk_pins.pop(key, None)
 
     def _session_pair(self, i):
@@ -778,13 +793,16 @@ class Engine:
             self.call(op="free_snapshot", slot=slot)
 
     def _kv_held(self, skip=None):
-        """Context positions held by KV copies besides the live conversation (parked + pinned)."""
-        return (sum(len(r["tokens"]) for k, r in self.sessions.items() if k != skip)
+        """Context positions held by KV copies besides the live conversation."""
+        return (self._ephemeral_size + sum(len(r["tokens"]) for k, r in self.sessions.items() if k != skip)
                 + sum(len(r["tokens"]) for r in self.pinned.values()))
 
     def _make_room(self, live_tokens, extra=0, keep=None):
         """Evict parked conversations (never `keep`), then pins, in LRU order until the live
         conversation, `extra` positions and the remaining copies fit the KV budget."""
+        if self._ephemeral_size and live_tokens + extra + self._ephemeral_size > self.kv_budget:
+            self.call(op="free_snapshot", slot=EPHEMERAL_SAVE_SLOT)
+            self._ephemeral_size = 0
         while live_tokens + extra + self._kv_held(skip=keep) > self.kv_budget:
             olds = [k for k in self.sessions if k != keep]
             if olds:
@@ -850,6 +868,13 @@ class Engine:
         ckpt_slot, ckpt = max(self.active.items(), key=lambda kv: len(kv[1]), default=(None, None))
         if ckpt is not None and len(prompt) > len(ckpt) and prompt[:len(ckpt)] == ckpt:
             return  # same conversation, resumed from its own checkpoint
+        # The protected slot is still resident while copying the outgoing live KV
+        # and while restoring its own full KV, even for a split resume.
+        kept = len(self.sessions[keep]["tokens"]) if keep is not None else 0
+        peak = n + max(n + kept, 2 * kept, len(prompt))
+        if peak > self.kv_budget:
+            sys.stderr.write(f"session: not parking {n} tokens: peak {peak} exceeds KV budget {self.kv_budget}\n")
+            return
         free = _mem_available_mib()
         if free is not None and free < SESSION_MIN_FREE_MIB:
             sys.stderr.write(f"session: not parking {n} tokens, only {free:.0f} MiB available\n")
@@ -860,11 +885,7 @@ class Engine:
             sys.stderr.write(f"session: not parking {n} tokens, not enough memory "
                              f"({_mem_available_mib():.0f} MiB available)\n")
             return
-        # After the switch the engine holds the parked copy (n) and the new live prompt.
-        if not self._make_room(len(prompt), extra=n, keep=keep):
-            sys.stderr.write(f"session: not parking {n} tokens: with a {len(prompt)}-token prompt it exceeds "
-                             f"the KV budget of {self.kv_budget}\n")
-            return
+        self._make_room(peak, keep=keep)
         # session_slots + 1 pairs: one is always free, so parking never overwrites `keep`.
         i = next(k for k in range(self.session_slots + 1) if k not in self.sessions)
         kv_slot, st_slot = self._session_pair(i)
@@ -879,6 +900,8 @@ class Engine:
                     rec["split"] = list(ckpt)
                 self.tokens = list(ckpt)
                 self.active = {s: t for s, t in self.active.items() if len(t) <= len(ckpt)}
+            else:
+                self.active.pop(ckpt_slot, None)
         self.sessions[i] = rec
         sys.stderr.write(f"session: parked {n} tokens in pair {i} ({time.time() - t0:.2f} s)\n")
         while len(self.sessions) - (keep in self.sessions) > self.session_slots:
@@ -891,6 +914,7 @@ class Engine:
         """Make parked conversation i live again; return its reusable prefix length (0 on failure)."""
         rec = self.sessions[i]
         kv_slot, st_slot = self._session_pair(i)
+        self._make_room(2 * len(rec["tokens"]), keep=i)
         ok = self._restore(kv_slot, rec["tokens"])
         if ok and use_split:
             ok = self._restore(st_slot, rec["split"])  # state at the checkpoint, KV kept
@@ -902,7 +926,15 @@ class Engine:
         return [t[0] if isinstance(t, tuple) else t for t in toks]
 
     def _restore(self, slot, tokens):
-        return self.call(op="restore", slot=slot, hist=self._raw_ids(tokens)).get("ok")
+        ids = self._raw_ids(tokens)
+        reply = self.call(op="restore", slot=slot, hist=ids)
+        if reply.get("ok") and reply.get("pos", len(ids)) == len(ids):
+            return True
+        if slot in self.pinned:
+            rec = self.pinned.pop(slot)
+            self.disk_pins.pop(rec.get("key"), None)
+            self.call(op="free_snapshot", slot=slot)
+        return False
 
     @staticmethod
     def _slice_images(images, start, end):
@@ -997,7 +1029,7 @@ class Engine:
                 continue
             toks = rec["tokens"]
             n = len(toks)
-            if n <= self.kv_budget and n < len(prompt) and (n > best_len or (n == best_len and 1 > best_pri)):
+            if 2 * n <= self.kv_budget and n < len(prompt) and (n > best_len or (n == best_len and 1 > best_pri)):
                 if prompt[:n] == toks:
                     best_len, best_pri, best_kind, best_ref = n, 1, "disk", key
 
@@ -1011,51 +1043,51 @@ class Engine:
             self._park_live(prompt, keep=best_ref if best_kind.startswith("session") else None)
             if best_kind == "pinned" and best_ref not in self.pinned:
                 best_kind = "miss"  # parking evicted the matching prefix
+        done = 0
         if best_kind in ("session", "session_split"):
             self.active = {}
             done = self._resume_session(best_ref, best_kind == "session_split")
             if done:
                 self.last_cache = f"session@{done}"
-            else:
-                self.call(op="reset")
-                self.last_cache = "miss"
         elif best_kind == "disk":
             rec = self.disk_pins[best_ref]
-            self._make_room(best_len)
+            # The outgoing live state is no longer needed. Budget both the loaded
+            # slot and its live copy before either allocation.
+            self.call(op="reset")
+            self._make_room(2 * best_len)
             slot = self._choose_pin_slot()
-            res = self.call(op="load_snapshot", slot=slot, path=rec["kv_path"])
-            if res.get("ok"):
+            if self.pinned.pop(slot, None) is not None:
+                self.call(op="free_snapshot", slot=slot)
+            res = self.call(op="load_snapshot", slot=slot, path=rec["kv_path"], expected_pos=best_len)
+            if res.get("ok") and self._restore(slot, rec["tokens"]):
                 self.pinned[slot] = {"tokens": list(rec["tokens"]), "key": best_ref,
                                      "last_used": time.monotonic()}
-                self._restore(slot, rec["tokens"])
                 done = best_len
                 self._touch_disk_pin(best_ref)
                 self.active = {}
                 self.last_cache = f"disk@{done}"
             else:
                 self.disk_pins.pop(best_ref, None)
-                self.call(op="reset")
-                done = 0
-                self.active = {}
-                self.last_cache = "miss"
+                self.call(op="free_snapshot", slot=slot)
         elif best_kind == "live":
             done = best_len
             self.last_cache = f"live@{done}"
-        elif best_kind == "active":
-            self._restore(best_ref, self.active[best_ref])
+        elif best_kind == "active" and best_ref in self.active and self._restore(best_ref, self.active[best_ref]):
             done = best_len
             self.active = {s: t for s, t in self.active.items() if len(t) <= done}
             self.last_cache = f"snap@{done}"
         elif best_kind == "pinned":
-            self._restore(best_ref, self.pinned[best_ref]["tokens"])
-            done = best_len
-            self.pinned[best_ref]["last_used"] = time.monotonic()
-            self._touch_disk_pin(self.pinned[best_ref].get("key"))
-            self.active = {}
-            self.last_cache = f"pinned@{done}"
-        else:
+            rec = self.pinned.pop(best_ref)
+            self._make_room(2 * best_len)
+            self.pinned[best_ref] = rec
+            if self._restore(best_ref, rec["tokens"]):
+                done = best_len
+                rec["last_used"] = time.monotonic()
+                self._touch_disk_pin(rec.get("key"))
+                self.active = {}
+                self.last_cache = f"pinned@{done}"
+        if not done:
             self.call(op="reset")
-            done = 0
             self.active = {}
             self.last_cache = "miss"
 
@@ -1081,12 +1113,12 @@ class Engine:
 
         live = len(prompt) + reserve
         pin_extra = sys_split if sys_split and checkpoints.get(sys_split) == "pin" else 0
+        if pin_extra and live + pin_extra > self.kv_budget:
+            del checkpoints[sys_split]
+            sys.stderr.write(f"cache: skipping pin@{pin_extra} (KV budget {self.kv_budget})\n")
+            pin_extra = 0
         if not self._make_room(live, extra=pin_extra):
-            if pin_extra:
-                del checkpoints[sys_split]
-                sys.stderr.write(f"cache: skipping pin@{pin_extra} (KV budget {self.kv_budget})\n")
-            if live > self.kv_budget:
-                sys.stderr.write(f"kv: warning: prompt and decode need {live} positions (KV budget {self.kv_budget})\n")
+            sys.stderr.write(f"kv: warning: prompt needs {live} positions (KV budget {self.kv_budget})\n")
         grow = max(0, len(prompt) - self._kv_committed)
         if grow and not self._mem_room(grow, pins=True):
             sys.stderr.write(f"kv: warning: {len(prompt)}-token prompt may not fit in memory "
@@ -1107,7 +1139,8 @@ class Engine:
                     slot = self._choose_pin_slot()
                     toks = list(prompt[:done])
                     key = prefix_key(self.model_fp, toks)
-                    self.pinned.pop(slot, None)
+                    if self.pinned.pop(slot, None) is not None:
+                        self.call(op="free_snapshot", slot=slot)
                     if self.call(op="snapshot", slot=slot, kv=True).get("ok"):
                         self.pinned[slot] = {"tokens": toks, "key": key, "last_used": time.monotonic()}
                         self._save_pin_to_disk(slot, toks, key)
@@ -1202,18 +1235,21 @@ class Engine:
         self.fg_saved_tokens = None
         if len(prompt) >= self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
-        saved_live = False
         saved_tokens = self.tokens
         saved_active = self.active
         gen = self.generation
         self.last_spec = (0, 0, 0)
         self.last_draft_rounds = 0
         self.last_cached_tokens = 0
-        save_size = len(self.tokens) if len(self.tokens) <= PIN_MAX_TOKENS else 0
-        if self._make_room(len(prompt) + max_tokens, extra=save_size) and save_size:
-            saved_live = bool(self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True).get("ok"))
+        n = len(saved_tokens)
+        peak = n + max(n, len(prompt))
+        if 0 < n <= PIN_MAX_TOKENS and peak <= self.kv_budget:
+            self._make_room(peak)
+            if self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True).get("ok"):
+                self._ephemeral_size = n
         try:
             self.call(op="reset")
+            self._make_room(len(prompt))
             self.last_cache = "ephemeral"
             completed = False
             self._start_progress(len(prompt), 0, self.last_cache, progress_cb=progress_cb)
@@ -1222,39 +1258,21 @@ class Engine:
                 completed = True
             finally:
                 self._finish_progress(completed=completed)
-            self.call(op="begin", stop=list(self.eos), **sampling)
-            if self.spec_k > 0 and allow_spec:
-                emitted = rounds = accepted = drafted = 0
-                while emitted < max_tokens:
-                    msg = self.call(op="next_spec", max=max_tokens - emitted)
-                    toks, cons = msg["toks"], msg["consumed"]
-                    rounds += 1
-                    if msg.get("drafted", 0) > 0:
-                        self.last_draft_rounds += 1
-                    accepted += msg.get("accepted", 0)
-                    drafted += msg.get("drafted", 0)
-                    self.last_spec = (rounds, accepted, drafted)
-                    for tok, c in zip(toks, cons):
-                        emitted += 1
-                        yield tok
-                        if not c:
-                            return
-            else:
-                for _ in range(max_tokens):
-                    msg = self.call(op="next")
-                    yield msg["tok"]
-                    if not msg["consumed"]:
-                        break
+            self.tokens = list(prompt)
+            yield from self.generate(max_tokens, sampling, allow_spec=allow_spec)
         finally:
             # A worker restart retired the saved slot and the live bookkeeping.
             if self.generation == gen:
-                if saved_live:
+                restored = False
+                if self._ephemeral_size:
                     try:
-                        saved_live = self._restore(EPHEMERAL_SAVE_SLOT, saved_tokens)
+                        # The initial peak reservation covers this second copy too.
+                        restored = self._restore(EPHEMERAL_SAVE_SLOT, saved_tokens)
                     finally:
                         if self.generation == gen:
                             self.call(op="free_snapshot", slot=EPHEMERAL_SAVE_SLOT)
-                if saved_live:
+                            self._ephemeral_size = 0
+                if restored:
                     self.tokens = saved_tokens
                     self.active = saved_active
                 else:
@@ -1287,6 +1305,7 @@ class Engine:
 
         def spec_round(cap):
             nonlocal rounds, accepted, drafted
+            self._make_room(len(self.tokens) + min(cap, max(1 + self.spec_k, self._lookup_max)))
             msg = self.call(op="next_spec", max=cap)
             toks, cons = msg["toks"], msg["consumed"]
             for tok, c in zip(toks, cons):
@@ -1311,6 +1330,7 @@ class Engine:
                         if not c:
                             return
                 else:
+                    self._make_room(len(self.tokens) + 1)
                     msg = self.call(op="next", force_token=force) if force is not None else self.call(op="next")
                     if msg["consumed"]:
                         self.tokens.append(msg["tok"])
@@ -1329,6 +1349,7 @@ class Engine:
                         return
         else:
             while emitted < max_tokens:
+                self._make_room(len(self.tokens) + 1)
                 msg = self.call(op="next")
                 if msg["consumed"]:
                     self.tokens.append(msg["tok"])
