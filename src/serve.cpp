@@ -140,11 +140,12 @@ int serve_stdio(Model &m) {
       grammar->force(st, tok);
     return st;
   };
+  const json caps = {{"force_token", true}, {"tool_grammar", true}, {"direct_kv", true}};
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
          {"lookup_max", lookupOn ? m.max_verify() : 0u},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
          {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
-         {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+         {"caps", caps}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -154,7 +155,7 @@ int serve_stdio(Model &m) {
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+               {"vision", m.vision_enabled()}, {"caps", caps}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();

@@ -39,7 +39,8 @@ class SimWorker:
         self.out = []
         self.hang_on = hang_on
         self.killed = threading.Event()
-        hello = {"ready": True, "capacity": capacity, "spec_k": 0, "vision": False, "caps": {"force_token": True}}
+        hello = {"ready": True, "capacity": capacity, "spec_k": 0, "vision": False,
+                 "caps": {"force_token": True, "direct_kv": True}}
         if kv_row_bytes is not None:
             hello["kv_row_bytes"] = kv_row_bytes
         if kv_pos_bytes is not None:
@@ -322,6 +323,40 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(w.seq, prompt)
         self.assertEqual(e.last_cache, "miss")
         self.assertNotIn(slot, w.snaps)
+
+    def test_restore_requires_position(self):
+        e = make_engine([SimWorker()])
+        with mock.patch.object(e, "call", return_value={"ok": True}):
+            self.assertFalse(e._restore(serve_engine.PROMPT_SAVE_SLOT, [42]))
+
+    def test_large_disk_prefix_restores_directly_without_gpu_pin(self):
+        w = SimWorker()
+        e = make_engine([w], kv_budget=49152)
+        prefix = list(range(30000))
+        key = serve_engine.prefix_key(e.model_fp, prefix)
+        handle = w.handle
+
+        def load(r):
+            if r["op"] == "load_snapshot":
+                self.assertTrue(r["direct_kv"])
+                self.assertEqual(r["expected_pos"], len(prefix))
+                w.kv = list(prefix)
+                w.snaps[r["slot"]] = {"seq": prefix, "kv": None}
+                return {"ok": True}
+            return handle(r)
+
+        w.handle = load
+        with tempfile.TemporaryDirectory() as e.cache_dir:
+            e._write_meta(os.path.join(e.cache_dir, key + ".json"), prefix, 0)
+            open(os.path.join(e.cache_dir, key + ".kv"), "wb").close()
+            e._load_disk_cache()
+            self.assertFalse(e.pinned)
+            self.assertEqual(e.prepare(prefix + [7]), 1)
+        self.assertEqual(e.last_cache, "disk@30000")
+        self.assertEqual(w.seq, prefix + [7])
+        self.assertFalse(w.corrupt)
+        self.assertFalse(e.pinned)
+        self.assertNotIn(e._action_slot(), w.snaps)
 
     def test_ephemeral_frees_saved_live_and_skips_copy_over_budget(self):
         w = SimWorker(samples=[10, serve_engine.QWEN_EOS[0]])

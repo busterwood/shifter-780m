@@ -232,7 +232,7 @@ class Engine:
         try:
             hello = self.read()
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
-            self._lookup_max = int(hello.get("lookup_max", 0))
+            self._lookup_max = int(hello.get("lookup_max", 8))  # Model::MaxVerify for older workers
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
             self.kv_pos_bytes = int(hello.get("kv_pos_bytes", 0))
             self.can_trim = self.kv_pos_bytes > 0
@@ -488,16 +488,21 @@ class Engine:
                         not isinstance(tokens, list) or not tokens or
                         any(not isinstance(t, int) for t in tokens)):
                     raise SlotRestoreError("No available space in KV cache or invalid slot save file")
-                if len(tokens) >= self.capacity or len(tokens) > self.kv_budget:
+                if len(tokens) >= self.capacity:
                     raise SlotRestoreError("Restored prompt does not fit in the slot context")
             except (OSError, ValueError, KeyError, TypeError) as e:
                 raise SlotRestoreError("No available space in KV cache or invalid slot save file") from e
+            if self.p is None:
+                self.call(op="info")  # Recover before consulting the replacement worker's caps.
             self.ensure_active_live()
             slot = self._action_slot()
             n = len(tokens)
             peak = n + max(len(self.tokens), n)
             direct = peak > self.kv_budget
-            self._make_room(n if direct else peak)
+            if direct and not self.caps.get("direct_kv"):
+                raise SlotRestoreError("engine lacks direct_kv support. Rebuild with: make -j$(nproc)")
+            if not self._make_room(n if direct else peak):
+                sys.stderr.write(f"kv: warning: restored prompt needs {n} positions (KV budget {self.kv_budget})\n")
             gen = self.generation
             try:
                 res = self.call(op="load_snapshot", slot=slot, path=kv_path, expected_pos=n, direct_kv=direct)
@@ -737,6 +742,9 @@ class Engine:
         except OSError:
             pass
 
+    def _disk_needs_direct(self, n):
+        return n > PIN_MAX_TOKENS or 2 * n > self.kv_budget
+
     def _load_disk_cache(self):
         if not os.path.isdir(self.cache_dir):
             return
@@ -757,7 +765,7 @@ class Engine:
                     continue
                 toks = meta["tokens"]
                 pos = len(toks)
-                if not (PIN_MIN_TOKENS <= pos <= PIN_MAX_TOKENS and pos < self.capacity):
+                if not PIN_MIN_TOKENS <= pos < self.capacity:
                     continue
                 if prefix_key(self.model_fp, toks) != key:
                     continue
@@ -771,7 +779,7 @@ class Engine:
         for _, key, toks, kv_path, _ in candidates:
             if len(self.pinned) >= PIN_SLOTS:
                 break
-            if len(toks) + max(len(toks), len(self.tokens) + self._kv_held()) > self.kv_budget:
+            if self._disk_needs_direct(len(toks)) or len(toks) + len(self.tokens) + self._kv_held() > self.kv_budget:
                 continue
             slot = self._choose_pin_slot()
             t0 = time.time()
@@ -928,7 +936,7 @@ class Engine:
     def _restore(self, slot, tokens):
         ids = self._raw_ids(tokens)
         reply = self.call(op="restore", slot=slot, hist=ids)
-        if reply.get("ok") and reply.get("pos", len(ids)) == len(ids):
+        if reply.get("ok") and reply.get("pos") == len(ids):
             return True
         if slot in self.pinned:
             rec = self.pinned.pop(slot)
@@ -1029,7 +1037,9 @@ class Engine:
                 continue
             toks = rec["tokens"]
             n = len(toks)
-            if 2 * n <= self.kv_budget and n < len(prompt) and (n > best_len or (n == best_len and 1 > best_pri)):
+            if self._disk_needs_direct(n) and (self.p is None or not self.caps.get("direct_kv")):
+                continue  # Optional cache: prefill instead of asking an old worker for a second copy.
+            if n < len(prompt) and (n > best_len or (n == best_len and 1 > best_pri)):
                 if prompt[:n] == toks:
                     best_len, best_pri, best_kind, best_ref = n, 1, "disk", key
 
@@ -1051,24 +1061,31 @@ class Engine:
                 self.last_cache = f"session@{done}"
         elif best_kind == "disk":
             rec = self.disk_pins[best_ref]
-            # The outgoing live state is no longer needed. Budget both the loaded
-            # slot and its live copy before either allocation.
             self.call(op="reset")
-            self._make_room(2 * best_len)
-            slot = self._choose_pin_slot()
+            direct = self._disk_needs_direct(best_len)
+            self._make_room(best_len if direct else 2 * best_len)
+            slot = self._action_slot() if direct else self._choose_pin_slot()
             if self.pinned.pop(slot, None) is not None:
                 self.call(op="free_snapshot", slot=slot)
-            res = self.call(op="load_snapshot", slot=slot, path=rec["kv_path"], expected_pos=best_len)
-            if res.get("ok") and self._restore(slot, rec["tokens"]):
-                self.pinned[slot] = {"tokens": list(rec["tokens"]), "key": best_ref,
-                                     "last_used": time.monotonic()}
+            gen = self.generation
+            restored = False
+            try:
+                res = self.call(op="load_snapshot", slot=slot, path=rec["kv_path"],
+                                expected_pos=best_len, direct_kv=direct)
+                restored = res.get("ok") and self._restore(slot, rec["tokens"])
+            finally:
+                if (direct or not restored) and self.generation == gen:
+                    self.call(op="free_snapshot", slot=slot)
+            if restored:
+                if not direct:
+                    self.pinned[slot] = {"tokens": list(rec["tokens"]), "key": best_ref,
+                                         "last_used": time.monotonic()}
                 done = best_len
                 self._touch_disk_pin(best_ref)
                 self.active = {}
                 self.last_cache = f"disk@{done}"
             else:
                 self.disk_pins.pop(best_ref, None)
-                self.call(op="free_snapshot", slot=slot)
         elif best_kind == "live":
             done = best_len
             self.last_cache = f"live@{done}"
