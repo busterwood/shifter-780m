@@ -262,6 +262,8 @@ Model::~Model() {
     gpu_.free(b);
   for (auto &[n, b] : scaleMaps_)
     gpu_.free(b);
+  gpu_.free(ggHeadCnt_);
+  gpu_.free(ggHeadZero_);
   gpu_.free(scratch_);
   gpu_.free(state_);
   gpu_.free(kv_);
