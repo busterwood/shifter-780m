@@ -1460,13 +1460,15 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
   return true;
 }
 
-bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
+bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path,
+                          uint32_t expectedPos, bool directKv) {
   std::ifstream in(path, std::ios::binary);
   if (!in)
     return false;
   KvSnapHeader hdr{};
   in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
-  if (!in || std::memcmp(hdr.magic, kKvSnapMagic, sizeof(hdr.magic)) != 0)
+  if (!in || std::memcmp(hdr.magic, kKvSnapMagic, sizeof(hdr.magic)) != 0 ||
+      (expectedPos && hdr.pos != expectedPos))
     return false;
 
   const auto &c = ck_.config();
@@ -1499,43 +1501,68 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   sn.valid = false; // Growing or filling a later bank can fail after earlier banks changed.
   if (!sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
-  reserve_snapshot_kv(sn.kv, hdr.pos);
-  if (dsBytes > 0 && sn.dsparkKv.size < dsBytes) {
+  // For large explicit restores, stage only state and stream KV directly into the live banks.
+  if (directKv)
+    ensure_kv(hdr.pos);
+  else
+    reserve_snapshot_kv(sn.kv, hdr.pos);
+  if (!directKv && dsBytes > 0 && sn.dsparkKv.size < dsBytes) {
     gpu_.free(sn.dsparkKv);
     sn.dsparkKv = gpu_.alloc(dsBytes, "snapshot dspark kv");
   }
-  if (qsaRawBytes > 0 && sn.qsaRawK.size < qsaRawBytes) {
+  if (!directKv && qsaRawBytes > 0 && sn.qsaRawK.size < qsaRawBytes) {
     gpu_.free(sn.qsaRawK);
     sn.qsaRawK = gpu_.alloc(qsaRawBytes, "snapshot qsa raw");
   }
-  if (qsaPoolBytes > 0 && sn.qsaPooledK.size < qsaPoolBytes) {
+  if (!directKv && qsaPoolBytes > 0 && sn.qsaPooledK.size < qsaPoolBytes) {
     gpu_.free(sn.qsaPooledK);
     sn.qsaPooledK = gpu_.alloc(qsaPoolBytes, "snapshot qsa pooled");
   }
 
   constexpr std::size_t kChunk = 16u << 20;
   std::vector<char> buf(kChunk);
-  auto read_buf = [&](const vk::Buffer &dst, uint64_t total) -> bool {
+  auto read_buf = [&](const vk::Buffer &dst, uint64_t total, uint64_t base = 0) -> bool {
     for (uint64_t off = 0; off < total; off += kChunk) {
       std::size_t n = std::size_t(std::min<uint64_t>(kChunk, total - off));
       in.read(buf.data(), std::streamsize(n));
       if (!in)
         return false;
-      gpu_.upload(dst, off, buf.data(), n);
+      gpu_.upload(dst, base + off, buf.data(), n);
     }
     return true;
   };
   if (!read_buf(sn.state, hdr.stateBytes))
     return false;
-  for (uint32_t bank = 0; bank < kv_bank_count(); ++bank)
-    if (!read_buf(sn.kv[bank], uint64_t(kv_bank_slices(bank)) * hdr.pos * kvElemBytes_))
+  if (directKv) {
+    // A short read after overwriting live KV must retire the worker, not leave a cache hit.
+    in.exceptions(std::ios::failbit | std::ios::badbit);
+    auto read_slices = [&](const vk::Buffer &dst, uint32_t slices, uint64_t bytes, uint64_t stride) {
+      for (uint32_t s = 0; s < slices; ++s)
+        read_buf(dst, bytes, s * stride);
+    };
+    for (uint32_t bank = 0; bank < kv_bank_count(); ++bank)
+      read_slices(kv_bank(bank), kv_bank_slices(bank), uint64_t(hdr.pos) * kvElemBytes_,
+                  uint64_t(opt_.capacity) * kvElemBytes_);
+    if (dsBytes) {
+      const auto &d = dspark_->config();
+      read_slices(dspark_->kv_cache(), d.layers * 2 * d.kvHeads, uint64_t(hdr.pos) * d.headDim * 2,
+                  uint64_t(opt_.capacity) * d.headDim * 2);
+    }
+    if (qsaRawBytes)
+      read_slices(qsaRawK_, qsaLayers_, qsaRawBytes / qsaLayers_, uint64_t(opt_.capacity) * 256);
+    if (qsaPoolBytes)
+      read_slices(qsaPooledK_, qsaLayers_, qsaPoolBytes / qsaLayers_, uint64_t(opt_.capacity / 4) * 256);
+  } else {
+    for (uint32_t bank = 0; bank < kv_bank_count(); ++bank)
+      if (!read_buf(sn.kv[bank], uint64_t(kv_bank_slices(bank)) * hdr.pos * kvElemBytes_))
+        return false;
+    if (dsBytes > 0 && !read_buf(sn.dsparkKv, dsBytes))
       return false;
-  if (dsBytes > 0 && !read_buf(sn.dsparkKv, dsBytes))
-    return false;
-  if (qsaRawBytes > 0 && !read_buf(sn.qsaRawK, qsaRawBytes))
-    return false;
-  if (qsaPoolBytes > 0 && !read_buf(sn.qsaPooledK, qsaPoolBytes))
-    return false;
+    if (qsaRawBytes > 0 && !read_buf(sn.qsaRawK, qsaRawBytes))
+      return false;
+    if (qsaPoolBytes > 0 && !read_buf(sn.qsaPooledK, qsaPoolBytes))
+      return false;
+  }
   if (pleRingBytes > 0) {
     in.read(reinterpret_cast<char *>(sn.pleTokenRing), std::streamsize(pleRingBytes));
     if (!in)
@@ -1555,7 +1582,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
       return false;
   }
   sn.pos = hdr.pos;
-  sn.hasKv = true;
+  sn.hasKv = !directKv;
   sn.logits = std::move(logits);
   sn.lastHidden = std::move(lastHidden);
   sn.valid = true;

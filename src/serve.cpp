@@ -140,10 +140,12 @@ int serve_stdio(Model &m) {
       grammar->force(st, tok);
     return st;
   };
+  const json caps = {{"force_token", true}, {"tool_grammar", true}, {"direct_kv", true}};
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
+         {"lookup_max", lookupOn ? m.max_verify() : 0u},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
          {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
-         {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+         {"caps", caps}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -153,7 +155,7 @@ int serve_stdio(Model &m) {
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
+               {"vision", m.vision_enabled()}, {"caps", caps}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
@@ -173,8 +175,14 @@ int serve_stdio(Model &m) {
         bool ok = m.restore(r.value("slot", 0u));
         pendingTok.reset();
         if (lookupOn && ok) {
-          auto it = histSlots.find(r.value("slot", 0u));
-          if (it != histSlots.end() && it->second.size() == m.position())
+          if (r.contains("hist")) {
+            const auto &h = r["hist"];
+            if (h.is_array() && h.size() == m.position())
+              hist.assign(h.get<std::vector<uint32_t>>());
+            else
+              hist.clear();
+          } else if (auto it = histSlots.find(r.value("slot", 0u));
+                     it != histSlots.end() && it->second.size() == m.position())
             hist.assign(it->second);
           else
             hist.clear();
@@ -184,7 +192,8 @@ int serve_stdio(Model &m) {
         bool ok = m.save_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
         reply({{"ok", ok}});
       } else if (op == "load_snapshot") {
-        bool ok = m.load_snapshot(r.value("slot", 0u), r.at("path").get<std::string>());
+        bool ok = m.load_snapshot(r.value("slot", 0u), r.at("path").get<std::string>(),
+                                  r.value("expected_pos", 0u), r.value("direct_kv", false));
         histSlots.erase(r.value("slot", 0u));
         reply({{"ok", ok}});
       } else if (op == "free_snapshot") {

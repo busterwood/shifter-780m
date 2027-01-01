@@ -37,6 +37,7 @@ for line in sys.stdin:
         reply({"pos": 0})
     elif op == "feed":
         state.extend(r["ids"])
+        reply({"progress": True, "done": len(r["ids"]), "total": len(r["ids"])})
         reply({"pos": len(state)})
     elif op == "snapshot":
         snaps[r["slot"]] = (list(state), r.get("kv", False))
@@ -114,21 +115,20 @@ class TestAbortRecovery(unittest.TestCase):
 
     def test_active_snapshots_survive_bg_candidate_takeover(self):
         prompt = list(range(100, 150))
-        self.e.prepare(prompt)
+        self.e.prepare(prompt, split=30)
         # Background compaction: save fg state, take over with candidate tokens.
         self.e.call(op="snapshot", slot=serve_engine.FG_SAVE_SLOT, kv=True)
         self.e.fg_saved_tokens = list(prompt)
-        self.e.active = {serve_engine.ACTIVE_SYS_SLOT: list(prompt[:30])}
         self.e.call(op="feed", ids=[7, 7, 7])
         self.e.live_owner = "candidate"
 
         self.e.ensure_active_live()
         self.assertEqual(self.e.tokens, prompt)
         self.assertEqual(self.e.live_owner, "active")
-        self.assertIn(serve_engine.ACTIVE_SYS_SLOT, self.e.active)
+        self.assertIn(serve_engine.ACTIVE_SPLIT_SLOT, self.e.active)
         self.assertEqual(self.e.call(op="info")["pos"], len(prompt))
 
-        # A request for another conversation still gets the sys snapshot back.
+        # A request for another conversation still gets the split snapshot back.
         other = prompt[:30] + [500, 501, 502]
         fed = self.e.prepare(other)
         self.assertEqual(fed, 3)
@@ -166,7 +166,7 @@ class TestAbortRecovery(unittest.TestCase):
 
         def preempted():
             n["calls"] += 1
-            return n["calls"] >= 2  # superseded after the second feed chunk
+            return n["calls"] >= 2  # superseded after the first feed chunk
 
         with self.assertRaises(serve_engine.Preempted):
             self.e.prepare(prompt, preempted=preempted)
@@ -182,7 +182,7 @@ class TestAbortRecovery(unittest.TestCase):
 
         def preempted():
             n["calls"] += 1
-            return n["calls"] >= 3  # checkpoint feed + two chunks of the tail
+            return n["calls"] >= 3  # superseded before the tail starts
 
         with self.assertRaises(serve_engine.Preempted):
             self.e.prepare(prompt, split=split, preempted=preempted)
@@ -241,22 +241,41 @@ class TestAbortRecovery(unittest.TestCase):
         self.e.call(op="feed", ids=answer)
         self.e.tokens = p1 + answer
         self.e.active = {}  # only the end-of-prompt rewind point is left
-        p2 = p1 + answer + list(range(1000, 1000 + 2 * serve_engine.FEED_CHUNK))
+        # A rerendered reply forces a miss. The first chunk crosses the old rewind point.
+        p2 = p1 + list(range(1000, 1000 + 2 * serve_engine.FEED_CHUNK))
         self.e.preempt = True
         n = {"calls": 0}
 
         def preempted():
             n["calls"] += 1
-            return n["calls"] >= 1  # superseded after the first feed chunk
+            return n["calls"] >= 2  # superseded after the first feed chunk
 
-        with self.assertRaises(serve_engine.Preempted):
+        with self.assertRaises(serve_engine.Preempted) as caught:
             self.e.prepare(p2, preempted=preempted)
+        self.assertEqual(caught.exception.pos, serve_engine.FEED_CHUNK)
         self.assertEqual(self.e.tokens, p1)
         self.assertEqual(self.e.call(op="info")["pos"], len(p1))
         self.assertIsNone(self.e.prompt_snapshot)
         # the next request continues from the rewind point, not from scratch
         self.assertEqual(self.e.prepare(p2), len(p2) - len(p1))
         self.assertEqual(self.e.last_cache, "live@%d" % len(p1))
+
+    def test_progress_disconnect_drains_only_current_chunk(self):
+        self.e.preempt = True
+        self.e.preempt_chunk = 100
+        prompt = list(range(500))
+
+        def disconnect(info):
+            if info["done"] > 100:
+                raise BrokenPipeError
+
+        with self.assertRaises(serve_engine.ClientGone) as caught:
+            self.e.prepare(prompt, split=100, progress_cb=disconnect)
+        self.assertEqual(caught.exception.pos, 200)
+        self.assertIsNone(self.e._progress_ctx)
+        self.assertEqual(self.e.tokens, prompt[:100])
+        self.assertEqual(self.e.call(op="info")["pos"], 100)
+        self.assertEqual(self.e.prepare(prompt[:101]), 1)
 
     def test_handler_disconnect_rolls_back_real_model_run(self):
         class DisconnectWriter(io.BytesIO):

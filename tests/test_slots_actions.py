@@ -56,6 +56,8 @@ def make_engine(tokens=None, model_fp="fp1", capacity=100, session_slots=0,
     e.fg_saved_tokens = None
     e.model_fp = model_fp
     e.capacity = capacity
+    e.caps = {"direct_kv": True}
+    e.sessions, e.kv_budget = {}, capacity
     e.session_slots = session_slots
     e.vision = vision
     e.fg_waiting = 0
@@ -74,6 +76,8 @@ def make_engine(tokens=None, model_fp="fp1", capacity=100, session_slots=0,
             s = e.snaps.get(req["slot"])
             if s is None:
                 return {"ok": False}
+            if req.get("hist") != s["tokens"]:
+                raise AssertionError("restore history does not match the saved slot")
             e.tokens = list(s["tokens"])
             e.pos = len(e.tokens)
             return {"ok": True, "pos": e.pos}
@@ -92,6 +96,13 @@ def make_engine(tokens=None, model_fp="fp1", capacity=100, session_slots=0,
                 toks = json.loads(data[len(b"FAKEKV"):])
             except (OSError, ValueError):
                 return {"ok": False}
+            if len(toks) != req["expected_pos"]:
+                return {"ok": False}
+            peak = len(toks) + e._kv_held()
+            if not req["direct_kv"]:
+                peak += max(len(e.tokens), len(toks))
+            if peak > max(e.kv_budget, len(toks)):
+                raise AssertionError("restore exceeded KV budget")
             e.snaps[req["slot"]] = {"tokens": toks}
             return {"ok": True}
         if op == "free_snapshot":
@@ -389,6 +400,40 @@ class TestSlotRestore(unittest.TestCase):
             "type": "invalid_request_error"}})
         # The live state is untouched.
         self.assertEqual(engine.tokens, [1, 2])
+
+    def test_restore_near_budget_replaces_live_without_second_kv_copy(self):
+        self._save(make_engine([1, 2, 3, 4]))
+        engine = make_engine([9], capacity=5)
+        engine.pinned[0] = {"tokens": [8, 8], "last_used": 0}
+        engine.kv_budget = 4
+        engine.restore_slot_state(os.path.join(self.tmp.name, "conv.state"))
+        self.assertEqual(engine.tokens, [1, 2, 3, 4])
+        self.assertFalse(engine.pinned)
+        self.assertFalse(engine.snaps)
+
+    def test_restore_over_budget_is_not_a_context_limit(self):
+        tokens = list(range(80000))
+        self._save(make_engine(tokens, capacity=204800))
+        engine = make_engine([9], capacity=204800)
+        engine.kv_budget = 65536
+        engine.pinned[0] = {"tokens": [8, 8], "last_used": 0}
+        engine.restore_slot_state(os.path.join(self.tmp.name, "conv.state"))
+        self.assertEqual(engine.tokens, tokens)
+        self.assertFalse(engine.pinned)
+        self.assertFalse(engine.snaps)
+
+    def test_old_worker_requires_rebuild_only_for_direct_restore(self):
+        self._save(make_engine([1, 2, 3]))
+        engine = make_engine([9])
+        engine.caps = {}
+        path = os.path.join(self.tmp.name, "conv.state")
+        engine.kv_budget = 5
+        with self.assertRaisesRegex(serve_engine.SlotRestoreError, "direct_kv.*Rebuild"):
+            engine.restore_slot_state(path)
+        self.assertEqual(engine.tokens, [9])
+        engine.kv_budget = 6
+        engine.restore_slot_state(path)
+        self.assertEqual(engine.tokens, [1, 2, 3])
 
     def test_foreign_model_is_400(self):
         engine = make_engine([1, 2], model_fp="fp1")

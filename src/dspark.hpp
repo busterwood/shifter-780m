@@ -54,6 +54,7 @@ class DsparkEngine {
   void load_last_taps(const std::vector<float> &in);
   void ensure_kv(uint32_t needPositions);
   uint64_t kv_snapshot_bytes(uint32_t pos) const;
+  const vk::Buffer &kv_cache() const { return kvCache_; }
   void record_snapshot_kv(uint32_t pos, const vk::Buffer &dst) const;
   void record_restore_kv(uint32_t pos, const vk::Buffer &src);
 

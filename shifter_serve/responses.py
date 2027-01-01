@@ -267,15 +267,16 @@ def responses_to_chat(body):
     return chat_body
 
 
-def build_responses_response(resp_id, model, created_at, reasoning, content, calls, finish, usage):
+def build_responses_response(resp_id, model, created_at, reasoning, content, calls, finish, usage,
+                             partial_call=False):
     """Assemble the non-streaming Responses object."""
     calls = calls or []
     incomplete, incomplete_details = _termination(finish)
     status = "incomplete" if incomplete else "completed"
     completed_at = None if incomplete else int(time.time())
 
-    message_incomplete = incomplete and not calls
-    reasoning_incomplete = message_incomplete and not content
+    message_incomplete = incomplete and not partial_call
+    reasoning_incomplete = message_incomplete and not content and not calls
 
     output = []
     if reasoning:
@@ -296,7 +297,7 @@ def build_responses_response(resp_id, model, created_at, reasoning, content, cal
             "type": "message",
         })
     for i, call in enumerate(calls):
-        call_incomplete = incomplete and i + 1 == len(calls)
+        call_incomplete = incomplete and partial_call and i + 1 == len(calls)
         raw = _split_call_id(call["id"])
         output.append({
             "id": "fc_" + raw,
@@ -370,14 +371,14 @@ class ResponsesStream:
                        "content_index": 0, "delta": piece})
         return events
 
-    def final_events(self, reasoning, content, calls, finish, usage):
+    def final_events(self, reasoning, content, calls, finish, usage, partial_call=False):
         calls = calls or []
         incomplete, incomplete_details = _termination(finish)
         status = "incomplete" if incomplete else "completed"
         completed_at = None if incomplete else int(time.time())
 
-        message_incomplete = incomplete and not calls
-        reasoning_incomplete = message_incomplete and not content
+        message_incomplete = incomplete and not partial_call
+        reasoning_incomplete = message_incomplete and not content and not calls
 
         events = []
         output = []
@@ -413,7 +414,7 @@ class ResponsesStream:
             output_index += 1
 
         for i, call in enumerate(calls):
-            call_incomplete = incomplete and i + 1 == len(calls)
+            call_incomplete = incomplete and partial_call and i + 1 == len(calls)
             raw = _split_call_id(call["id"])
             item_id = "fc_" + raw
             idx = output_index

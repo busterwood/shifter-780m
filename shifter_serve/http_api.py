@@ -475,9 +475,10 @@ class Handler(BaseHTTPRequestHandler):
         query_split, preuser_split = ctx["query_split"], ctx["preuser_split"]
         stats = {}
         finish = None
+        no_tools = body.get("tool_choice") == "none"
         if m.is_inkling:
             init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
-            ip = InklingParser(initial_mode=init_mode)
+            ip = InklingParser(initial_mode=init_mode, allow_tools=not no_tools)
             for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                     query_split=query_split, preuser_split=preuser_split,
                                     serial=serial, ephemeral=ephemeral,
@@ -491,18 +492,20 @@ class Handler(BaseHTTPRequestHandler):
                             on_delta(kind, piece)
             if finish is None:
                 raise Preempted
+            complete_calls = len(ip.calls)
             for kind, piece in ip.finalize():
                 if on_delta is not None and piece:
                     on_delta(kind, piece)
             reasoning = ip.reasoning
             content = ip.content
             calls = ip.calls
-            if calls:
+            if calls and finish != "length":
                 finish = "tool_calls"
             usage = self._build_usage(m, stats, reasoning)
             sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
                              "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % stats)
             return {"reasoning": reasoning, "content": content, "calls": calls,
+                    "partial_call": len(calls) > complete_calls,
                     "finish": finish, "usage": usage, "stats": stats}
         text, in_think, held, sent_content = "", thinking, "", ""
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
@@ -533,9 +536,9 @@ class Handler(BaseHTTPRequestHandler):
                     held = held.lstrip("\n")
                     if not held:
                         continue
-                if "<tool_call>" in text.split(THINK_CLOSE_TAG)[-1]:
+                if not no_tools and "<tool_call>" in text.split(THINK_CLOSE_TAG)[-1]:
                     continue  # tool calls are sent whole at the end
-                safe = held if "<" not in held[-12:] else held[:held.rfind("<")]
+                safe = held if no_tools or "<" not in held[-12:] else held[:held.rfind("<")]
                 if safe:
                     on_delta("content", safe)
                     sent_content += safe
@@ -551,8 +554,10 @@ class Handler(BaseHTTPRequestHandler):
                 reasoning, content = text[:close_at], text[close_at + len(THINK_CLOSE_TAG):]
             else:
                 reasoning, content = text, ""
-        content, calls = parse_tool_calls(content.strip("\n"), body.get("tools"))
-        if calls:
+        content, calls = content.strip("\n"), []
+        if not no_tools:
+            content, calls = parse_tool_calls(content, body.get("tools"))
+        if calls and finish != "length":
             finish = "tool_calls"
         usage = self._build_usage(m, stats, reasoning)
         if stats.get("compaction"):
@@ -680,13 +685,14 @@ class Handler(BaseHTTPRequestHandler):
         reasoning, content, calls = result["reasoning"], result["content"], result["calls"]
         finish, usage = result["finish"], result["usage"]
 
+        partial_call = result.get("partial_call", False)
         if stream:
-            for event in emitter.final_events(reasoning, content, calls, finish, usage):
+            for event in emitter.final_events(reasoning, content, calls, finish, usage, partial_call):
                 self.sse_resp(event)
             self.end_resp_stream()
         else:
             self.send_json(200, responses_api.build_responses_response(
-                resp_id, m.name, created_at, reasoning, content, calls, finish, usage))
+                resp_id, m.name, created_at, reasoning, content, calls, finish, usage, partial_call))
         if not ephemeral:
             msg = {"role": "assistant", "content": content}
             if reasoning:

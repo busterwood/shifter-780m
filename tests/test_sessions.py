@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,22 +21,26 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import shifter_serve.engine as serve_engine  # noqa: E402
+from shifter_serve.generation import Model  # noqa: E402
 
 REAL_SLEEP = time.sleep
 
 
 class SimWorker:
-    def __init__(self, capacity=200000, kv_row_bytes=None, hang_on=None, kv_pos_bytes=None):
+    def __init__(self, capacity=200000, kv_row_bytes=None, hang_on=None, kv_pos_bytes=None, samples=()):
         self.capacity = capacity
+        self.samples = iter(samples)
         self.seq = []          # tokens the recurrent state has consumed
         self.kv = []           # token held at each KV position (may be stale beyond len(seq))
         self.snaps = {}
         self.fed = 0
+        self.peak = 0
         self.corrupt = []
         self.out = []
         self.hang_on = hang_on
         self.killed = threading.Event()
-        hello = {"ready": True, "capacity": capacity, "spec_k": 0, "vision": False, "caps": {"force_token": True}}
+        hello = {"ready": True, "capacity": capacity, "spec_k": 0, "vision": False,
+                 "caps": {"force_token": True, "direct_kv": True}}
         if kv_row_bytes is not None:
             hello["kv_row_bytes"] = kv_row_bytes
         if kv_pos_bytes is not None:
@@ -50,6 +55,8 @@ class SimWorker:
         for line in data.splitlines():
             if line.strip():
                 self.out.append(json.dumps(self.handle(json.loads(line))) + "\n")
+                held = sum(len(sn["kv"] or ()) for sn in self.snaps.values())
+                self.peak = max(self.peak, len(self.seq) + held)
 
     def flush(self):
         pass
@@ -69,6 +76,15 @@ class SimWorker:
         if op == "reset":
             self.seq = []
             return {"pos": 0}
+        if op in ("next", "next_spec"):
+            tok = next(self.samples)
+            consumed = tok not in serve_engine.QWEN_EOS
+            if consumed:
+                self.kv[len(self.seq):len(self.seq) + 1] = [tok]
+                self.seq.append(tok)
+            if op == "next_spec":
+                return {"toks": [tok], "consumed": [consumed], "pos": len(self.seq)}
+            return {"tok": tok, "consumed": consumed, "pos": len(self.seq)}
         if op == "feed":
             ids = r["ids"]
             for t in ids:
@@ -87,6 +103,8 @@ class SimWorker:
             sn = self.snaps.get(r["slot"])
             if sn is None:
                 return {"ok": False, "pos": len(self.seq)}
+            if r.get("hist") != sn["seq"]:
+                self.corrupt.append(r["slot"])
             if sn["kv"] is not None:
                 self.kv[:len(sn["kv"])] = sn["kv"]
             elif self.kv[:len(sn["seq"])] != sn["seq"]:
@@ -225,6 +243,138 @@ class SessionTest(unittest.TestCase):
     def test_default_budget_is_the_capacity(self):
         e = make_engine([SimWorker()], session_slots=1)
         self.assertEqual(e.kv_budget, 200000)
+
+    def test_stale_request_after_newer_unlimited_turn_preserves_live_and_pin(self):
+        w = SimWorker(capacity=204800, samples=[7, serve_engine.QWEN_EOS[0]])
+        e = make_engine([w], session_slots=2)
+        model = Model.__new__(Model)
+        model.engine, model.eos = e, e.eos
+        model.is_inkling, model.is_qwen4 = False, True
+        model.tok = SimpleNamespace(decode=lambda ids, **kw: "x" * len(ids))
+        model.sampling = lambda body: {}
+        old, new = e.begin_fg_wait(), e.begin_fg_wait()
+        prompt = list(range(43000))
+        list(model.run(prompt, {}, serial=new, sys_split=16000))
+        self.assertEqual(len(e.tokens), 43001)
+        self.assertTrue(e.pinned)
+        with mock.patch.object(e, "call", side_effect=AssertionError("stale request touched worker")):
+            self.assertEqual(list(model.run([99], {}, serial=old)), [("", None)])
+        self.assertEqual(self.prepare(e, w, prompt + [7, 8]), 1)
+        self.assertEqual(e.last_cache, "live@43001")
+
+    def test_decode_reserves_only_the_next_round(self):
+        w = SimWorker(samples=[9, 10, serve_engine.QWEN_EOS[0]])
+        e = make_engine([w], kv_budget=2504)
+        prompt = convo(1, 500)
+        e.prepare(prompt, sys_split=len(SYS))
+        slot, = e.pinned
+        self.assertEqual(list(e.generate(1, {})), [9])
+        self.assertIn(slot, w.snaps)
+        e.spec_k = 3
+        self.assertEqual(list(e.generate(100, {})), [10, e.eos[0]])
+        self.assertNotIn(slot, w.snaps)
+        self.assertEqual(e.tokens, prompt + [9, 10])
+        self.assertLessEqual(w.peak, e.kv_budget)
+
+    def test_prefill_disconnect_without_checkpoint_drains_one_chunk(self):
+        w = SimWorker()
+        e = make_engine([w], preempt=True, preempt_chunk=8192)
+        handle = w.handle
+
+        def progress(r):
+            if r["op"] == "feed":
+                w.out.append(json.dumps({"progress": True, "done": 1}) + "\n")
+            return handle(r)
+
+        w.handle = progress
+        with self.assertRaises(serve_engine.ClientGone):
+            e.prepare([1] * 65536, progress_cb=mock.Mock(side_effect=BrokenPipeError))
+        self.assertEqual(w.fed, 8192)
+        self.assertEqual((w.seq, e.tokens, w.out), ([], [], []))
+        self.assertEqual(e.prepare([2]), 1)
+
+    def test_large_prompt_skips_unaffordable_pin_and_ephemeral_copy(self):
+        w = SimWorker(capacity=204800)
+        e = make_engine([w], kv_budget=204800)
+        e.prepare([1] * 32000, sys_split=16000)
+        list(e.run_ephemeral([2] * 179000, 0, {}))
+        self.assertNotIn(serve_engine.EPHEMERAL_SAVE_SLOT, w.snaps)
+        e.prepare([3] * 204000, sys_split=32000)
+        self.assertFalse(e.pinned)
+        self.assertLessEqual(w.peak, 204800)
+
+    def test_impossible_parking_does_not_evict_a_pin(self):
+        w = SimWorker()
+        e = make_engine([w], kv_budget=5000, session_slots=1)
+        self.prepare(e, w, convo(1, 2000))
+        self.prepare(e, w, [42])
+        self.assertFalse(e.sessions)
+        self.assertTrue(e.pinned)
+        self.assertLessEqual(w.peak, e.kv_budget)
+
+    def test_wrong_restore_position_forces_refill(self):
+        w = SimWorker()
+        e = make_engine([w])
+        self.prepare(e, w, convo(1, 500))
+        slot, = e.pinned
+        w.snaps[slot]["seq"].pop()
+        prompt = convo(2, 500)
+        self.assertEqual(e.prepare(prompt), len(prompt))
+        self.assertEqual(w.seq, prompt)
+        self.assertEqual(e.last_cache, "miss")
+        self.assertNotIn(slot, w.snaps)
+
+    def test_restore_requires_position(self):
+        e = make_engine([SimWorker()])
+        with mock.patch.object(e, "call", return_value={"ok": True}):
+            self.assertFalse(e._restore(serve_engine.PROMPT_SAVE_SLOT, [42]))
+
+    def test_large_disk_prefix_restores_directly_without_gpu_pin(self):
+        w = SimWorker()
+        e = make_engine([w], kv_budget=49152)
+        prefix = list(range(30000))
+        key = serve_engine.prefix_key(e.model_fp, prefix)
+        handle = w.handle
+
+        def load(r):
+            if r["op"] == "load_snapshot":
+                self.assertTrue(r["direct_kv"])
+                self.assertEqual(r["expected_pos"], len(prefix))
+                w.kv = list(prefix)
+                w.snaps[r["slot"]] = {"seq": prefix, "kv": None}
+                return {"ok": True}
+            return handle(r)
+
+        w.handle = load
+        with tempfile.TemporaryDirectory() as e.cache_dir:
+            e._write_meta(os.path.join(e.cache_dir, key + ".json"), prefix, 0)
+            open(os.path.join(e.cache_dir, key + ".kv"), "wb").close()
+            e._load_disk_cache()
+            self.assertFalse(e.pinned)
+            self.assertEqual(e.prepare(prefix + [7]), 1)
+        self.assertEqual(e.last_cache, "disk@30000")
+        self.assertEqual(w.seq, prefix + [7])
+        self.assertFalse(w.corrupt)
+        self.assertFalse(e.pinned)
+        self.assertNotIn(e._action_slot(), w.snaps)
+
+    def test_ephemeral_frees_saved_live_and_skips_copy_over_budget(self):
+        w = SimWorker(samples=[10, serve_engine.QWEN_EOS[0]])
+        e = make_engine([w], kv_budget=3000)
+        prompt = convo(1, 500)
+        e.prepare(prompt)
+        gen = e.run_ephemeral([9], e.capacity - 2, {})
+        self.assertEqual(next(gen), 10)
+        gen.close()
+        self.assertEqual(w.seq, prompt)
+        self.assertNotIn(serve_engine.EPHEMERAL_SAVE_SLOT, w.snaps)
+        self.assertLessEqual(w.peak, e.kv_budget)
+        e.kv_budget, w.peak = 2000, 0
+        list(e.run_ephemeral([9], 1, {}))
+        self.assertEqual(w.seq, [])
+        self.assertEqual(e.tokens, [])
+        self.assertNotIn(serve_engine.EPHEMERAL_SAVE_SLOT, w.snaps)
+        self.assertLessEqual(w.peak, e.kv_budget)
 
     def test_trim_after_prepare_when_supported(self):
         w = SimWorker(kv_pos_bytes=15000)

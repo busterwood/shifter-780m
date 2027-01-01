@@ -301,6 +301,7 @@ class TestLastStatsRecording(unittest.TestCase):
         completed = model.last_stats
         # fg_serial advanced past the request serial: the run is superseded.
         model.engine.fg_serial = 1
+        model.engine.prepare = model.engine.rollback_to_prompt = lambda *a, **k: self.fail("stale run touched engine")
         pieces = list(model.run([1, 2], {"max_tokens": 8}, serial=0))
         self.assertEqual(pieces, [("", None)])
         self.assertIs(model.last_stats, completed)

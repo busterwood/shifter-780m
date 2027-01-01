@@ -195,6 +195,20 @@ class ResponsesNonStreamingTest(unittest.TestCase):
         self.assertEqual(payload["incomplete_details"], {"reason": "max_output_tokens"})
         self.assertEqual(payload["output"][0]["status"], "incomplete")
 
+    def test_two_complete_calls_finish_normally(self):
+        markup = [f"<tool_call><function={name}></function></tool_call>" for name in ("read", "write")]
+        _, payload = self._post({"input": "hi"}, model=make_responses_model(markup))
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual([(it["name"], it["status"]) for it in payload["output"]],
+                         [("read", "completed"), ("write", "completed")])
+
+    def test_inkling_unterminated_call_is_incomplete(self):
+        markup = '<|message_model|>write<|content_invoke_tool_json|>{"args":'
+        model = make_responses_model([markup], finish="length", is_inkling=True)
+        _, payload = self._post({"input": "hi"}, model=model)
+        call, = payload["output"]
+        self.assertEqual((call["name"], call["status"]), ("write", "incomplete"))
+
     def test_tool_calls_become_function_call_items(self):
         markup = "Done. \n\n" + (
             "<tool_call>\n<function=get_weather>\n<parameter=city>\nSF\n</parameter>\n</function>\n</tool_call>")
@@ -213,6 +227,29 @@ class ResponsesNonStreamingTest(unittest.TestCase):
 # --- streaming SSE ------------------------------------------------------------
 
 class ResponsesStreamingTest(unittest.TestCase):
+    def test_tool_choice_none_streams_literal_markup(self):
+        pieces = ["<tool_call>", "<function=read></function>", "</tool_call>"]
+        frames = resp_sse_frames(post_responses({"input": "hi", "stream": True, "tool_choice": "none"},
+                                                model=make_responses_model(pieces)))
+        self.assertEqual([ev["delta"] for name, ev in frames if name == "response.output_text.delta"], pieces)
+        message, = frames[-1][1]["response"]["output"]
+        self.assertEqual(message["content"][0]["text"], "".join(pieces))
+
+    def test_truncated_second_call_keeps_first_complete(self):
+        fragment = "<tool_call><function=write><parameter=path>foo"
+        model = make_responses_model(["<tool_call><function=read></function></tool_call>", fragment],
+                                     finish="length")
+        frames = resp_sse_frames(post_responses({"input": "hi", "stream": True}, model=model))
+        self.assertEqual(frames[-1][0], "response.incomplete")
+        payload = frames[-1][1]["response"]
+        self.assertEqual(payload["status"], "incomplete")
+        self.assertEqual(payload["incomplete_details"], {"reason": "max_output_tokens"})
+        self.assertIsNone(payload["completed_at"])
+        message, call = payload["output"]
+        self.assertEqual((message["content"][0]["text"], message["status"]), (fragment, "incomplete"))
+        self.assertEqual((call["type"], call["name"], call["status"]), ("function_call", "read", "completed"))
+        self.assertIn("response.function_call_arguments.done", [name for name, _ in frames])
+
     def test_event_sequence_for_text(self):
         raw = post_responses({"input": "hi", "stream": True},
                              model=make_responses_model(["hello"]))

@@ -698,8 +698,7 @@ class Model:
                     imgs = cand["images"]
                     if e.live_owner != "candidate":
                         if cand["pos"] > 0:
-                            res = e.call(op="restore", slot=CAND_SLOT)
-                            if not res.get("ok"):
+                            if not e._restore(CAND_SLOT, toks[:cand["pos"]]):
                                 cand["pos"] = 0
                         if cand["pos"] == 0:
                             best_len, best_slot = 0, None
@@ -708,8 +707,7 @@ class Model:
                                 n = len(ptoks)
                                 if n < len(toks) and n > best_len and toks[:n] == ptoks:
                                     best_len, best_slot = n, slot
-                            if best_slot is not None:
-                                e.call(op="restore", slot=best_slot)
+                            if best_slot is not None and e._restore(best_slot, toks[:best_len]):
                                 cand["pos"] = best_len
                             else:
                                 e.call(op="reset")
@@ -918,6 +916,11 @@ class Model:
             def force_token():
                 return close_id if budget["active"] and budget["left"] <= 0 else None
         with e.lock:
+            if serial is not None and e.fg_serial != serial:
+                # A newer turn finished while we waited. Never prepare or roll it back.
+                self.live_stats = None
+                yield "", None
+                return
             t0 = time.time()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
             self.task_seq += 1

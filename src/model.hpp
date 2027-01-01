@@ -69,7 +69,8 @@ public:
   // saves kv_[0..pos) so the snapshot survives unrelated resets/overwrites.
   void snapshot(uint32_t slot, bool saveKv = false);
   bool save_snapshot(uint32_t slot, const std::filesystem::path &path);
-  bool load_snapshot(uint32_t slot, const std::filesystem::path &path);
+  bool load_snapshot(uint32_t slot, const std::filesystem::path &path,
+                     uint32_t expectedPos = 0, bool directKv = false);
   void free_snapshot(uint32_t slot);
   uint64_t gpu_allocated() const { return gpu_.allocated(); }
   const vk::Info &gpu_info() const { return gpu_.info(); }
