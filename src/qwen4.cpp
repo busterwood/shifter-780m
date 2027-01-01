@@ -506,9 +506,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   region("xn", HCD * 4);
   region("cur", H * 4);
   region("hc_di", (c.hcLowrank + HC) * 4);
-  region("hc_lo", c.hcLowrank * 4);
   region("hc_inj", HC * 4);
-  region("hc_gate", HCD * 4);
   region("ple_emb", H * 4);
   region("ple_key", HCD * 4);
   region("ple_val", H * 4);
@@ -923,6 +921,10 @@ void Model::qwen4_alloc_batch() {
   const auto &c = ck_.config();
   const uint64_t B = opt_.chunk, H = c.hidden, HC = c.hcCount, HCD = HC * H;
   const uint64_t E = c.topK, F = c.expertFf;
+  const uint64_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
+  const bool ggmlMoe = ck_.weight("text.layers.0.moe.experts.0.gate").codec == sq::Codec::GGML;
+  // GGUF expert outputs are FP16 in prefill, FP32 in verify and decode (including the shared expert).
+  const uint64_t moeColBytes = ggmlMoe ? std::max({B * E * 2, MaxVerify * E * 4, (E + 1) * 4}) : B * E * 4;
   const uint32_t maxPools = (opt_.capacity + 3u) / 4u;
   uint64_t at = 0;
   auto region = [&](const char *name, uint64_t bytes) {
@@ -932,12 +934,10 @@ void Model::qwen4_alloc_batch() {
   region("res", B * HCD * 4);
   region("xn", B * HCD * 4);
   region("cur", B * H * 4);
-  region("xrot", B * H * 4);
+  region("xrot", ggmlMoe ? 0 : B * H * 4);
   region("hc_di", B * (c.hcLowrank + HC) * 4);
-  region("hc_lo", B * c.hcLowrank * 4);
   region("hc_inj", B * HC * 4);
   region("hc_inj2", B * HC * 4);
-  region("hc_gate", B * HCD * 4);
   region("ple_emb", B * H * 4);
   region("ple_key", B * HCD * 4);
   region("ple_val", B * H * 4);
@@ -946,10 +946,11 @@ void Model::qwen4_alloc_batch() {
   region("recd", std::max<uint64_t>(4 * B * Rec4k, B * Rec8k));
   region("ucols", 2 * 4 * (8192 + 1));
   region("wu", WuBytes);
-  region("rece", E * B * Rec4k);
+  region("rece", (ggmlMoe ? MaxVerify : B) * E * Rec4k);
   region("big", B * 12288 * 4);
   region("z", B * 4096 * 4);
-  region("conv", B * 8192 * 4);
+  // Partial verify commits replay all GDN layers in parallel.
+  region("conv", std::max(B, uint64_t(gdnLayers_) * MaxVerify) * C * 4);
   region("ab", B * 64 * 4);
   region("gated", B * 4096 * 4);
   region("q", B * c.heads * 256 * 4);
@@ -974,8 +975,8 @@ void Model::qwen4_alloc_batch() {
   region("rtok", B * E * 4);
   region("rexp", B * E * 4);
   region("pos", B * E * 4);
-  region("gu", B * E * 2 * F * 4);
-  region("yd", B * E * H * 4);
+  region("gu", moeColBytes * 2 * F);
+  region("yd", moeColBytes * H);
   region("gus", B * 2 * F * 4);
   region("ys", B * H * 4);
   region("mtp_emb", B * H * 4);
