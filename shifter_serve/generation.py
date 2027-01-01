@@ -60,8 +60,16 @@ THINK_CLOSE_TAG = "</think" + ">"
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
 
 
-# Sampling defaults for requests that omit them (--temperature / --top-p / --top-k).
-DEFAULT_SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+# Sampling defaults for requests that omit them (--temperature / --top-p / --top-k /
+# --min-p / --presence-penalty / --repetition-penalty).
+DEFAULT_SAMPLING = {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
 # Completion tokens when a request gives no max_tokens (--max-tokens); 0 = to the end of the context.
 DEFAULT_MAX_TOKENS = 0
 
@@ -796,15 +804,15 @@ class Model:
         top_k = num("top_k", DEFAULT_SAMPLING["top_k"], int)
         if top_k < 0:
             raise ValueError("top_k must be >= 0")
-        rep = num("repetition_penalty", 1.0)
+        rep = num("repetition_penalty", DEFAULT_SAMPLING["repetition_penalty"])
         if not (rep > 0.0):
             raise ValueError("repetition_penalty must be > 0")
         s = {
             "temperature": num("temperature", DEFAULT_SAMPLING["temperature"]),
             "top_p": num("top_p", DEFAULT_SAMPLING["top_p"]),
             "top_k": top_k,
-            "min_p": num("min_p", 0.0),
-            "presence_penalty": num("presence_penalty", 0.0),
+            "min_p": num("min_p", DEFAULT_SAMPLING["min_p"]),
+            "presence_penalty": num("presence_penalty", DEFAULT_SAMPLING["presence_penalty"]),
             "repetition_penalty": rep,
         }
         if body.get("seed") is not None:

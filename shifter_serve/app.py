@@ -71,6 +71,11 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.6, help="default temperature when a request omits it")
     ap.add_argument("--top-p", type=float, default=0.95, help="default top_p when a request omits it")
     ap.add_argument("--top-k", type=int, default=20, help="default top_k when a request omits it")
+    ap.add_argument("--min-p", type=float, default=0.0, help="default min_p when a request omits it")
+    ap.add_argument("--presence-penalty", type=float, default=0.0,
+                    help="default presence_penalty when a request omits it")
+    ap.add_argument("--repetition-penalty", type=float, default=1.0,
+                    help="default repetition_penalty when a request omits it")
     ap.add_argument("--no-thinking", action="store_true",
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
@@ -122,7 +127,11 @@ def main():
     args = ap.parse_args()
     if args.reasoning_budget < -1:
         ap.error("--reasoning-budget must be >= -1")
-    generation.DEFAULT_SAMPLING.update(temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
+    generation.DEFAULT_SAMPLING.update(
+        temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+        min_p=args.min_p, presence_penalty=args.presence_penalty,
+        repetition_penalty=args.repetition_penalty,
+    )
     generation.DEFAULT_MAX_TOKENS = args.max_tokens
     try:
         os.nice(10)

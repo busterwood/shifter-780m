@@ -173,6 +173,21 @@ class TestServeDefaults(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
             self.assert_defaults(self.run_main())
 
+    def test_sampling_flags_set_defaults(self):
+        module = sys.modules[serve.main.__module__]
+        saved = dict(module.generation.DEFAULT_SAMPLING)
+        try:
+            self.run_main(["--temperature", "1.0", "--top-p", "0.9", "--top-k", "5",
+                           "--min-p", "0.05", "--presence-penalty", "0.5",
+                           "--repetition-penalty", "1.1"])
+            self.assertEqual(module.generation.DEFAULT_SAMPLING, {
+                "temperature": 1.0, "top_p": 0.9, "top_k": 5,
+                "min_p": 0.05, "presence_penalty": 0.5, "repetition_penalty": 1.1,
+            })
+        finally:
+            module.generation.DEFAULT_SAMPLING.clear()
+            module.generation.DEFAULT_SAMPLING.update(saved)
+
 
 class TestServeImport(unittest.TestCase):
     def probe_import(self, cwd):
