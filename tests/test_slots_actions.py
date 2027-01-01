@@ -74,6 +74,8 @@ def make_engine(tokens=None, model_fp="fp1", capacity=100, session_slots=0,
             s = e.snaps.get(req["slot"])
             if s is None:
                 return {"ok": False}
+            if req.get("hist") != s["tokens"]:
+                raise AssertionError("restore history does not match the saved slot")
             e.tokens = list(s["tokens"])
             e.pos = len(e.tokens)
             return {"ok": True, "pos": e.pos}

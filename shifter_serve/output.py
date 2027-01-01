@@ -82,9 +82,10 @@ def _safe_tag_cut(s, tags=INKLING_TAGS):
 class InklingParser:
     """Incremental parser for Inkling-2-Mini typed control-token segments."""
 
-    def __init__(self, initial_mode="idle"):
+    def __init__(self, initial_mode="idle", allow_tools=True):
         self.buf = ""
         self.mode = initial_mode
+        self.tool_mode = "tool" if allow_tools else "text"
         self.header = ""
         self.reasoning = ""
         self.content = ""
@@ -135,7 +136,7 @@ class InklingParser:
                 elif tag == "<|content_text|>":
                     self.mode = "text"
                 elif tag == "<|content_invoke_tool_json|>":
-                    self.mode = "tool"
+                    self.mode = self.tool_mode
             elif self.mode == "header":
                 i, tag = self._find_next(("<|content_thinking|>", "<|content_text|>",
                                           "<|content_invoke_tool_json|>", "<|end_message|>",
@@ -150,7 +151,7 @@ class InklingParser:
                     self.mode = "text"
                 elif tag == "<|content_invoke_tool_json|>":
                     self.header = hdr.strip()
-                    self.mode = "tool"
+                    self.mode = self.tool_mode
                 else:
                     self.mode = "idle"
             elif self.mode in ("thinking", "text"):

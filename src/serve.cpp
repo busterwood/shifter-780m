@@ -173,8 +173,14 @@ int serve_stdio(Model &m) {
         bool ok = m.restore(r.value("slot", 0u));
         pendingTok.reset();
         if (lookupOn && ok) {
-          auto it = histSlots.find(r.value("slot", 0u));
-          if (it != histSlots.end() && it->second.size() == m.position())
+          if (r.contains("hist")) {
+            const auto &h = r["hist"];
+            if (h.is_array() && h.size() == m.position())
+              hist.assign(h.get<std::vector<uint32_t>>());
+            else
+              hist.clear();
+          } else if (auto it = histSlots.find(r.value("slot", 0u));
+                     it != histSlots.end() && it->second.size() == m.position())
             hist.assign(it->second);
           else
             hist.clear();

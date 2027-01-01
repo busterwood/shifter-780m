@@ -87,6 +87,8 @@ class SimWorker:
             sn = self.snaps.get(r["slot"])
             if sn is None:
                 return {"ok": False, "pos": len(self.seq)}
+            if r.get("hist") != sn["seq"]:
+                self.corrupt.append(r["slot"])
             if sn["kv"] is not None:
                 self.kv[:len(sn["kv"])] = sn["kv"]
             elif self.kv[:len(sn["seq"])] != sn["seq"]:
@@ -225,6 +227,31 @@ class SessionTest(unittest.TestCase):
     def test_default_budget_is_the_capacity(self):
         e = make_engine([SimWorker()], session_slots=1)
         self.assertEqual(e.kv_budget, 200000)
+
+    def test_decode_reservation_evicts_pin_and_prevents_repinning(self):
+        w = SimWorker()
+        e = make_engine([w], kv_budget=3000)
+        prompt = convo(1, 500)
+        e.prepare(prompt, sys_split=len(SYS))
+        slot, = e.pinned
+        e.prepare(prompt + [9], reserve=1000)
+        self.assertNotIn(slot, w.snaps)
+        e.prepare(convo(2, 500), sys_split=len(SYS), reserve=1000)
+        self.assertFalse(e.pinned)
+        self.assertLessEqual(len(e.tokens) + 1000 + e._kv_held(), e.kv_budget)
+
+    def test_ephemeral_frees_saved_live_and_skips_copy_over_budget(self):
+        w = SimWorker()
+        e = make_engine([w], kv_budget=2000)
+        prompt = convo(1, 500)
+        e.prepare(prompt)
+        list(e.run_ephemeral([9], 0, {}))
+        self.assertEqual(w.seq, prompt)
+        self.assertNotIn(serve_engine.EPHEMERAL_SAVE_SLOT, w.snaps)
+        list(e.run_ephemeral([9] * 600, 0, {}))
+        self.assertEqual(w.seq, [])
+        self.assertEqual(e.tokens, [])
+        self.assertNotIn(serve_engine.EPHEMERAL_SAVE_SLOT, w.snaps)
 
     def test_trim_after_prepare_when_supported(self):
         w = SimWorker(kv_pos_bytes=15000)

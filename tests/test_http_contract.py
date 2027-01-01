@@ -405,11 +405,11 @@ class TestMetrics(unittest.TestCase):
             model = make_run_model([], [[1, 2]] * 2)
             e = model.engine = Engine.__new__(Engine)
             e.lock, e.preempt, e.capacity = threading.Lock(), False, 64
+            e.sessions, e.pinned, e.kv_budget = {}, {}, e.capacity
             e.spec_k, e.tokens, e.eos, e.active, e.generation = 3, [], [], {}, 0
             e.begin_fg_wait = e.end_fg_wait = e.ensure_active_live = lambda: None
             e.last_cache, e.last_cached_tokens = "miss", 0
             e.prepare = lambda *a, **k: 2
-            e._start_progress = e._feed_slice = e._finish_progress = lambda *a, **k: None
             proposals = iter([3, 0, 2])
 
             def reply(op, **kwargs):
