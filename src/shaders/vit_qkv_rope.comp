@@ -3,7 +3,7 @@
 //   Input qkv [T, 3 * D] FP32 (interleaved per head inside Q, K, V:
 //   Wait: check HF/ggml fused attn_qkv layout: for token t, [Q (all heads), K (all heads), V (all heads)],
 //   so head h occupies qOff = h*dHead, kOff = D + h*dHead, vOff = 2*D + h*dHead).
-//   Outputs Q, K, V [T, nHeads, dHead] FP16 with 2D Vision RoPE applied to Q and K.
+//   Outputs Q, K, V [nHeads, T, dHead] FP16 with 2D Vision RoPE applied to Q and K.
 // Grid = (nHeads, T, 1), local_size_x = 128.
 #include "common.glsl"
 layout(local_size_x = 128) in;
@@ -21,7 +21,7 @@ void main() {
   if (d >= p.dHead) return;
 
   uint64_t srcBase = p.qkv + uint64_t(t) * (3u * p.D) * 4ul;
-  uint64_t dstByte = ((uint64_t(t) * p.nHeads + h) * p.dHead + d) * 2ul;
+  uint64_t dstByte = ((uint64_t(h) * gl_NumWorkGroups.y + t) * p.dHead + d) * 2ul;
 
   // V: straight cast to FP16
   float vv = F32(srcBase + (2u * p.D + h * p.dHead + d) * 4u).v[0];

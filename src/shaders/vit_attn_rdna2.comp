@@ -25,7 +25,7 @@ shared f16vec4 Ps[8u][2u][64u];      //  8,192 B -> 29,696 B total
 uvec2 load_h4(uint64_t base, uint row, uint h, uint col2) {
   uint d0 = col2 * 4u;
   if (d0 >= p.dHead || row >= p.T) return uvec2(0u);
-  uint64_t rowOff = ((uint64_t(row) * p.nHeads + h) * p.dHead + d0) * 2ul;
+  uint64_t rowOff = ((uint64_t(h) * p.T + row) * p.dHead + d0) * 2ul;
   if (d0 + 4u <= p.dHead) return V2U(base + rowOff).v[0];
   F16 H = F16(base + rowOff);
   float16_t x0 = H.v[0];
