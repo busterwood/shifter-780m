@@ -51,8 +51,10 @@ void main() {
     float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
     float inv = inversesqrt(tot / float(p.n) + p.eps);
     float off = float(p.offset);
-    Y4.v[tid]        = v0 * inv * (bf16x4(W2.v[tid])        + off);
-    Y4.v[tid + 256u] = v1 * inv * (bf16x4(W2.v[tid + 256u]) + off);
+    vec4 w0 = (W_F32 != 0u) ? F4(p.w).v[tid] : bf16x4(W2.v[tid]);
+    vec4 w1 = (W_F32 != 0u) ? F4(p.w).v[tid + 256u] : bf16x4(W2.v[tid + 256u]);
+    Y4.v[tid]        = v0 * inv * (w0 + off);
+    Y4.v[tid + 256u] = v1 * inv * (w1 + off);
     return;
   }
 
