@@ -30,7 +30,7 @@ uvec2 load_h4(uint64_t base, uint row, uint h, uint col2) {
   uint d0 = col2 * 4u;
   if (d0 >= p.dHead) return uvec2(0u);
   uint r = min(row, p.T - 1u);
-  uint64_t rowOff = ((uint64_t(r) * p.nHeads + h) * p.dHead + d0) * 2ul;
+  uint64_t rowOff = ((uint64_t(h) * p.T + r) * p.dHead + d0) * 2ul;
   uvec2 v = V2U(base + rowOff).v[0];
   return (row < p.T) ? v : uvec2(0u);
 }
