@@ -23,6 +23,8 @@ layout(constant_id = 0) const uint OUT_FP16 = 0;
 // SPLIT != 0: split-K over 64-key blocks; writes unnormalized log2-domain
 // (m, l, O[256]) to part[((z * T + t) * nh + h) * 258] for attn_fa_merge.comp.
 layout(constant_id = 1) const uint SPLIT = 0;
+layout(constant_id = 2) const uint KVFMT = 0; // 0 = FP16, 1 = Q8
+const uint KVROW = KVFMT == 1u ? KVQ8_ROW : 512u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qh, kcache, vcache, gate, out_;
@@ -33,6 +35,13 @@ layout(push_constant, scalar) uniform P {
 
 struct H8 { f16vec4 a, b; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer F16V8 { H8 v[]; };
+H8 h8_of(uvec4 r) {
+  return H8(f16vec4(unpackFloat2x16(r.x), unpackFloat2x16(r.y)), f16vec4(unpackFloat2x16(r.z), unpackFloat2x16(r.w)));
+}
+H8 kv_row(uint64_t rowBase, uint row, uint lane) {
+  if (KVFMT == 0u) return F16V8(rowBase).v[row * 32u + lane];
+  return h8_of(kv_ld8(rowBase + uint64_t(row) * KVROW, lane, KVFMT));
+}
 
 // 32 H8 (256 halfs = 512 B) + 1 H8 pad = 528 B (132 dwords = 4 mod 32 banks):
 // 0-way bank conflicts for both 16-lane column-strided K reads and row-major V reads.
@@ -79,8 +88,8 @@ void main() {
 
   uint qStride8 = p.nh * 32u;
   F16V8 Q8 = F16V8(p.qh + (uint64_t(tok0) * p.nh + hSafe) * 512u);
-  F16V8 K8 = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512u);
-  F16V8 V8 = F16V8(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+  uint64_t kBase = p.kcache + uint64_t(kvh) * p.capacity * KVROW;
+  uint64_t vBase = p.vcache + uint64_t(kvh) * p.capacity * KVROW;
 
   uint qOff0 = min(waveQHalf * 8u + qg * 4u + 0u, rows - 1u) * qStride8;
   uint qOff1 = min(waveQHalf * 8u + qg * 4u + 1u, rows - 1u) * qStride8;
@@ -99,10 +108,10 @@ void main() {
   H8 nk0, nk1, nk2, nk3;
   if (kbStart < nkb) {
     uint kBase0 = kbStart * 64u;
-    nk0 = K8.v[min(kBase0 +  0u + sg, maxRow) * 32u + lane];
-    nk1 = K8.v[min(kBase0 + 16u + sg, maxRow) * 32u + lane];
-    nk2 = K8.v[min(kBase0 + 32u + sg, maxRow) * 32u + lane];
-    nk3 = K8.v[min(kBase0 + 48u + sg, maxRow) * 32u + lane];
+    nk0 = kv_row(kBase, min(kBase0 +  0u + sg, maxRow), lane);
+    nk1 = kv_row(kBase, min(kBase0 + 16u + sg, maxRow), lane);
+    nk2 = kv_row(kBase, min(kBase0 + 32u + sg, maxRow), lane);
+    nk3 = kv_row(kBase, min(kBase0 + 48u + sg, maxRow), lane);
   }
 
   for (uint kb = kbStart; kb < nkb; ++kb) {
@@ -134,10 +143,10 @@ void main() {
     }
 
     // Prefetch V block into registers while softmax runs (q/rk registers now dead).
-    H8 vr0 = V8.v[min(kbBase +  0u + sg, maxRow) * 32u + lane];
-    H8 vr1 = V8.v[min(kbBase + 16u + sg, maxRow) * 32u + lane];
-    H8 vr2 = V8.v[min(kbBase + 32u + sg, maxRow) * 32u + lane];
-    H8 vr3 = V8.v[min(kbBase + 48u + sg, maxRow) * 32u + lane];
+    H8 vr0 = kv_row(vBase, min(kbBase +  0u + sg, maxRow), lane);
+    H8 vr1 = kv_row(vBase, min(kbBase + 16u + sg, maxRow), lane);
+    H8 vr2 = kv_row(vBase, min(kbBase + 32u + sg, maxRow), lane);
+    H8 vr3 = kv_row(vBase, min(kbBase + 48u + sg, maxRow), lane);
 
     // 2. Online log2-domain softmax (16-lane half-wave reductions).
     // Manually unrolled per query row (QI = 0..3) with inline wave-uniform O
@@ -233,10 +242,10 @@ void main() {
 
     // Branchless next-K prefetch overlapped with PV FMAs (kills prior nk live range).
     uint nkbBase = min(kb + 1u, nkb - 1u) * 64u;
-    nk0 = K8.v[min(nkbBase +  0u + sg, maxRow) * 32u + lane];
-    nk1 = K8.v[min(nkbBase + 16u + sg, maxRow) * 32u + lane];
-    nk2 = K8.v[min(nkbBase + 32u + sg, maxRow) * 32u + lane];
-    nk3 = K8.v[min(nkbBase + 48u + sg, maxRow) * 32u + lane];
+    nk0 = kv_row(kBase, min(nkbBase +  0u + sg, maxRow), lane);
+    nk1 = kv_row(kBase, min(nkbBase + 16u + sg, maxRow), lane);
+    nk2 = kv_row(kBase, min(nkbBase + 32u + sg, maxRow), lane);
+    nk3 = kv_row(kBase, min(nkbBase + 48u + sg, maxRow), lane);
 
     // 3. PV: 4 queries x 16 dims per lane over BN = 64 keys (64 FMAs / key).
     [[dont_unroll]] for (uint k = 0u; k < 64u; ++k) {

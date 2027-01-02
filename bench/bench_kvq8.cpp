@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "kv_rdna2_test.hpp"
+
 struct PrepPush {
   uint64_t x, qnorm, knorm, q, kcache, vcache, qh;
   uint32_t nh, nkv, pos0, capacity, rot, xStride;
@@ -216,6 +218,8 @@ int main(int argc, char **argv) {
                   n, us[0], err[0], us[1], err[1], std::sqrt(num / den), ok ? "OK" : "FAIL");
     }
   }
+  fails += kv_rdna2_test::run(gpu, dir, rng,
+                              kv_rdna2_test::Format{Row8, 1u, "q8", 0.05, quant_row, deq});
   std::printf(fails ? "FAILED (%d)\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }

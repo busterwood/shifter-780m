@@ -205,9 +205,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     return e && *e && std::string(e) != "0";
   };
   const bool kvQ8 = kvEnv("ENGINE_KV_Q8"), kvQ4 = kvEnv("ENGINE_KV_Q4");
-  if ((kvQ8 || kvQ4) && !hasCoop) {
+  if (kvQ4 && !kvQ8 && !hasCoop) {
     std::fprintf(stderr,
-                 "kv cache: ENGINE_KV_Q4/Q8=1 requires cooperativeMatrix (RDNA3); using FP16 KV\n");
+                 "kv cache: ENGINE_KV_Q4=1 requires cooperativeMatrix (RDNA3); using FP16 KV\n");
   } else if (kvQ8) {
     if (kvQ4) std::fprintf(stderr, "kv cache: both Q4 and Q8 requested; using Q8 for compatibility\n");
     kvQ8_ = true;
@@ -404,8 +404,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u, kq});
   } else {
     // RDNA2 dense prefill attention: Wave32 FP32-FMA FlashAttention (no WMMA).
-    pipe_["attn_fa_h"] = mk("attn_fa_rdna2", 80, {1u, 0u});
-    pipe_["attn_fa_s"] = mk("attn_fa_rdna2", 80, {1u, 1u});
+    pipe_["attn_fa_h"] = mk("attn_fa_rdna2", 80, {1u, 0u, kq});
+    pipe_["attn_fa_s"] = mk("attn_fa_rdna2", 80, {1u, 1u, kq});
   }
   pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
@@ -420,7 +420,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   if (hasCoop)
     pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa", sizeof(QsaFaPush), {1u, kq});
   else
-    pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa_rdna2", sizeof(QsaFaPush), {1u});
+    pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa_rdna2", sizeof(QsaFaPush), {1u, kq});
   pipe_["q4_qsa_merge"] = mk("qwen4_qsa_merge", sizeof(QsaMergePush));
   pipe_["q4_qsa_attn_dec"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {1u, 0u, kq});
   pipe_["q4_qsa_attn_pf"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 0u, kq});
