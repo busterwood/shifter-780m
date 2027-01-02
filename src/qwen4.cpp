@@ -205,10 +205,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     return e && *e && std::string(e) != "0";
   };
   const bool kvQ8 = kvEnv("ENGINE_KV_Q8"), kvQ4 = kvEnv("ENGINE_KV_Q4");
-  if (kvQ4 && !kvQ8 && !hasCoop) {
-    std::fprintf(stderr,
-                 "kv cache: ENGINE_KV_Q4=1 requires cooperativeMatrix (RDNA3); using FP16 KV\n");
-  } else if (kvQ8) {
+  if (kvQ8) {
     if (kvQ4) std::fprintf(stderr, "kv cache: both Q4 and Q8 requested; using Q8 for compatibility\n");
     kvQ8_ = true;
     kvElemBytes_ = 272;    // 256 int8 codes + 8 fp16 block maxima per KV head per position

@@ -23,8 +23,8 @@ layout(constant_id = 0) const uint OUT_FP16 = 0;
 // SPLIT != 0: split-K over 64-key blocks; writes unnormalized log2-domain
 // (m, l, O[256]) to part[((z * T + t) * nh + h) * 258] for attn_fa_merge.comp.
 layout(constant_id = 1) const uint SPLIT = 0;
-layout(constant_id = 2) const uint KVFMT = 0; // 0 = FP16, 1 = Q8
-const uint KVROW = KVFMT == 1u ? KVQ8_ROW : 512u;
+layout(constant_id = 2) const uint KVFMT = 0; // 0 = FP16, 1 = Q8, 2 = Q4
+const uint KVROW = KVFMT == 1u ? KVQ8_ROW : KVFMT == 2u ? KVQ4_ROW : 512u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qh, kcache, vcache, gate, out_;

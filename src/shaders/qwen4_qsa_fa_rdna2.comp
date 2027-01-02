@@ -25,8 +25,8 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
 layout(constant_id = 0) const uint OUT_FP16 = 1;
-layout(constant_id = 1) const uint KVFMT = 0; // 0 = FP16, 1 = Q8
-const uint KVROW = KVFMT == 1u ? KVQ8_ROW : 512u;
+layout(constant_id = 1) const uint KVFMT = 0; // 0 = FP16, 1 = Q8, 2 = Q4
+const uint KVROW = KVFMT == 1u ? KVQ8_ROW : KVFMT == 2u ? KVQ4_ROW : 512u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qh, kcache, vcache, unionBuf, unionCnt, gate, out_;
