@@ -25,6 +25,8 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
 layout(constant_id = 0) const uint OUT_FP16 = 1;
+layout(constant_id = 1) const uint KVFMT = 0; // 0 = FP16, 1 = Q8, 2 = Q4
+const uint KVROW = KVFMT == 1u ? KVQ8_ROW : KVFMT == 2u ? KVQ4_ROW : 512u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t qh, kcache, vcache, unionBuf, unionCnt, gate, out_;
@@ -33,6 +35,13 @@ layout(push_constant, scalar) uniform P {
 
 struct H8 { f16vec4 a, b; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer F16V8 { H8 v[]; };
+H8 h8_of(uvec4 r) {
+  return H8(f16vec4(unpackFloat2x16(r.x), unpackFloat2x16(r.y)), f16vec4(unpackFloat2x16(r.z), unpackFloat2x16(r.w)));
+}
+H8 kv_row(uint64_t rowBase, uint row, uint lane) {
+  if (KVFMT == 0u) return F16V8(rowBase).v[row * 32u + lane];
+  return h8_of(kv_ld8(rowBase + uint64_t(row) * KVROW, lane, KVFMT));
+}
 
 // 32 H8 (256 halfs = 512 B) + 1 H8 pad = 528 B (132 dwords = 4 mod 32 banks):
 // 0-way bank conflicts for both 16-lane column-strided K reads and row-major V reads.
@@ -72,8 +81,8 @@ void main() {
 
   uint qStride8 = p.nh * 32u;
   F16V8 Q8 = F16V8(p.qh + (uint64_t(tok0) * p.nh + hSafe) * 512u);
-  F16V8 K8 = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512u);
-  F16V8 V8 = F16V8(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+  uint64_t kBase = p.kcache + uint64_t(kvh) * p.capacity * KVROW;
+  uint64_t vBase = p.vcache + uint64_t(kvh) * p.capacity * KVROW;
 
   uint qOff0 = min(waveQHalf * 8u + qg * 4u + 0u, rows - 1u) * qStride8;
   uint qOff1 = min(waveQHalf * 8u + qg * 4u + 1u, rows - 1u) * qStride8;
@@ -115,10 +124,10 @@ void main() {
     uint c1 = min(sPoolId[0][ 4u + pSub] * 4u + pOff, maxRow);
     uint c2 = min(sPoolId[0][ 8u + pSub] * 4u + pOff, maxRow);
     uint c3 = min(sPoolId[0][12u + pSub] * 4u + pOff, maxRow);
-    nk0 = K8.v[c0 * 32u + lane];
-    nk1 = K8.v[c1 * 32u + lane];
-    nk2 = K8.v[c2 * 32u + lane];
-    nk3 = K8.v[c3 * 32u + lane];
+    nk0 = kv_row(kBase, c0, lane);
+    nk1 = kv_row(kBase, c1, lane);
+    nk2 = kv_row(kBase, c2, lane);
+    nk3 = kv_row(kBase, c3, lane);
   }
 
   for (uint ub = 0u; ub < nBlocks; ++ub) {
@@ -167,10 +176,10 @@ void main() {
     uint vc1 = min(sPoolId[cur][ 4u + pSub] * 4u + pOff, maxRow);
     uint vc2 = min(sPoolId[cur][ 8u + pSub] * 4u + pOff, maxRow);
     uint vc3 = min(sPoolId[cur][12u + pSub] * 4u + pOff, maxRow);
-    H8 vr0 = V8.v[vc0 * 32u + lane];
-    H8 vr1 = V8.v[vc1 * 32u + lane];
-    H8 vr2 = V8.v[vc2 * 32u + lane];
-    H8 vr3 = V8.v[vc3 * 32u + lane];
+    H8 vr0 = kv_row(vBase, vc0, lane);
+    H8 vr1 = kv_row(vBase, vc1, lane);
+    H8 vr2 = kv_row(vBase, vc2, lane);
+    H8 vr3 = kv_row(vBase, vc3, lane);
 
     // 2. Exact masked online log2-domain softmax (key j*16+sub -> pool j*4+(sub>>2)).
     // Manually unrolled per query row (QI = 0..3) with inline wave-uniform O rescale
@@ -234,10 +243,10 @@ void main() {
     uint nc1 = min(sPoolId[nxt][ 4u + pSub] * 4u + pOff, maxRow);
     uint nc2 = min(sPoolId[nxt][ 8u + pSub] * 4u + pOff, maxRow);
     uint nc3 = min(sPoolId[nxt][12u + pSub] * 4u + pOff, maxRow);
-    nk0 = K8.v[nc0 * 32u + lane];
-    nk1 = K8.v[nc1 * 32u + lane];
-    nk2 = K8.v[nc2 * 32u + lane];
-    nk3 = K8.v[nc3 * 32u + lane];
+    nk0 = kv_row(kBase, nc0, lane);
+    nk1 = kv_row(kBase, nc1, lane);
+    nk2 = kv_row(kBase, nc2, lane);
+    nk3 = kv_row(kBase, nc3, lane);
 
     // 3. PV: 4 queries x 16 dims per lane over BN = 64 keys (64 FMAs / key).
     [[dont_unroll]] for (uint k = 0u; k < 64u; ++k) {
@@ -290,8 +299,8 @@ void main() {
   uint tailBase = (firstPos + 1u) & ~3u;
   if (lastPos >= tailBase) {
     uint tailLen = min(32u, lastPos - tailBase + 1u);
-    KV[( 0u + sg) * RS8 + lane] = K8.v[min(tailBase +  0u + sg, maxRow) * 32u + lane];
-    KV[(16u + sg) * RS8 + lane] = K8.v[min(tailBase + 16u + sg, maxRow) * 32u + lane];
+    KV[( 0u + sg) * RS8 + lane] = kv_row(kBase, min(tailBase +  0u + sg, maxRow), lane);
+    KV[(16u + sg) * RS8 + lane] = kv_row(kBase, min(tailBase + 16u + sg, maxRow), lane);
     barrier();
 
     float ts[4][2];
@@ -317,8 +326,8 @@ void main() {
       ts[3][1] = dot8(rq3, rk1, ts[3][1]);
     }
 
-    H8 tv0 = V8.v[min(tailBase +  0u + sg, maxRow) * 32u + lane];
-    H8 tv1 = V8.v[min(tailBase + 16u + sg, maxRow) * 32u + lane];
+    H8 tv0 = kv_row(vBase, min(tailBase +  0u + sg, maxRow), lane);
+    H8 tv1 = kv_row(vBase, min(tailBase + 16u + sg, maxRow), lane);
 
     uint q0_t = waveQHalf * 8u + qg * 4u;
     uint k0 = tailBase + sub;
